@@ -1,0 +1,129 @@
+namespace desk
+
+priv fn washes(s: paint.Scene) -> u64 { let n = 0u64; for r in s.runs { if r.wash { n += 1 } }; n }
+
+test "changing the mode sweeps the composer once and then rests" {
+    let w = live_composer()
+    w.prefs.set(.Pet,"Off")
+    let d = Sides {}
+    let now = 1_000_000_000u64
+    let _ = windows(mut w,mut d,100,30,now)
+    toggle_mode(mut w)
+    now += 1_000_000
+    assert washes(windows(mut w,mut d,100,30,now)) == 0
+    let seen = 0u64
+    let frames = 0u64
+    while w.motion.due != 0 {
+        assert pet_deadline(w) == w.motion.due && w.motion.due > now
+        now = w.motion.due
+        let s = windows(mut w,mut d,100,30,now)
+        seen += washes(s)
+        for r in s.runs { if r.wash { assert r.x+r.w <= 98 && r.bg == .Plan && r.to <= 100 } }
+        frames += 1
+        assert frames < 20
+    }
+    assert seen > 8 && pet_deadline(w) == 0
+}
+
+test "the pet walks from the welcome screen to the composer" {
+    let w = live_composer()
+    w.a.entries.clear()
+    w.a.version += 1
+    w.pets.color = true
+    w.pets.pixels = true
+    w.pets.bundled = ["Codex"]
+    w.prefs.set(.Pet,"Codex")
+    let d = Sides {}
+    let now = 1_000_000_000u64
+    let _ = windows(mut w,mut d,120,40,now)
+    assert w.motion.home_w > 0 && w.motion.walk_ms == 0
+    w.a.entries.push(session.Entry { role:.User,text:"Hello" })
+    w.a.version += 1
+    now += 1_000_000
+    let x = 1000u64
+    let y = 0u64
+    let frames = 0u64
+    let _ = windows(mut w,mut d,120,40,now)
+    while w.motion.due != 0 {
+        now = w.motion.due
+        let s = windows(mut w,mut d,120,40,now)
+        let pets = 0u64
+        for r in s.runs { if r.tile.id != 0 && r.tile.cols == 8 && r.tile.line == 0 { pets += 1; assert r.x <= x && r.y >= y; x = r.x; y = r.y } }
+        assert pets == 1
+        frames += 1
+        assert frames < 40
+    }
+    assert frames > 10 && x == 1+w.chat_left+d.panes.dock_left && y == 34
+}
+
+test "effects off, an unfocused window and an earlier session keep still" {
+    for quiet in ["off","away","resumed"] {
+        let w = live_composer()
+        w.a.entries.clear()
+        w.a.version += 1
+        w.pets.color = true
+        w.pets.pixels = true
+        w.pets.bundled = ["Codex"]
+        w.prefs.set(.Pet,"Codex")
+        if quiet == "off" { w.prefs.set(.Effects,"Off") }
+        let d = Sides {}
+        let _ = windows(mut w,mut d,120,40,1_000_000_000)
+        if quiet == "away" { w.focused = false }
+        if quiet == "resumed" { w.a.generation += 1; sync(mut w) }
+        w.a.entries.push(session.Entry { role:.User,text:"Hello" })
+        w.a.version += 1
+        let _ = windows(mut w,mut d,120,40,1_001_000_000)
+        assert w.motion.walk_at == 0
+        if quiet == "resumed" { continue }
+        toggle_mode(mut w)
+        let _ = windows(mut w,mut d,120,40,1_002_000_000)
+        assert w.motion.sweep_at == 0 && w.motion.due == 0
+    }
+}
+
+test "the theme list shows a theme before it is chosen" {
+    let w = fixture()
+    w.prefs.set(.Theme,"Monokai")
+    execute(mut w,"theme")
+    assert w.items[w.order[w.selected]].value == "Monokai" && has(frame(mut w,140,40),"Monokai ✓")
+    press(mut w,terminal.KEY_DOWN)
+    let s = frame(mut w,140,40)
+    assert s.theme.name == "Midnight" && w.prefs.value(.Theme) == "Monokai" && has(s,"Ask Codex")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert frame(mut w,140,40).theme.name == "Monokai"
+    execute(mut w,"theme")
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.prefs.value(.Theme) == "Midnight" && w.menu.is_empty()
+}
+
+test "every theme on offer has colors of its own" {
+    let w = fixture()
+    let seen: Vec<u32> = []
+    for name in w.prefs.options(.Theme) {
+        if name == "Auto" || name == "Terminal" { continue }
+        let base = paint.Theme { name:name.clone() }.rgb(.Base)
+        assert !seen.contains(base)
+        seen.push(base)
+    }
+    assert seen.len() == 8
+    execute(mut w,"theme")
+    assert w.items.len() == w.prefs.options(.Theme).len()
+}
+
+test "settings preview what they change and nothing in the picture can be clicked" {
+    let w = fixture()
+    execute(mut w,"settings")
+    let s = frame(mut w,140,40)
+    assert has(s,"Colors for the whole window.") && reads(s,"Resume the stream") && has(s,"9:41")
+    let known: Vec<paint.Action> = [.Dismiss,.Inside,.Category,.Search,.Choose,.Play,.Status,.Model,.Effort,.Usage,.Mode,.Palette,.Provider]
+    for h in s.hits { assert known.contains(h.action) || h.action == .None }
+    // Without room for the picture, its sentence takes the spare line.
+    assert reads(frame(mut w,80,24),"Colors for the whole window.") && !preview_room(w,80,24)
+    w.prefs.set(.Timestamps,"Off")
+    assert !has(frame(mut w,140,40),"9:41")
+    w.prefs.set(.Status,"Hidden")
+    w.prefs.set(.Pet,"Off")
+    let _ = frame(mut w,140,40)
+    for r in w.prefs.rows { assert !prefs.about(r.key).is_empty() }
+}

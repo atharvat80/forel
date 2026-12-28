@@ -1,0 +1,163 @@
+namespace composer
+
+fn roomy() -> tui.TextInputState {
+    tui.TextInputState.multiline().with_history_limit(ui.doc.HistoryLimit { edits:EDITS,bytes:REMEMBERED })
+}
+
+// Anchor and caret are grapheme boundaries in the underlying text, independent
+// of wrapping, scrolling and the screen coordinates of the current pane.
+pub struct Editor {
+    buffer: tui.TextInputState = roomy()
+    anchor: u64 = 0
+    revision: u64 = 0
+    x: u64 = 0
+    y: u64 = 0
+    width: u64 = 0
+    height: u64 = 0
+    drawn_rows: u64 = 0
+    top: u64 = 0
+    // The last change came from undo or redo.
+    replayed: bool = false
+    // Scrolled away from the caret, as it was then.
+    looking: bool = false
+    seen_caret: u64 = 0
+    seen_rev: u64 = 0
+    // The labels of long pastes in the text, in order.
+    folds: Vec<Fold> = []
+    past: Past = Past {}
+}
+
+pub fn Editor.text(e: Editor) -> str { e.buffer.text() }
+pub fn Editor.caret(e: Editor) -> u64 { e.buffer.caret() }
+pub fn Editor.is_empty(e: Editor) -> bool { e.buffer.is_empty() }
+pub fn Editor.marked(e: Editor) -> bool { e.anchor != e.caret() }
+pub fn Editor.bounds(e: Editor) -> (u64,u64) {
+    (paint.min(e.anchor,e.caret()),paint.max(e.anchor,e.caret()))
+}
+pub fn Editor.selected(e: Editor) -> str {
+    if !e.marked() { return "" }
+    let (a,b) = e.bounds()
+    unfold(e,a,b)
+}
+pub fn Editor.unmark(mut e: Editor) {
+    e.anchor = e.caret()
+    e.revision += 1
+}
+pub fn Editor.set_text(mut e: Editor,move text: str) {
+    e.buffer.set_text(move text)
+    e.folds.clear()
+    e.past = Past {}
+    e.top = 0
+    e.unmark()
+}
+pub fn Editor.clear(mut e: Editor) { e.set_text("") }
+pub fn Editor.replace_range(mut e: Editor,a: u64,b: u64,text: str) -> bool {
+    let (left,right) = whole(e,a,b)
+    let changed = splice(mut e,left,right,text)
+    e.unmark()
+    changed
+}
+pub fn Editor.insert(mut e: Editor,text: str) -> bool {
+    let (a,b) = e.bounds()
+    e.replace_range(a,b,text)
+}
+// The library's paste drops control sequences, and turns tabs into spaces.
+// Clean the text between tabs, so the tabs stay.
+priv fn pasted(raw: str) -> str {
+    let parts: Vec<str> = []
+    for part in raw.split("\t") {
+        let clean = tui.TextInputState.multiline()
+        let _ = clean.paste(part)
+        parts.push(clean.text())
+    }
+    std.text.join(parts,"\t")
+}
+pub fn Editor.paste(mut e: Editor,raw: str) -> bool {
+    let text = pasted(raw)
+    !text.is_empty() && e.insert(text)
+}
+
+// TextInputState owns navigation and undo history. Moving the caret must
+// never manufacture a document edit, even when crossing a hard line break.
+priv fn seek(mut e: Editor,pos: u64) {
+    let right = e.caret() < pos
+    let code = if right { terminal.KEY_RIGHT } else { terminal.KEY_LEFT }
+    while (if right { e.caret() < pos } else { e.caret() > pos }) {
+        let before = e.caret()
+        let _ = e.buffer.handle_key(tui.KeyEvent { code })
+        if e.caret() == before { break }
+    }
+    e.revision += 1
+}
+pub fn Editor.look(mut e: Editor,top: u64) {
+    e.top = top
+    e.looking = true
+    e.seen_caret = e.caret()
+    e.seen_rev = e.buffer.rev()
+}
+pub fn place(mut e: Editor,offset: u64) {
+    seek(mut e,offset)
+    e.unmark()
+}
+pub fn Editor.select_all(mut e: Editor) {
+    e.anchor = 0
+    seek(mut e,e.text().len())
+}
+
+priv fn offset_at(text: str,line: ui.tokens.TextLine,col: u64) -> u64 {
+    let pos = line.start
+    let x = 0u64
+    while pos < line.end {
+        let next = std.text.next_grapheme(text,pos)
+        x += paint.width(text[pos..next])
+        if x > col { break }
+        pos = next
+    }
+    pos
+}
+priv fn vertical(mut e: Editor,up: bool) {
+    let lines = wrap(e,e.width)
+    let i = if up { paint.sub(lines.line,1) } else { paint.min(lines.line+1,lines.rows.len()-1) }
+    if i != lines.line {
+        seek(mut e,offset_at(lines.text,lines.rows[i],lines.column))
+    }
+}
+
+pub fn navigation(c: u32) -> bool {
+    c == terminal.KEY_LEFT || c == terminal.KEY_RIGHT || c == terminal.KEY_UP || c == terminal.KEY_DOWN ||
+        c == terminal.KEY_HOME || c == terminal.KEY_END
+}
+pub fn Editor.key(mut e: Editor,k: tui.KeyEvent) {
+    let c = k.code
+    let shift = (k.mods & terminal.MOD_SHIFT) != 0
+    if navigation(c) {
+        let ev = k
+        ev.mods &= ~terminal.MOD_SHIFT
+        if !shift && ev.mods == 0 && e.marked() && (c == terminal.KEY_LEFT || c == terminal.KEY_RIGHT) {
+            let (a,b) = e.bounds()
+            seek(mut e,if c == terminal.KEY_LEFT { a } else { b })
+        } else if ev.mods == 0 && e.width > 0 && (c == terminal.KEY_UP || c == terminal.KEY_DOWN) {
+            vertical(mut e,c == terminal.KEY_UP)
+        } else { key(mut e.buffer,ev) }
+        let at = outside(e,e.caret(),c == terminal.KEY_LEFT || c == terminal.KEY_HOME)
+        if at != e.caret() { seek(mut e,at) }
+        if !shift { e.unmark() } else { e.revision += 1 }
+        return
+    }
+    if e.marked() {
+        if erasing(k) {
+            let _ = e.insert("")
+            return
+        }
+        // Let the normal input decoder validate printable keys, including
+        // modified Enter, before replacing the range as a single undo step.
+        let typed = tui.TextInputState.multiline()
+        key(mut typed,k)
+        if !typed.is_empty() { let _ = e.insert(typed.text()); return }
+    }
+    let before = e.caret()
+    let rev = e.buffer.rev()
+    press(mut e,k)
+    if rev != e.buffer.rev() { e.replayed = replaying(k) }
+    if e.caret() != before || rev != e.buffer.rev() { e.unmark() }
+}

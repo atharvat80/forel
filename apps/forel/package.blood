@@ -1,0 +1,22 @@
+Package {
+    caps: [.Env, .Fs, .Process, .Clock, .Stdio]
+    name: "forel"
+    entry: "forel.main"
+    ffi: Ffi { symbols: ["chdir"] }
+    deps: [
+        Dep { name: "session" }
+        Dep { name: "desk", caps: [.Env, .Process] }
+        Dep { name: "engine", caps: [.Process] }
+        Dep { name: "terminal", caps: [.Env], allow_ffi: true }
+        Dep { name: "platform", caps: [.Env, .Fs, .Process, .Clock, .Stdio], allow_ffi: true }
+        Dep { name: "tui", caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "prefs" }
+        Dep { name: "paint", caps: [.Env] }
+        Dep { name: "composer", caps: [.Env] }
+        Dep { name: "transcript", caps: [.Env] }
+        Dep { name: "image" }
+        Dep { name: "critters" }
+        Dep { name: "commands", caps: [.Env] }
+    ]
+}

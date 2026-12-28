@@ -1,0 +1,58 @@
+namespace forel
+
+// Looks up the folder that a conversation is about to open in. Git answers
+// slowly on some disks, so a child asks it while the screen goes on.
+@derive(std.Json)
+priv struct FolderReply { path: str = "", keys: Vec<str> = [] }
+// One at a time, for the conversation that waits for this folder.
+priv struct Lookup { client: u64 = 0, cwd: str = "" }
+const LOOKUP_LIMIT: u64 = 16_000_000_000
+
+priv fn folder_worker(args: Vec<str>) -> u8 needs { std.sys.Process, std.os.Libc } {
+    if args.len() != 2 { return 2 }
+    let found = platform.folder(args[1])
+    std.os.print(std.json.encode(FolderReply { path:found.path.clone(),keys:found.keys.clone() })) ?? { return 1 }
+    0
+}
+
+priv fn waits_for(a: session.App,job: Lookup) -> bool { a.gate.stage == .Find && a.client == job.client && a.gate.cwd == job.cwd }
+priv fn still_waits(w: desk.Workspace,sides: desk.Sides,job: Lookup) -> bool {
+    if waits_for(w.a,job) { return true }
+    for other in sides.mains { if waits_for(other.a,job) { return true } }
+    false
+}
+priv fn next_lookup(w: desk.Workspace,sides: desk.Sides) -> Option<Lookup> {
+    if w.a.gate.stage == .Find { return .Some(Lookup { client:w.a.client,cwd:w.a.gate.cwd.clone() }) }
+    for other in sides.mains {
+        if other.a.gate.stage == .Find { return .Some(Lookup { client:other.a.client,cwd:other.a.gate.cwd.clone() }) }
+    }
+    .None
+}
+// The answer goes to the conversation that asked, also when another is on screen.
+priv fn settle_folder(mut w: desk.Workspace,mut sides: desk.Sides,mut job: Lookup,reply: FolderReply) needs { std.sys.Fs } {
+    let done = std.mem.replace(mut job,Lookup {})
+    if waits_for(w.a,done) { tell_folder(mut w.a,done.cwd,reply); return }
+    for other in mut sides.mains { if waits_for(other.a,done) { tell_folder(mut other.a,done.cwd,reply); return } }
+}
+priv fn tell_folder(mut a: session.App,cwd: str,reply: FolderReply) needs { std.sys.Fs } {
+    if reply.path.is_empty() && folder_missing(cwd) { engine.folder_gone(mut a) }
+    else { engine.folder_found(mut a,reply.path,reply.keys,platform.same_folder(reply.path,a.began)) }
+}
+// Only when that is certain. A folder that did not answer may have settings.
+priv fn folder_missing(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") { return false }
+    let _ = try { std.sys.Fs.lstat(path)? } catch { e => { return e.kind is std.sys.IoKind.NotFound } }
+    false
+}
+priv fn folders(mut w: desk.Workspace,mut sides: desk.Sides,mut scout: Job,mut job: Lookup,now: u64) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if scout.running() && !still_waits(w,sides,job) { scout.stop() }
+    if !scout.running() {
+        job = next_lookup(w,sides) ?? { return false }
+        if !scout.start(worker(["--folder-worker",platform.locate(job.cwd,"")]),.None,Room {},LOOKUP_LIMIT,now) { settle_folder(mut w,mut sides,mut job,FolderReply {}) }
+        return true
+    }
+    let raw = scout.tick(now).text() ?? { return false }
+    settle_folder(mut w,mut sides,mut job,std.json.decode<FolderReply>(raw) ?? FolderReply {})
+    true
+}

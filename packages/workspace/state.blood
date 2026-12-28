@@ -1,0 +1,573 @@
+namespace desk
+
+// What is known of the terminal and the system. Every conversation has the same.
+@derive(Copy)
+pub struct Term {
+    ground: Option<u32> = .None
+    flat: bool = false
+    mac: bool = false
+    // The system asks for less motion. Read once at launch.
+    still: bool = false
+    // The terminal passes Cmd with a letter on to us.
+    cmd: bool = false
+}
+// The files of the folder, for the picker and for @ in a message.
+pub struct Files {
+    list: Vec<session.Choice> = []
+    index: commands.Index = commands.Index {}
+    from_picker: bool = false
+    loaded: bool = false
+    issue: str = ""
+    truncated: bool = false
+    revision: u64 = 0
+    // The folders the files are in, once @ has asked for them.
+    folders: Vec<str> = []
+    foldered: bool = false
+}
+// What has to be read from the folder. One read runs at a time.
+pub struct Load {
+    files: bool = false
+    diff: bool = false
+    branch: bool = false
+    // "branches" or "commits" while the list to review from is being read.
+    review: str = ""
+}
+pub struct Workspace {
+    a: session.App
+    prefs: prefs.Preferences
+    pane_action: str = ""
+    jump_entry: u64 = 0
+    navigation: str = ""
+    destination: str = ""
+    background: str = ""
+    resume_query: str = ""
+    resume_at: u64 = 0
+    sessions_visible: bool = false
+    // Where Sessions lists it, from 1. Zero until it is listed.
+    place: u64 = 0
+    // The Inspector shows the latest steps without scrolling.
+    steps_visible: bool = false
+    usage_visible: bool = false
+    page: UsagePage = UsagePage {}
+    file: FilePage = FilePage {}
+    confirm_thread: str = ""
+    exit_confirmed: bool = false
+    side_launch: bool = false
+    side_question: str = ""
+    side_choice: u64 = 0
+    side_action: str = ""
+    peer: str = ""
+    passive: bool = false
+    prompt: composer.Editor
+    removed_skills: Vec<session.Choice> = []
+    // The commands, and the skills, plugins and apps, that were used here, the latest last.
+    used_commands: Vec<str> = []
+    used_names: Vec<str> = []
+    // Text to send as soon as Codex is ready, unless it changes first.
+    awaiting: str = ""
+    // The images and skills it was sent with.
+    awaiting_with: str = ""
+    // Code or Plan, chosen while the conversation was still opening.
+    early_mode: Option<bool> = .None
+    // A message sent before the files it may mention were known.
+    held: str = ""
+    // When the user last stopped a turn.
+    interrupted_at: u64 = 0
+    removed_message: Option<session.Queued> = .None
+    removed_at: u64 = 0
+    draft: composer.Editor
+    query: tui.TextInputState
+    answer: composer.Editor
+    reveal_option: bool = false
+    question_height: u64 = 1
+    catalog: Vec<session.Choice>
+    items: Vec<session.Choice> = []
+    order: Vec<u64> = []
+    menu: str = ""
+    selected: u64 = 0
+    browser: Browser = Browser {}
+    picker: Picker = Picker {}
+    // The menus that lead to this one, the first one first. `from` is the same
+    // for a menu that a choice is about to open.
+    trail: Vec<Step> = []
+    from: Vec<Step> = []
+    dismissed: bool = false
+    // The last dialog closed because of a choice in it, not to go back.
+    chose: bool = false
+    inline_menu: Inline = .None
+    replace_from: u64 = 0
+    files: Files = Files {}
+    find: Find
+    recall: Recall = Recall {}
+    // The skills of drafts that an earlier prompt replaced, and of those prompts.
+    swapped: Vec<(str,Vec<session.Choice>)> = []
+    // Prompts from the conversation this one was opened from.
+    earlier: Past = Past {}
+    prompts: Prompts = Prompts {}
+    log: PromptLog = PromptLog {}
+    rewind_turn: str = ""
+    // The first Esc was pressed. Another one opens the earlier messages.
+    primed: bool = false
+    diagrams: transcript.Diagrams = transcript.Diagrams {}
+    history: transcript.Cache = transcript.Cache {}
+    preview_thread: str = ""
+    preparing: RecoveryLayout = RecoveryLayout {}
+    recovery_place: Option<RecoveryPlace> = .None
+    view: View = View {}
+    feedback: Feedback = Feedback {}
+    note: composer.Editor
+    extras: Vec<Extra> = []
+    // Whose instructions went along with the comments being sent.
+    sent_extra: str = ""
+    source_text: str = ""
+    preview_text: str = ""
+    confirming: str = ""
+    previous: session.Focus = .Chat
+    chat_top: u64 = 2
+    // The version of a plan whose last line has been on screen in the reader.
+    plan_read: str = ""
+    // Where the conversation and an open document start inside this pane.
+    chat_left: u64 = 0
+    doc_left: u64 = 0
+    // The column between them while they share the window, or zero.
+    divider: u64 = 0
+    // Columns of the whole window, or zero when a side chat needs them.
+    room: u64 = 0
+    // First row of a docked approval, or the height of the screen.
+    dock_top: u64 = 0
+    term: Term = Term {}
+    agent_target: str = ""
+    team: Team = Team {}
+    chat_height: u64 = 0
+    toggled: u64 = 0
+    tool_target: u64 = 0
+    tool_group: bool = false
+    hover: paint.Hit = paint.Hit {}
+    drag_track: str = ""
+    grab: u64 = 0
+    select: Select = Select {}
+    doc_select: DocSelect = DocSelect {}
+    gesture: composer.Gesture = composer.Gesture {}
+    pointer_time: u64 = 1
+    transfer: Transfer = Transfer {}
+    agent_feedback: str = ""
+    export: Export = Export {}
+    burst: Burst = Burst {}
+    handoff: str = ""
+    // The screen has to close for an editor: on the draft, or on a file.
+    external: bool = false
+    // What the terminal host is asked to do, the first request first.
+    effects: Vec<Effect> = []
+    // The link under the pointer.
+    hover_link: str = ""
+    // A tool line that was pressed but not released yet.
+    pressed: paint.Hit = paint.Hit {}
+    // The chat's size on the last frame.
+    laid_cols: u64 = 0
+    laid_height: u64 = 0
+    // Where the end was when it was last followed.
+    caught: Caught = Caught {}
+    focused: bool = true
+    vim_normal: bool = false
+    // The first g of gg.
+    vim_g: bool = false
+    request_id: str = ""
+    raw_approval: bool = false
+    more_offers: bool = false
+    // A long request fills the window until it is answered.
+    request_full: bool = false
+    approval_top: u64 = 0
+    skip_confirm: bool = false
+    // Full access was chosen, but not confirmed yet.
+    access_asked: bool = false
+    guard: Guard = Guard {}
+    // The key that brings the keyboard back to a card in another part of the screen.
+    reach: str = ""
+    // The digit that picked an option, in case it began a longer answer.
+    digit: u32 = 0
+    prefs_failed: bool = false
+    review_failed: bool = false
+    notes_file: session.Local = session.Local {}
+    resume_on_ready: bool = false
+    fork_on_ready: bool = false
+    // The command line asked for sessions of every folder.
+    everywhere_on_ready: bool = false
+    opening: Opening = Opening {}
+    // The sessions were listed for it.
+    opening_list: bool = false
+    // The list of sessions was opened to fork one.
+    forking: bool = false
+    // This list shows them all, whatever the setting says.
+    everywhere: bool = false
+    loaded_thread: str = ""
+    open_since: u64 = 0
+    folder_asked: bool = false
+    trust_asked: bool = false
+    // The one a question is about.
+    plugin: session.Registration = session.Registration { name:"",status:"" }
+    hooks: Vec<session.Hook> = []
+    // The action whose key is being changed, and whether it keeps the others.
+    key_id: str = ""
+    key_more: bool = false
+    keys_wanted: bool = false
+    keymap: Keymap = Keymap {}
+    // The activity layout that all conversations had last.
+    shared_activity: str = ""
+    // Chosen in the model picker, until its level is too.
+    next_model: str = ""
+    // A worktree made for this conversation, until that is recorded.
+    new_tree: str = ""
+    // The file that says whose it is.
+    tree_record: str = ""
+    slow_open: bool = false
+    project: str = ""
+    // The folder that name, the files and the branch were read for.
+    folder: str = ""
+    animation: u64 = 0
+    pet: PetClock = PetClock {}
+    motion: Motion = Motion {}
+    talk: Talk = Talk {}
+    wave: Wave = Wave {}
+    sample: Preview = Preview {}
+    pets: PetBook = PetBook {}
+    replay: Replay = Replay {}
+    generation: u64 = 0
+    load: Load = Load {}
+    // The newest turn when the working tree was read, or "running" during one.
+    diff_turn: str = ""
+    review_issue: str = ""
+    // Opened on the home screen, without asking for a new thread.
+    home: bool = false
+    // A docked pane has the keyboard.
+    pane_focus: bool = false
+    stop_overdue: bool = false
+    spelling: bool = false
+    spell: Spell = Spell {}
+}
+
+pub fn create(move preferences: prefs.Preferences, demo: bool) -> Workspace {
+    let w = Workspace {
+        a: session.App { demo }, prefs: move preferences, catalog: commands.catalog(),
+        prompt: composer.Editor {}, draft: composer.Editor {},
+        note: composer.Editor {},
+        find: Find { query:tui.TextInputState.single_line() },
+        query: tui.TextInputState.single_line(), answer: composer.Editor { buffer:tui.TextInputState.single_line() }
+    }
+    sync_prefs(mut w)
+    w.vim_normal = w.prefs.on(.Vim)
+    w.shared_activity = w.prefs.value(.Activity)
+    let keys = w.prefs.keys.clone()
+    set_keys(mut w,keys)
+    w
+}
+pub fn inherit_prefs(mut w: Workspace,preferences: prefs.Preferences) {
+    let old = w.prefs.clone()
+    let shared = preferences.value(.Activity)
+    let own = w.shared_activity == shared && w.a.side.serial != 0
+    w.prefs = preferences.clone()
+    // A side chat keeps the activity layout chosen in it until everyone's changes.
+    if own { w.prefs.set(.Activity,old.value(.Activity)) }
+    w.shared_activity = shared
+    w.prefs.dirty = false
+    prefs_changed(mut w,old)
+    let keys = w.prefs.keys.clone()
+    if !same_keys(old.keys,keys) { set_keys(mut w,keys) }
+}
+// What this conversation is shown with depends on some preferences. Every change
+// of them ends here, whether it was made in this conversation or in another one.
+priv fn prefs_changed(mut w: Workspace,old: prefs.Preferences) {
+    sync_prefs(mut w)
+    if w.prefs.value(.Vim) != old.value(.Vim) { w.vim_normal = w.prefs.on(.Vim); w.vim_g = false }
+    if w.prefs.folded() != old.folded() {
+        for e in mut w.a.entries { e.summary_fold = 0; if e.role == .Tool || e.role == .Reasoning { e.fold = 0 } }
+        invalidate_activity(mut w)
+    }
+    if w.prefs.value(.Finder) != old.value(.Finder) {
+        // Whatever shows files now shows what the new finder gives.
+        if w.menu == FILES_MENU { load_picker(mut w); refilter(mut w) }
+        else { reset_files(mut w); if w.inline_menu == .Files { completion(mut w) } }
+    }
+    if w.menu == SETTINGS_MENU { w.items = prefs.choices(w.prefs); refilter(mut w) }
+}
+// Every open conversation has the same preferences.
+pub fn share_prefs(mut w: Workspace,mut d: Sides) {
+    if !w.prefs.dirty { return }
+    let now = w.prefs.clone()
+    others_mut(mut d) { one => inherit_prefs(mut one,now) }
+}
+priv fn sync_prefs(mut w: Workspace) {
+    w.a.activity = if w.prefs.value(.Activity) == "Summary" { .Compact } else { .Detailed }
+}
+priv fn scroll(mut w: Workspace, up: bool, n: u64) {
+    let end = paint.sub(w.history.rows.len(),w.chat_height)
+    w.a.scroll = if up { paint.sub(w.a.scroll,n) } else { paint.min(end,w.a.scroll+n) }
+    w.a.following = w.a.scroll == end
+}
+priv fn mode(mut w: Workspace, plan: bool) {
+    if w.a.planning != plan { w.a.dirty = true; w.motion.sweep = true }
+    w.a.planning = plan
+    w.a.book.planning = plan
+    if (w.a.thread_id.is_empty() || !w.a.ready) && !w.a.demo { w.early_mode = .Some(plan) }
+    if !w.a.queued.is_empty() && (w.a.queued[0].kind == .Plan) != plan {
+        session.pause_queue(mut w.a,"Mode changed")
+        w.a.hint = "Queue paused after mode change. Open /queue to edit."
+    }
+}
+
+// Shift+Tab and the footer switch the next message between Code and Plan.
+// A running turn keeps the mode it started with, and the footer says so.
+priv fn toggle_mode(mut w: Workspace) {
+    if w.a.side.serial != 0 { let _ = blocked(mut w,"plan"); return }
+    mode(mut w,!w.a.planning)
+}
+priv fn mode_ink(w: Workspace) -> paint.Ink { if w.a.planning { .Plan } else { .Accent } }
+priv fn mode_label(w: Workspace) -> str {
+    let name = if w.a.planning { "Plan" } else { "Code" }
+    if w.a.busy && !w.a.reviewing && w.a.planning != (w.a.kind == .Plan) { "$name next" } else { name }
+}
+
+const NOT_RUN: str = "Codex is not ready. Press Enter again to run it."
+const WAITING: str = "Sends when Codex is ready"
+priv fn drop_model_picker(mut w: Workspace) {
+    if (w.a.close_model_picker || w.generation != w.a.generation) && choosing_model(w) {
+        if !w.a.queued.is_empty() { session.pause_queue(mut w.a,"Model selection interrupted") }
+        dismiss(mut w)
+    }
+    w.a.close_model_picker = false
+}
+// Another conversation stands here now, so nothing of the last one stays.
+priv fn start_generation(mut w: Workspace) {
+    if browsing(w) || !w.a.listing.name.is_empty() { dismiss(mut w) }
+    w.generation = w.a.generation
+    w.pet = PetClock {}
+    w.motion = Motion {}
+    w.removed_message = .None
+    w.diagrams = transcript.Diagrams {}
+    reset_files(mut w)
+    w.load.diff = false
+    w.load.branch = !w.a.demo && !w.a.project.is_empty()
+    w.history.width = 0
+    w.view = View {}
+    w.feedback = Feedback {}
+    w.confirming = ""
+    w.note.clear()
+    w.extras.clear()
+    w.draft.clear()
+    w.doc_select.selected = false
+    w.select.selection = false
+    name_folder(mut w)
+    if w.generation > 1 && w.prefs.on(.Recaps) && !w.a.entries.is_empty() { w.a.hint = "Loaded ${w.a.entries.len()} messages and actions" }
+}
+priv fn refresh_history(mut w: Workspace) {
+    w.a.refresh_history = false
+    w.history.width = 0
+    if w.view.kind == .Plan && w.view.entry < w.a.entries.len() && w.a.entries[w.view.entry].submitted &&
+        w.view.text == w.a.entries[w.view.entry].text { w.view.title = "Submitted plan" }
+}
+priv fn resume_when_ready(mut w: Workspace) {
+    w.resume_on_ready = false
+    if !blocked(mut w,"resume") { browse_sessions(mut w,w.fork_on_ready,w.everywhere_on_ready) }
+    w.fork_on_ready = false
+    w.everywhere_on_ready = false
+}
+priv fn list_changes(mut w: Workspace) {
+    if w.a.plugins_changed {
+        w.a.plugins_changed = false
+        if w.menu == PLUGINS_MENU && !w.browser.detail { browse(mut w,true) }
+    }
+    // Back to the list, because the next one may need a decision too.
+    if w.a.hooks_changed { w.a.hooks_changed = false; if w.menu.is_empty() { let said = w.a.hint.clone(); list_hooks(mut w); w.a.hint = said } }
+}
+// The text of a goal that was not set goes back to the draft, or waits in the queue.
+priv fn recover_goal(mut w: Workspace) {
+    if w.prompt.is_empty() {
+        w.prompt.set_text(w.a.goal.draft.clone())
+        w.dismissed = true
+        for image in std.mem.take(mut w.a.goal.images) { if !w.a.attachments.contains(image) { w.a.attachments.push(image.clone()) } }
+    } else if w.a.goal.edit { w.a.hint = "Finish your draft before editing the goal" }
+    else {
+        w.a.queued.push(session.Queued { text:w.a.goal.draft.clone(),editable:w.a.goal.draft.clone(),kind:composer_kind(w),recover_only:true,images:std.mem.take(mut w.a.goal.images) })
+        session.pause_queue(mut w.a,"Goal not set")
+        w.a.hint = "Goal not set. Its text is saved in /queue"
+    }
+    w.a.goal.draft = ""
+}
+priv fn recover_rejected(mut w: Workspace,pending: session.Queued) {
+    if draft_free(w) && (pending.kind == .Review || pending.kind == composer_kind(w)) {
+        restore_draft(mut w,pending)
+    } else {
+        w.a.queued.push(pending.clone())
+        session.pause_queue(mut w.a,"Request rejected")
+        w.a.hint = "Rejected request saved in /queue"
+    }
+}
+priv fn front_changed(mut w: Workspace,move id: str) {
+    w.a.request_end = 1
+    w.raw_approval = false
+    w.more_offers = false
+    if w.a.requests.is_empty() { w.request_full = false }
+    w.a.refresh_history = true
+    w.approval_top = 0
+    w.skip_confirm = false
+    if w.menu == engine.TASK_APPROVALS { dismiss(mut w) }
+    w.request_id = move id
+    w.guard.read = false
+    w.guard.wider = ""
+    w.guard.shown = false
+    w.digit = 0
+    w.reveal_option = true
+    w.answer.set_text(w.a.answer.clone())
+}
+priv fn fill_listing(mut w: Workspace) {
+    let name = std.mem.take(mut w.a.picker)
+    if w.menu != name || w.a.listing.name != name { return }
+    if name == engine.RESUME_MENU { show_sessions(mut w); return }
+    if name == engine.MODEL_MENU { show_models(mut w); return }
+    w.items = std.mem.take(mut w.a.listing.results)
+    if name == engine.EFFORT_MENU { show_effort(mut w); return }
+    refilter(mut w)
+    if w.query.is_empty() { show_current(mut w) }
+}
+priv fn take_summary(mut w: Workspace) {
+    let dirty = w.prefs.dirty
+    w.prefs.set(.Summary, w.a.config)
+    w.prefs.dirty = dirty
+    w.a.config = ""
+    if w.menu == SETTINGS_MENU { w.items = prefs.choices(w.prefs); refilter(mut w) }
+}
+pub fn sync(mut w: Workspace,shown: bool = true) {
+    keep_usage(mut w)
+    reconcile_skills(mut w)
+    drop_model_picker(mut w)
+    if w.generation != w.a.generation { start_generation(mut w) }
+    if w.folder != w.a.project && !w.folder.is_empty() {
+        // Another client moved this conversation.
+        name_folder(mut w)
+        reset_files(mut w)
+        w.load.branch = !w.a.demo
+        if wants_diff(w) { w.load.diff = true }
+    }
+    if w.a.rewound { w.a.rewound = false; after_rewind(mut w) }
+    if w.a.refresh_history { refresh_history(mut w) }
+    if w.a.feedback_sent {
+        w.a.feedback_sent = false
+        w.history.width = 0
+        let group = std.mem.take(mut w.sent_extra)
+        set_extra(mut w,group,"")
+    }
+    if w.a.unlimited { w.a.unlimited = false; confirm_access(mut w) }
+    if w.a.voice.updated { fill_voice_menu(mut w) }
+    if w.a.inventory.updated { inventory_ready(mut w) }
+    if w.a.skills_ready {
+        w.a.skills_ready = false
+        if !w.a.skills.is_empty() { completion(mut w) }
+    }
+    // Asking for the skills again here would never end when there are none.
+    if w.a.mentions_ready { w.a.mentions_ready = false; completion(mut w) }
+    if w.resume_on_ready && w.a.ready { resume_when_ready(mut w) }
+    send_waiting(mut w)
+    list_changes(mut w)
+    show_trees(mut w)
+    choose_folder(mut w)
+    ask_trust(mut w)
+    sync_goal(mut w)
+    if w.a.restore is .Some(pending) { recover_rejected(mut w,pending); w.a.restore = .None }
+    if engine.asking(w.a) && w.a.requests[0].expired { w.skip_confirm = false }
+    let id = if w.a.requests.is_empty() { "" } else { w.a.requests[0].id.clone() }
+    if id != w.request_id { front_changed(mut w,move id) }
+    if !w.a.picker.is_empty() { fill_listing(mut w) }
+    if !w.a.config.is_empty() { take_summary(mut w) }
+    deliver_queue(mut w,shown)
+}
+priv fn sync_goal(mut w: Workspace) {
+    if w.a.goal.ask && w.menu.is_empty() { w.a.goal.ask = false; confirm_goal(mut w) }
+    if w.a.goal.edit && w.a.goal.draft.is_empty() && !w.prompt.text().starts_with("/goal") { w.a.goal.edit = false }
+    if !w.a.goal.draft.is_empty() { recover_goal(mut w) }
+}
+
+
+priv fn name_folder(mut w: Workspace) {
+    w.folder = w.a.project.clone()
+    let parts = w.folder.split("/")
+    if !parts.is_empty() { w.project = parts[parts.len()-1].clone() }
+}
+
+priv fn reset_files(mut w: Workspace) {
+    w.files.list.clear()
+    w.files.index = commands.Index {}
+    w.files.revision += 1
+    w.files.issue = ""
+    w.files.truncated = false
+    w.files.loaded = false
+    w.files.from_picker = false
+    w.load.files = false
+    w.files.folders.clear()
+    w.files.foldered = false
+}
+
+// Git lists files only. A folder is every part of a path before its name.
+priv fn find_folders(mut w: Workspace,q: str,limit: u64) -> Vec<str> {
+    if !w.files.foldered {
+        w.files.foldered = true
+        w.files.folders.clear()
+        let last = ""
+        for file in w.files.list {
+            let cut = file.label.rfind("/") ?? { continue }
+            let dir = file.label[0..cut+1].clone()
+            if dir == last { continue }
+            for i in 0..dir.len() {
+                if dir.byte(i) != '/' { continue }
+                // The file before this one already named the folders they share.
+                if !last.starts_with(dir[0..i+1]) { w.files.folders.push(dir[0..i+1].clone()) }
+            }
+            last = move dir
+        }
+    }
+    let out: Vec<str> = []
+    // Those that begin with the letters come before those with a part that does.
+    for whole in [true,false] {
+        for name in w.files.folders {
+            if out.len() >= limit { return out }
+            let low = std.text.lower(name)
+            if (if whole { low.starts_with(q) } else { low.contains("/$q") }) && !out.contains(name) { out.push(name.clone()) }
+        }
+    }
+    out
+}
+
+priv fn find_files(mut w: Workspace,query: str,limit: u64) -> Vec<u64> {
+    if w.files.index.len() != w.files.list.len() { w.files.index = commands.index(w.files.list) }
+    w.files.index.find(query,limit)
+}
+priv fn load_picker(mut w: Workspace) {
+    reset_files(mut w)
+    w.files.issue = "Loading…"
+    w.files.from_picker = true
+    w.load.files = true
+    w.items.clear()
+}
+priv fn open_files(mut w: Workspace) {
+    load_picker(mut w)
+    open(mut w,FILES_MENU,[])
+}
+
+pub fn files_ready(mut w: Workspace) {
+    w.load.files = false
+    w.files.loaded = true
+    w.files.index = commands.Index {}
+    w.files.from_picker = false
+    w.files.foldered = false
+    if w.menu == FILES_MENU {
+        w.items = w.files.list.clone()
+        refilter(mut w)
+    } else if w.menu.is_empty() && w.a.focus == .Chat {
+        if w.a.hint == LOADING_FILES { w.a.hint = w.files.issue.clone() }
+        completion(mut w)
+        let held = std.mem.take(mut w.held)
+        if !held.is_empty() && held == w.prompt.text() && w.a.requests.is_empty() { primary_action(mut w) }
+    }
+}
+
+pub fn wants_diff(w: Workspace) -> bool {
+    w.view.kind == .Changes && w.view.key == "worktree" || w.feedback.open
+}

@@ -1,0 +1,139 @@
+namespace engine
+
+priv fn answer_last(mut a: session.App,body: str) { let id = a.rpc[a.rpc.len()-1].id.clone(); receive(mut a,"{\"id\":$id,$body}") }
+priv const FAILS: str = "\"error\":{\"message\":\"No catalog\"}"
+priv const FIRST: str = "\"result\":{\"data\":[{\"model\":\"one\",\"defaultReasoningEffort\":\"deep\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"deep\"},{\"reasoningEffort\":\"deeper\"}],\"serviceTiers\":[{\"id\":\"priority\",\"name\":\"Fast\"}]}]}"
+// The conversation of provider "a", with its list, has moved on to provider "b".
+priv fn moved_on() -> session.App {
+    let a = session.App { thread_id:"t",ready:true,provider:"a",model:"one" }
+    load_models(mut a)
+    answer_last(mut a,FIRST)
+    assert models_ready(a) && efforts(a).len() == 2 && has_fast(a)
+    a.provider = "b"
+    a.model = "one"
+    a
+}
+
+test "a failed lookup never passes the list of another provider off as its own" {
+    let a = moved_on()
+    load_models(mut a)
+    // Its levels are not offered in the meantime either.
+    assert !models_ready(a) && efforts(a).len() == 4 && !has_fast(a) && model_levels(a,"one").is_empty()
+    answer_last(mut a,FAILS)
+    assert !models_ready(a) && efforts(a).len() == 4 && !has_fast(a) && a.hint.is_empty() && a.entries.is_empty()
+    let n = a.outbox.len()
+    load_models(mut a)
+    assert a.outbox.len() == n
+}
+
+test "a choice asks for the list again, and does without one after that" {
+    let a = moved_on()
+    load_models(mut a)
+    answer_last(mut a,FAILS)
+    for (command,answer,model,effort) in [("local",FAILS,"local",""),("m","\"result\":{\"data\":[{\"model\":\"m\",\"supportedReasoningEfforts\":[]}]}","m","")] {
+        choose_model(mut a,command)
+        assert selecting(a) && a.outbox[a.outbox.len()-1].contains("model/list") && a.model != model
+        answer_last(mut a,answer)
+        assert a.model == model && a.effort == effort
+    }
+    // Now there is a list, so it counts.
+    choose_model(mut a,"one")
+    assert a.model == "m" && a.hint.contains("unavailable")
+    let b = moved_on()
+    load_models(mut b)
+    answer_last(mut b,FAILS)
+    step_effort(mut b,true)
+    answer_last(mut b,FAILS)
+    assert b.effort == "high" && !selecting(b)
+    open_efforts(mut b)
+    answer_last(mut b,FAILS)
+    assert b.listing.error.is_empty() && b.listing.results.len() == 5
+}
+
+test "a list that arrives after the provider changed belongs to the old one" {
+    let a = session.App { thread_id:"t",ready:true,provider:"a",model:"one" }
+    load_models(mut a)
+    a.provider = "b"
+    answer_last(mut a,FIRST)
+    assert !models_ready(a) && !has_fast(a)
+    load_models(mut a)
+    assert a.outbox.len() == 2 && a.outbox[1].contains("\"modelProvider\":\"b\"")
+    // A choice made before the change is looked up where it applies.
+    let c = session.App { thread_id:"t",ready:true,provider:"a",model:"x" }
+    choose_model(mut c,"one")
+    c.provider = "b"
+    answer_last(mut c,FIRST)
+    assert c.model == "x" && c.outbox.len() == 2 && c.outbox[1].contains("\"modelProvider\":\"b\"") && selecting(c)
+}
+
+test "the picker shares discovery with startup and keeps hidden model settings" {
+    let a = live()
+    load_models(mut a)
+    open_models(mut a)
+    assert a.outbox.len() == 1 && a.listing.id == "3" && !selecting(a)
+    assert a.outbox[0].contains("\"includeHidden\":true") && a.outbox[0].contains("\"modelProvider\":\"p\"")
+    receive(mut a,CATALOG)
+    assert a.picker == MODEL_MENU && a.listing.results.len() == 1 && a.listing.results[0].label == "m"
+    assert a.catalog.models.len() == 2 && has_fast(a)
+    a.model = "slow"
+    assert efforts(a).len() == 1 && efforts(a)[0].value == "medium"
+    a.provider = "other"
+    assert model_choices(a).is_empty()
+    retry_listing(mut a)
+    assert a.outbox[1].contains("\"modelProvider\":\"other\"") && a.outbox[1].contains("\"includeHidden\":true")
+    answer_last(mut a,FIRST)
+    assert model_choices(a).len() == 1 && model_choices(a)[0].value == "one"
+}
+
+test "failed, malformed and empty refreshes preserve the usable catalog" {
+    let a = live()
+    load_models(mut a)
+    receive(mut a,CATALOG)
+    for body in [FAILS,"\"result\":{}","\"result\":{\"data\":[{\"model\":\"incomplete\"},{}]}","\"result\":{\"data\":[]}"] {
+        open_models(mut a)
+        answer_last(mut a,body)
+        assert a.listing.id.is_empty() && has_fast(a) && a.catalog.models.len() == 2
+        assert model_choices(a)[0].value == "m" && model_levels(a,"m").len() == 3
+    }
+}
+
+test "only a model that lists its inputs without pictures is refused them" {
+    for (inputs,refused) in [("",false),(",\"inputModalities\":[\"text\"]",true),(",\"inputModalities\":[\"text\",\"image\"]",false)] {
+        let a = session.App { provider:"p",model:"m" }
+        assert read_models(mut a,std.json.Value.parse("[{\"model\":\"m\"$inputs}]") ?? .Null)
+        assert picture_issue(a,["/a.png"]).is_empty() != refused && picture_issue(a,[]).is_empty()
+    }
+}
+
+priv const TWO_MODELS: str = "\"result\":{\"data\":[{\"model\":\"a\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"high\"}],\"defaultReasoningEffort\":\"low\"},{\"model\":\"b\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"high\"}],\"defaultReasoningEffort\":\"low\",\"serviceTiers\":[{\"id\":\"priority\",\"name\":\"Fast\"}]}]}"
+priv fn waiting_models(background: bool) -> session.App {
+    let a = session.App { ready:true,thread_id:"t",provider:"p",model:"m" }
+    if background { load_models(mut a) }
+    a
+}
+test "the last of several early model choices wins" {
+    // Whichever list arrives first settles them, and the other changes nothing.
+    for late in [false,true] {
+        let a = waiting_models(true)
+        choose_model(mut a,"a --reasoning=high")
+        choose_model(mut a,"b")
+        step_effort(mut a,true)
+        set_fast(mut a,"on")
+        set_fast(mut a,"off")
+        set_fast(mut a,"on")
+        assert a.outbox.len() == 2 && a.model == "m" && selecting(a)
+        let ids = [a.rpc[0].id.clone(),a.rpc[1].id.clone()]
+        let first = if late { 1u64 } else { 0u64 }
+        receive(mut a,"{\"id\":${ids[first]},$TWO_MODELS}")
+        assert a.model == "b" && a.effort == "high" && a.picks.tier == "priority" && !selecting(a)
+        choose_model(mut a,"a")
+        receive(mut a,"{\"id\":${ids[1-first]},$TWO_MODELS}")
+        assert a.model == "a" && a.effort.is_empty() && !a.queue_paused
+    }
+    // One that is not there leaves the choice before it, and says so.
+    let a = waiting_models(false)
+    choose_model(mut a,"a")
+    choose_model(mut a,"nope")
+    receive(mut a,"{\"id\":${a.rpc[0].id},$TWO_MODELS}")
+    assert a.model == "a" && a.hint.contains("'nope' is unavailable")
+}

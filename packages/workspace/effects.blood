@@ -1,0 +1,100 @@
+namespace desk
+
+// What a conversation asks the terminal host to do. The workspace reads no
+// file and reaches no clipboard, so it queues the request and the host takes
+// it from there. Requests are taken in the order they were made.
+@derive(std.Eq)
+pub enum Effect {
+    // Text for the clipboard. The answer is `clipboard_result`.
+    Copy(str)
+    // What the clipboard holds, for wherever the keyboard is.
+    Paste
+    // An image to attach, as typed. The answer is `image_result`.
+    Attach(str)
+    // The conversation as Markdown, to this path as typed. `identity` is what
+    // the file in the way was when the user agreed to replace it.
+    Save { path: str, identity: str }
+    // The links of the conversation that still lead somewhere, for `show_links`.
+    Links
+    // A linked file to show in its folder.
+    Reveal(str)
+    // A link to follow. `editor` sends a file to the editor although files
+    // open here.
+    Open { link: str, editor: bool }
+    // Files dropped on the composer, and the pasted text they came from. The
+    // answer is `drop_result`.
+    Drop { paths: Vec<str>, text: str }
+    // A notification to try the setting out.
+    Ring
+    // A file for an editor that needs the whole terminal. The host asks for
+    // this itself, of the main conversation, once the screen has to close.
+    Edit { path: str, line: u64, col: u64 }
+}
+
+// One number for each kind, whatever it carries.
+priv const OPEN: u64 = 6
+priv const RING: u64 = 8
+priv const EDIT: u64 = 9
+priv fn Effect.slot(e: Effect) -> u64 {
+    match e {
+        .Copy(_) => 0, .Paste => 1, .Attach(_) => 2, .Save { .. } => 3, .Links => 4,
+        .Reveal(_) => 5, .Open { .. } => OPEN, .Drop { .. } => 7, .Ring => RING, .Edit { .. } => EDIT
+    }
+}
+// Nothing to copy, attach, show or follow.
+priv fn Effect.idle(e: Effect) -> bool {
+    match e {
+        .Copy(text) => text.is_empty()
+        .Attach(path) => path.is_empty()
+        .Save { path,.. } => path.is_empty()
+        .Reveal(link) => link.is_empty()
+        .Open { link,.. } => link.is_empty()
+        .Drop { paths,.. } => paths.is_empty()
+        _ => false
+    }
+}
+priv fn Workspace.queued(w: Workspace,slot: u64) -> u64 {
+    for i in 0..w.effects.len() { if w.effects[i].slot() == slot { return i } }
+    w.effects.len()
+}
+// A second request of a kind replaces the first one that is still waiting, so
+// the last copy is the one that reaches the clipboard. An empty one only
+// takes the first back.
+pub fn Workspace.ask(mut w: Workspace,move e: Effect) {
+    let old = w.queued(e.slot())
+    if old < w.effects.len() { let _ = w.effects.remove(old) ?? { return } }
+    if !e.idle() { w.effects.push(move e) }
+}
+pub fn Workspace.asks(w: Workspace,e: Effect) -> bool {
+    for one in w.effects { if one == e { return true } }
+    false
+}
+priv fn Workspace.take(mut w: Workspace,slot: u64) -> Option<Effect> {
+    let e = w.effects.remove(w.queued(slot)) ?? { return .None }
+    .Some(move e)
+}
+// The first request that is answered as soon as the host looks. There is at
+// most one of each kind, so the queue stays short.
+pub fn Workspace.next(mut w: Workspace) -> Option<Effect> {
+    for i in 0..w.effects.len() {
+        let slot = w.effects[i].slot()
+        if slot == OPEN || slot == RING || slot == EDIT { continue }
+        let e = w.effects.remove(i) ?? { return .None }
+        return .Some(move e)
+    }
+    .None
+}
+// The others wait until their time has come: a link until everything else a
+// key asked for is done, the ring for the frame, the file for the screen to close.
+pub fn Workspace.take_link(mut w: Workspace) -> Option<Effect> { w.take(OPEN) }
+pub fn Workspace.take_ring(mut w: Workspace) -> bool { w.take(RING) is .Some(_) }
+pub fn Workspace.take_edit(mut w: Workspace) -> Option<Effect> { w.take(EDIT) }
+// The text that waits for the clipboard, and the link that waits to be followed.
+pub fn Workspace.copying(w: Workspace) -> str {
+    for one in w.effects { if one is .Copy(text) { return text.clone() } }
+    ""
+}
+pub fn Workspace.link(w: Workspace) -> str {
+    for one in w.effects { if one is .Open { link,.. } { return link.clone() } }
+    ""
+}

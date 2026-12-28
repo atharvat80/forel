@@ -1,0 +1,173 @@
+namespace transcript
+
+// An amended plan reads as what changed. The plan it amends is still above it,
+// and the whole text is one key away.
+
+// The proposal that entry i amends. A plan that was already submitted, or one
+// with little in common, is not amended but replaced.
+pub fn amends(entries: Vec<session.Entry>,i: u64) -> Option<u64> {
+    if i >= entries.len() || entries[i].role != .Plan { return .None }
+    let j = i
+    while j > 0 {
+        j -= 1
+        let e = entries[j]
+        if e.role != .Plan || e.status != .Completed || e.text.trim().is_empty() { continue }
+        if e.submitted { return .None }
+        if entries[i].status == .Completed {
+            let change = plan_change(e.text,entries[i].text)
+            if change.added+change.removed > change.total { return .None }
+        }
+        return .Some(j)
+    }
+    .None
+}
+priv fn amended(entries: Vec<session.Entry>,i: u64) -> bool {
+    for j in i+1..entries.len() {
+        if entries[j].role != .Plan || entries[j].status != .Completed { continue }
+        return if amends(entries,j) is .Some(at) { at == i } else { false }
+    }
+    false
+}
+
+// Markdown signs would read as part of the change next to its own + and −.
+priv fn plan_line(kind: u8,source: str) -> DiffLine {
+    let text = source.replace("\t","    ").trim_end().clone()
+    let start = text.len()-text.trim_start().len()
+    let body = text[start..].clone()
+    if start < 4 && body.starts_with("#") {
+        let at = body.find(" ") ?? 0
+        if at > 0 && at <= 6 { return DiffLine { kind,text:body[at..].trim().clone(),title:true } }
+    }
+    if body.starts_with("- ") || body.starts_with("* ") || body.starts_with("+ ") { text = "${text[0..start]}${paint.BULLET} ${body[2..]}" }
+    if !text.contains("`") { text = text.replace("**","") }
+    DiffLine { kind,text:move text }
+}
+
+// Where the lines that an amended plan added or reworded are in its text.
+pub fn new_lines(entries: Vec<session.Entry>,i: u64) -> Vec<paint.Span> {
+    let out: Vec<paint.Span> = []
+    let at = amends(entries,i) ?? { return out }
+    if entries[i].status != .Completed { return out }
+    let after = entries[i].text.clone()
+    let starts: Vec<u64> = [0]
+    for j in 0..after.len() { if after.byte(j) == '\n' { starts.push(j+1) } }
+    starts.push(after.len()+1)
+    for edit in diff.diff_lines("${entries[at].text.trim_end()}\n","${after.trim_end()}\n") {
+        if edit.op != .Insert { continue }
+        for k in edit.b_start..edit.b_start+edit.b_len {
+            if k+1 < starts.len() && starts[k+1] > starts[k]+1 { out.push(paint.Span { start:starts[k],end:starts[k+1]-1 }) }
+        }
+    }
+    out
+}
+
+priv struct PlanChange { lines: Vec<DiffLine> = [], added: u64 = 0, removed: u64 = 0, total: u64 = 0 }
+
+// Blank lines only separate blocks here, so they never count as a change.
+priv fn plan_change(old: str,after: str) -> PlanChange {
+    let out = PlanChange {}
+    let before = "${old.trim_end()}\n"
+    let now = "${after.trim_end()}\n"
+    let a = before.split("\n")
+    let b = now.split("\n")
+    for edit in diff.diff_lines(before,now) {
+        if edit.op == .Delete {
+            for k in edit.a_start..edit.a_start+edit.a_len {
+                if a[k].trim().is_empty() { continue }
+                out.removed += 1
+                out.lines.push(plan_line('-',a[k]))
+            }
+            continue
+        }
+        for k in edit.b_start..edit.b_start+edit.b_len {
+            if b[k].trim().is_empty() { if edit.op == .Equal { out.lines.push(DiffLine { kind:' ' }) }; continue }
+            out.total += 1
+            if edit.op == .Insert { out.added += 1 }
+            out.lines.push(plan_line(if edit.op == .Insert { '+' } else { ' ' },b[k]))
+        }
+    }
+    compare(mut out.lines)
+    out
+}
+
+// The unchanged line above a change, and the heading they stand under.
+priv fn keep_above(mut keep: Vec<bool>,lines: Vec<DiffLine>,i: u64) {
+    let near = true
+    let j = i
+    while j > 0 {
+        j -= 1
+        if lines[j].kind != ' ' { break }
+        if lines[j].text.is_empty() { continue }
+        let heading = lines[j].title
+        if near || heading { keep[j] = true }
+        near = false
+        if heading { break }
+    }
+}
+priv fn keep_below(mut keep: Vec<bool>,lines: Vec<DiffLine>,i: u64) {
+    for j in i+1..lines.len() {
+        if lines[j].kind != ' ' { break }
+        if lines[j].text.is_empty() { continue }
+        // The next heading starts something else.
+        if !lines[j].title { keep[j] = true }
+        break
+    }
+}
+
+// What stands between a line and the row before it, whose sign is `last`.
+priv fn change_gap(mut rows: Vec<paint.Row>,line: DiffLine,last: u8,titled: bool,skipped: bool) {
+    // A heading starts a section, so it gets the same room as in the plan.
+    // Elsewhere the dots stand for lines that did not change.
+    if line.title { rows.push(paint.Row { spacer:true,surface:if line.kind == '+' && !skipped && last == '+' { .Added } else { .Base } }) }
+    else if skipped && !titled {
+        let gap = paint.Row { spacer:true }
+        gap.add("⋮",.Muted)
+        rows.push(move gap)
+    }
+    if skipped && titled { rows[rows.len()-1].add("  ⋮",.Muted) }
+}
+
+// Each change with its neighbours and the heading it stands under.
+priv fn changed_rows(mut rows: Vec<paint.Row>,change: PlanChange,w: u64) {
+    let lines = change.lines
+    let keep: Vec<bool> = []
+    for _ in lines { keep.push(false) }
+    for i in 0..lines.len() {
+        if lines[i].kind == ' ' { continue }
+        keep[i] = true
+        if i == 0 || lines[i-1].kind == ' ' { keep_above(mut keep,lines,i) }
+        keep_below(mut keep,lines,i)
+    }
+    let skipped = false
+    let titled = false
+    let last = 0u8
+    let top = rows.len()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if !keep[i] { if !line.text.is_empty() { skipped = true }; continue }
+        if rows.len() > top { change_gap(mut rows,line,last,titled,skipped) }
+        skipped = false
+        titled = line.title && line.kind == ' '
+        last = line.kind
+        let r = paint.Row { surface:kind_surface(line.kind) }
+        add_sign(mut r,line.kind)
+        let ink: paint.Ink = if line.title { .Bright } else if line.kind == ' ' { .Muted } else { .Text }
+        r.add_marked(line.text,0,ink,line.words,if line.kind == '+' { .AddedWord } else { .RemovedWord })
+        styled(mut rows,r,paint.min(w,paint.MEASURE),2)
+    }
+}
+
+// Comments sent on a plan, each under the words it is about.
+priv fn sent_notes(mut rows: Vec<paint.Row>,request: session.PlanRequest,w: u64,gap: u64) {
+    rows.push(paint.line(if request.notes.len() == 1 { "Comment on the plan" } else { "Comments on the plan" },.Bright))
+    for note in request.notes {
+        if gap > 0 { rows.push(paint.Row { spacer:true }) }
+        let quote = plan_line(' ',note.quote.trim().replace("\n"," ")).text
+        rows.push(paint.line(ui.tokens.fit("│ $quote",w,.Right),.Muted))
+        styled(mut rows,paint.line(note.body,.Bright),w)
+    }
+    if !request.extra.is_empty() {
+        if gap > 0 { rows.push(paint.Row { spacer:true }) }
+        styled(mut rows,paint.line(request.extra,.Bright),w)
+    }
+}

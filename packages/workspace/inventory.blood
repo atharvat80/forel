@@ -1,0 +1,225 @@
+namespace desk
+
+priv struct Browser {
+    detail: bool = false
+    tool: bool = false
+    step: u64 = 1
+    selected: u64 = 0
+    registration: u64 = 0
+    first_item: u64 = 0
+    query: str = ""
+    scroll: u64 = 0
+    end: u64 = 0
+}
+priv fn browsing(w: Workspace) -> bool {
+    w.menu == SERVERS_MENU || w.menu == PLUGINS_MENU
+}
+priv fn browse(mut w: Workspace,plugins: bool,reload: bool = false) {
+    if w.a.demo || !w.a.ready { w.a.hint = "Requires a live Codex connection"; return }
+    w.browser = Browser {}
+    open(mut w,if plugins { PLUGINS_MENU } else { SERVERS_MENU },[])
+    engine.inventory(mut w.a,if plugins { .Plugins } else if reload { .Reload } else { .Servers })
+}
+priv fn inventory_ready(mut w: Workspace) {
+    w.a.inventory.updated = false
+    if !browsing(w) || w.browser.detail { return }
+    w.items.clear()
+    for row in w.a.inventory.rows {
+        let desc = if w.a.inventory.plugins { "${row.marketplace} ${row.version} ${row.status}" } else { row.status.clone() }
+        w.items.push(session.Choice { label: row.name.clone(), description: move desc })
+    }
+    refilter(mut w)
+}
+priv fn detail(mut w: Workspace) {
+    if w.selected >= w.order.len() || w.browser.tool { return }
+    if w.browser.detail {
+        w.browser.tool = true
+        w.browser.scroll = 0
+        return
+    }
+    let index = w.order[w.selected]
+    if index >= w.a.inventory.rows.len() { return }
+    // The terminal can change density or height while a detail page is open.
+    w.browser = Browser { detail: true, registration: index, selected: w.selected,
+        first_item: w.picker.top, query: w.query.text() }
+    w.items = w.a.inventory.rows[index].tools.clone()
+    w.query.clear()
+    w.picker.top = 0
+    w.selected = 0
+    refilter(mut w)
+    if w.a.inventory.plugins { engine.read_plugin(mut w.a,index) }
+}
+
+priv fn ask_plugin(mut w: Workspace) {
+    if w.browser.registration >= w.a.inventory.rows.len() { return }
+    let row = w.a.inventory.rows[w.browser.registration].clone()
+    if !row.blocked.is_empty() || row.id.is_empty() || !w.a.plugin_busy.is_empty() { return }
+    let list: Vec<session.Choice> = []
+    if !row.installed {
+        list.push(session.Choice { label:"Cancel",description:"Install ${row.name} from ${row.marketplace}? Its hooks and MCP servers are programs that run on this computer." })
+        list.push(session.Choice { label:"Install plugin",description:"",value:"install" })
+    } else {
+        list.push(session.Choice { label:"Cancel",description:"${row.name} from ${row.marketplace} is ${if session.plugin_on(row) { "on" } else { "off" }}. Apps it uses in ChatGPT stay there." })
+        list.push(session.Choice { label:if session.plugin_on(row) { "Turn off" } else { "Turn on" },description:"",value:if session.plugin_on(row) { "off" } else { "on" } })
+        list.push(session.Choice { label:"Uninstall plugin",description:"",value:"remove" })
+    }
+    w.plugin = move row
+    w.from = way_back(w)
+    open(mut w,PLUGIN,move list)
+}
+priv fn choose_plugin(mut w: Workspace,value: str) {
+    let row = w.plugin.clone()
+    let step: engine.PluginStep = match value { "install" => .Install, "remove" => .Remove, "on" => .On, "off" => .Off, _ => { browse(mut w,true); return } }
+    engine.change_plugin(mut w.a,row,step)
+}
+priv fn plugin_keys(row: session.Registration) -> str {
+    if !row.blocked.is_empty() || row.id.is_empty() { "↑↓ Scroll    Esc Back" }
+    else if row.installed { "↑↓ Scroll    ↵ Turn off or uninstall…    Esc Back" } else { "↑↓ Scroll    ↵ Install…    Esc Back" }
+}
+priv fn back(mut w: Workspace) {
+    if !w.browser.detail { dismiss(mut w); return }
+    if w.browser.tool { w.browser.tool = false; w.browser.scroll = 0; return }
+    w.browser.detail = false
+    w.query.set_text(w.browser.query.clone())
+    w.selected = w.browser.selected
+    w.picker.top = w.browser.first_item
+    inventory_ready(mut w)
+}
+priv fn retry(mut w: Workspace) {
+    let plugins = w.a.inventory.plugins
+    browse(mut w,plugins,!plugins)
+}
+
+// Name, marketplace, version or number of tools, and status.
+priv fn inventory_heads(plugins: bool,width: u64) -> (str,str,str,str) {
+    if plugins { return ("Plugin","Marketplace","Version","Status") }
+    ("Server","","Tools",if width >= 50 { "Authentication" } else { "Auth" })
+}
+priv fn inventory_cells(w: Workspace,i: u64) -> (str,str,str,str) {
+    let entry = w.a.inventory.rows[w.order[i]]
+    let value = if w.a.inventory.plugins { if entry.version.is_empty() { "—" } else { entry.version.clone() } }
+        else if entry.error.is_empty() { "${entry.tools.len()}" } else { "Error" }
+    (entry.name.clone(),entry.marketplace.clone(),value,entry.status.clone())
+}
+priv fn inventory_row(mut s: paint.Scene,w: Workspace,x: u64,top: u64,width: u64,i: u64,header: bool) {
+    let y = top
+    let active = i == w.selected && !header
+    let bg = if header { paint.Ink.Panel } else { choice_surface(mut s,w,i,x,top,width,false) }
+    let ink: paint.Ink = if header { .Muted } else if active { .Bright } else { .Text }
+    let (name,market,value,state) = if header { inventory_heads(w.a.inventory.plugins,width) } else { inventory_cells(w,i) }
+    if width < 40 && !w.a.inventory.plugins {
+        s.put(x+2,y,width-14,name,ink,bg,active)
+        s.put(x+width-11,y,5,value,if value == "Error" { .Error } else { ink },bg)
+        s.put(x+width-5,y,5,state,if header { .Muted } else { .Accent },bg)
+        return
+    }
+    let a = if w.a.inventory.plugins { 9u64 } else { 15u64 }
+    let n = if w.a.inventory.plugins && width >= 45 { 12u64 } else { 6u64 }
+    let m = if w.a.inventory.plugins && width >= 60 { 18u64 } else { 0u64 }
+    let right = x+width-a-1
+    let field = ui.tokens.fit(value,n,.Right)
+    s.put(x+2,y,width-a-n-m-6,name,ink,bg,active)
+    if m > 0 { s.put(right-n-m-2,y,m-2,market,.Muted,bg) }
+    s.put(right-paint.width(field)-2,y,n,field,if value == "Error" { .Error } else { ink },bg)
+    s.put(right,y,a,state,if header { .Muted } else { .Accent },bg)
+}
+
+// Everything known about one plugin, server or tool.
+priv fn detail_rows(w: Workspace,width: u64,pad: u64) -> Vec<paint.Row> {
+    let plugins = w.a.inventory.plugins
+    let reg = w.a.inventory.rows[w.browser.registration]
+    let rows: Vec<paint.Row> = []
+    let tool: Option<u64> = if w.browser.tool && w.selected < w.order.len() { .Some(w.order[w.selected]) } else { .None }
+    if tool is .Some(i) { paint.block(mut rows,w.items[i].label,width,.Gold) }
+    paint.block(mut rows,reg.name,width,.Bright)
+    paint.block(mut rows,reg.status,width,.Accent)
+    if pad > 0 { rows.push(paint.Row {spacer:true}) }
+    if tool is .Some(i) {
+        let text = w.items[i].description
+        paint.block(mut rows,if text.is_empty() { "No description" } else { text.clone() },width)
+    } else if plugins {
+        paint.block(mut rows,"Marketplace    ${reg.marketplace}",width)
+        if !reg.version.is_empty() { paint.block(mut rows,"Version        ${reg.version}",width) }
+        if !reg.blocked.is_empty() { paint.block(mut rows,reg.blocked,width,.Gold) }
+    } else if reg.error.is_empty() { paint.block(mut rows,"No tools advertised",width) }
+    if !reg.error.is_empty() { paint.block(mut rows,reg.error,width,.Error) }
+    if w.browser.tool { return rows }
+    if !plugins && reg.status == "Signed out" { paint.block(mut rows,"\nSign in with  /mcp login ${reg.name}",width,.Gold) }
+    if !reg.about.is_empty() && reg.about != "Loading details…" { paint.block(mut rows,"\n${reg.about}",width) }
+    else if !reg.summary.is_empty() { paint.block(mut rows,"\n${reg.summary}",width) }
+    rows
+}
+priv fn inventory_detail(mut s: paint.Scene,mut w: Workspace,x: u64,y: u64,width: u64,h: u64,pad: u64) {
+    let rows = detail_rows(w,width-6,pad)
+    w.browser.step = h-6
+    w.browser.end = paint.sub(rows.len(),h-5)
+    w.browser.scroll = paint.min(w.browser.scroll,w.browser.end)
+    paint.list(mut s,rows,w.browser.scroll,x+3,y+2,width-6,h-5,.Panel,"detail")
+    key_row(mut s,x+2,y+h-2,width-4,if w.a.inventory.plugins { plugin_keys(w.a.inventory.rows[w.browser.registration]) } else { "↑↓ Scroll    Esc Back" })
+}
+// The chosen row below the list, with `extra` rows for what it says of itself.
+priv fn inventory_choice(mut s: paint.Scene,w: Workspace,x: u64,y: u64,width: u64,extra: u64) {
+    let item = w.items[w.order[w.selected]]
+    s.put(x,y,width,item.label,.Bright,.Panel,true)
+    if extra == 0 { return }
+    let rows: Vec<paint.Row> = []
+    paint.block(mut rows,item.description,width,.Muted)
+    paint.list(mut s,rows,0,x,y+1,width,extra,.Panel)
+}
+priv fn inventory_message(w: Workspace) -> str {
+    if !w.a.inventory.error.is_empty() { w.a.inventory.error.clone() }
+    else if !w.a.inventory.id.is_empty() { "Loading ${w.menu}…" }
+    else if !w.order.is_empty() { "" }
+    else if !w.query.is_empty() { "No matches" }
+    else if w.a.inventory.plugins { "No plugins" } else { "No MCP servers" }
+}
+
+// One plugin or server. True when it has no list of tools to show below.
+priv fn registration_view(mut s: paint.Scene,mut w: Workspace,title: str,x: u64,y: u64,width: u64,h: u64,pad: u64) -> bool {
+    s.button(x+2,y," ‹ Back ",.Back,.Accent,.Panel)
+    // Recover the full registration independently of the filtered tool list.
+    if w.browser.registration >= w.a.inventory.rows.len() { return true }
+    let reg = w.a.inventory.rows[w.browser.registration]
+    s.put(x+10,y,width-15,if width < 42 { reg.name.clone() } else { "$title   ${reg.name}" },.Bright,.Panel,true)
+    let whole = w.a.inventory.plugins || reg.tools.is_empty() || w.browser.tool
+    if whole { inventory_detail(mut s,mut w,x,y,width,h,pad) }
+    whole
+}
+
+priv fn inventory_view(mut s: paint.Scene,mut w: Workspace) {
+    let width = paint.min(s.cols-4,82)
+    let metrics = paint.metrics(w.prefs.value(.Density),s.rows)
+    let first = 4+metrics.pad
+    let h = s.rows-2-2*metrics.pad
+    let nested = w.browser.detail
+    let extra = if nested && h > 14 { 3u64 } else { 0u64 }
+    let x = (s.cols-width)/2
+    let y = (s.rows-h)/2
+    let plugins = w.a.inventory.plugins
+    let title = if nested { if plugins { "Plugin" } else { "MCP" } } else { w.menu.clone() }
+    modal(mut s,width,h,title,true,animated(w))
+    if !nested { s.button(x+width-14,y," Refresh ",.Retry,.Accent,.Panel) }
+    else if registration_view(mut s,mut w,title,x,y,width,h,metrics.pad) { return }
+    query_box(mut s,w,x,y+2,width)
+    if nested { s.put(x+3,y+first-1,width-6,"Tool",.Muted,.Panel) }
+    else { inventory_row(mut s,w,x+1,y+first-1,width-4,0,true) }
+    let msg = inventory_message(w)
+    let visible = h-first-3-extra
+    layout_picker(mut w,visible)
+    // Inventory results have no group headings. Skip directly to the
+    // first visible choice even for an unbounded list of tools.
+    let start = w.picker.top
+    for i in start..w.order.len() {
+        let j = w.picker.positions[i]-w.picker.top
+        if j >= visible { break }
+        if nested { list_item(mut s,w,i,x+1,y+first+j,width-4,false) }
+        else { inventory_row(mut s,w,x+1,y+first+j,width-4,i,false) }
+    }
+    paint.scrollbar(mut s,"picker",x+width-3,y+first,visible,w.picker.lines,w.picker.top,.Panel)
+    if !msg.is_empty() && !nested || w.order.is_empty() {
+        s.put(x+2,if w.order.is_empty() { y+5 } else { y+h-3 },width-4,msg,.Gold,.Panel)
+    } else if w.selected < w.order.len() { inventory_choice(mut s,w,x+2,y+h-3-extra,width-4,extra) }
+    let hint = if nested { "↵ Details   ↑↓   Esc Back" }
+        else if width >= 49 { "↵ Details    Ctrl-R Refresh    Esc Close" } else { "↵ Details  Ctrl-R  Esc" }
+    key_row(mut s,x+2,y+h-2,width-4,hint)
+}

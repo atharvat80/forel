@@ -1,0 +1,312 @@
+namespace desk
+
+// What the usage page draws. Rows are plain text with inks, so they can be
+// selected and copied like the rest of a document. Every picture has its
+// numbers next to it.
+
+priv const EIGHTHS: [str; 8] = ["▁","▂","▃","▄","▅","▆","▇","█"]
+priv const SLIVERS: [str; 7] = ["▏","▎","▍","▌","▋","▊","▉"]
+// Neighbors in a stack differ for every kind of color vision, so the accent
+// stands between the other two. Without colors each has a texture.
+priv const SERIES: [paint.Ink; 4] = [.Cached,.Accent,.Number,.Rest]
+priv const TEXTURES: [str; 4] = ["█","▓","▒","░"]
+priv fn swatch(k: u64,flat: bool) -> str { if flat { TEXTURES[paint.min(k,3)].clone() } else { "■" } }
+
+// Nothing is wider than it needs to be, so a number stays near its name.
+priv const APART: u64 = 8
+priv const FACTS: u64 = 36
+priv const HALF: u64 = 46
+priv const BLOCK: u64 = 76
+priv fn half_of(width: u64) -> u64 { paint.min(HALF,if width < TWO_COLUMNS { width } else { (width-APART)/2 }) }
+
+priv fn gap(mut rows: Vec<paint.Row>) { rows.push(paint.Row { spacer:true }) }
+// Two ends of one line. What does not fit is cut from the left one.
+priv fn ends(mut rows: Vec<paint.Row>,left: str,right: str,width: u64) {
+    let r = paint.Row {}
+    let name = ui.tokens.fit(left,paint.sub(width,paint.width(right)+1),.Right)
+    r.add(name,.Muted)
+    r.add("${paint.repeat(" ",paint.sub(width,paint.width(name)+paint.width(right)))}$right",.Text)
+    rows.push(move r)
+}
+// Two blank rows above and one below, so it belongs to what follows it.
+// `action` makes the heading a control, such as for the way a chart is split.
+priv fn headline(mut rows: Vec<paint.Row>,name: str,note: str,width: u64,action: paint.Action = .None) {
+    gap(mut rows)
+    gap(mut rows)
+    let r = paint.Row { action:action.clone() }
+    let room = paint.sub(width,paint.width(name)+2)
+    let side = if room < 6 { "" } else { ui.tokens.fit(note,room,.Right) }
+    r.add(name,.Heading,true)
+    if !side.is_empty() { r.add("${if paint.width(side) < room { "   " } else { "  " }}$side",.Muted) }
+    rows.push(move r)
+    gap(mut rows)
+}
+// A small window has no rows to spare: one blank row above a heading and none
+// below. The sections move up with their rows.
+priv fn tighten(mut s: Sheet) {
+    let kept: Vec<paint.Row> = []
+    let places: Vec<(str,u64)> = []
+    let next = 0u64
+    let below = false
+    for i in 0..s.rows.len() {
+        while next < s.places.len() && s.places[next].1 == i { places.push((s.places[next].0.clone(),kept.len())); next += 1 }
+        let r = s.rows[i]
+        if r.spacer && (below || !kept.is_empty() && kept[kept.len()-1].spacer) { below = false; continue }
+        below = false
+        for part in r.parts { if part.fg == .Heading { below = true } }
+        kept.push(r.clone())
+    }
+    s.rows = move kept
+    s.places = move places
+}
+priv fn say(mut rows: Vec<paint.Row>,text: str,width: u64,ink: paint.Ink = .Muted) {
+    let first = rows.len()
+    paint.block(mut rows,text,paint.min(width,BLOCK),ink)
+    if text.ends_with(AGAIN) { for i in first..rows.len() { rows[i].action = .UsagePage(.Retry) } }
+}
+priv const AGAIN: str = "r Retry"
+
+// Two parts next to each other, the shorter one ending in blank rows, or one
+// below the other when the page has a single column.
+priv fn pair(mut rows: Vec<paint.Row>,left: Vec<paint.Row>,right: Vec<paint.Row>,column: u64,width: u64) {
+    if width < TWO_COLUMNS || left.is_empty() || right.is_empty() {
+        for r in left { rows.push(r.clone()) }
+        for r in right { rows.push(r.clone()) }
+        return
+    }
+    for i in 0..paint.max(left.len(),right.len()) {
+        let r = paint.Row {}
+        let used = 0u64
+        if i < left.len() { for part in left[i].parts { used += paint.width(part.text); r.parts.push(part.clone()) }; r.action = left[i].action.clone() }
+        if i < right.len() && !right[i].parts.is_empty() {
+            r.add(paint.repeat(" ",paint.sub(column+APART,used)))
+            for part in right[i].parts { r.parts.push(part.clone()) }
+            if r.action == .None { r.action = right[i].action.clone() }
+        }
+        r.spacer = r.parts.is_empty()
+        rows.push(move r)
+    }
+}
+
+// Names and their values, one to a line.
+priv fn figures(mut rows: Vec<paint.Row>,list: Vec<(str,str)>,width: u64) {
+    for (name,value) in list { ends(mut rows,name,value,paint.min(width,FACTS)) }
+}
+// The few numbers that matter most, each above its name.
+priv fn tiles(mut rows: Vec<paint.Row>,list: Vec<(str,str)>,width: u64) {
+    let all = 0u64
+    for (name,value) in list { all += paint.max(paint.width(name),paint.width(value))+4 }
+    if list.is_empty() || all > width+4 { figures(mut rows,list,width); return }
+    let top = paint.Row {}
+    let below = paint.Row {}
+    for i in 0..list.len() {
+        let (name,value) = list[i]
+        let slot = if i+1 == list.len() { 0u64 } else { paint.max(paint.width(name),paint.width(value))+4 }
+        top.add("$value${paint.repeat(" ",paint.sub(slot,paint.width(value)))}",.Bright,true)
+        below.add("$name${paint.repeat(" ",paint.sub(slot,paint.width(name)))}",.Muted)
+    }
+    rows.push(move top)
+    rows.push(move below)
+}
+
+// A bar that ends on an eighth of a cell. Out of a whole, the rest is a track.
+// Next to other bars it stays blank, so their lengths can be compared.
+priv fn stretch(mut r: paint.Row,share: f64,cells: u64,ink: paint.Ink,whole: bool = false) {
+    if cells == 0 { return }
+    let size = if share <= 0.0 { 0u64 } else { paint.min(cells*8,paint.max(1,(share*(cells*8).to_f64()+0.5).to_u64())) }
+    r.add(paint.repeat("█",size/8),ink)
+    let used = size/8
+    if size%8 > 0 { r.add(SLIVERS[size%8-1],ink,false,.Plain,"",if whole { .Edge } else { .Base }); used += 1 }
+    r.add(paint.repeat(if whole { "█" } else { " " },cells-used),.Edge)
+}
+// Label, bar and number. `extra` holds further columns, already in place.
+priv fn bar_row(mut rows: Vec<paint.Row>,label: str,column: u64,n: f64,top: f64,value: str,extra: str,width: u64,ink: paint.Ink = .Accent,mark: str = "",number: u64 = 10) {
+    let r = paint.Row {}
+    if !mark.is_empty() { r.add("$mark ",ink) }
+    let from = if mark.is_empty() { 0u64 } else { paint.width(mark)+1 }
+    let name = ui.tokens.fit(label,paint.sub(column,from+1),.Right)
+    r.add("$name${paint.repeat(" ",paint.sub(column,from+paint.width(name)))}",.Text)
+    let wide = paint.max(number,paint.width(value)+1)
+    let room = paint.sub(width,column+wide+paint.width(extra))
+    // A name and its number come before the picture of it.
+    if room >= 4 { stretch(mut r,if top > 0.0 { n/top } else { 0.0 },room,ink) } else { wide = paint.sub(width,column+paint.width(extra)) }
+    r.add("${paint.repeat(" ",paint.sub(wide,paint.width(value)))}$value",if value == "—" { .Muted } else { .Text })
+    r.add(extra,.Muted)
+    rows.push(move r)
+}
+
+// Columns over time. Each holds one value for every series, or nothing when
+// it was not reported.
+priv struct Columns {
+    values: Vec<Vec<f64>> = []
+    series: u64 = 1
+    unit: str = "tokens"
+    high: u64 = 6
+    // Names below, at the column they belong to.
+    ticks: Vec<(u64,str)> = []
+    flat: bool = false
+}
+priv fn sum_of(list: Vec<f64>) -> f64 { let sum = 0.0; for n in list { if n > 0.0 { sum += n } }; sum }
+// Where each series ends, in eighths of a row from the bottom.
+priv fn stack_edges(c: Columns,first: u64,top: f64) -> Vec<Vec<u64>> {
+    let edges: Vec<Vec<u64>> = []
+    for i in first..c.values.len() {
+        let list: Vec<u64> = []
+        let sum = 0.0
+        for v in c.values[i] { if v > 0.0 { sum += v }; list.push((sum/top*(c.high*8).to_f64()+0.5).to_u64()) }
+        if sum > 0.0 && list[list.len()-1] == 0 { let last = list.len()-1; list[last] = 1 }
+        edges.push(move list)
+    }
+    edges
+}
+// The scale is named at its top, at zero and, where a row is there, halfway.
+priv fn scale_mark(c: Columns,level: u64,top: f64) -> str {
+    if level+1 == c.high { short_amount(c.unit,top) } else if level == 0 { "0" }
+    else if c.high%2 == 0 && level+1 == c.high/2 { short_amount(c.unit,top/2.0) } else { "" }
+}
+priv fn tick_row(c: Columns,axis: u64,slot: u64,bar: u64,first: u64) -> paint.Row {
+    let end = axis+(c.values.len()-first)*slot
+    let line = paint.repeat(" ",axis)
+    for t in 0..c.ticks.len() {
+        let (at,name) = c.ticks[t]
+        if at < first { continue }
+        // The last one ends with its column, so it never sticks out.
+        let start = axis+(at-first)*slot
+        if start+paint.width(name) > end { start = paint.sub(start+bar,paint.width(name)) }
+        if start < paint.width(line)+(if t == 0 { 0u64 } else { 2u64 }) { continue }
+        line.push("${paint.repeat(" ",start-paint.width(line))}$name")
+    }
+    paint.line(line.trim_end(),.Muted)
+}
+priv fn columns(mut rows: Vec<paint.Row>,c: Columns,width: u64) {
+    let axis = 8u64
+    let room = paint.sub(width,axis)
+    if room < 4 || c.values.is_empty() { return }
+    let first = paint.sub(c.values.len(),room)
+    let n = c.values.len()-first
+    let slot = paint.min(12,room/n)
+    let bar = if slot > 1 { slot-1 } else { 1u64 }
+    let top = 0.0
+    for i in first..c.values.len() { let all = sum_of(c.values[i]); if all > top { top = all } }
+    if top <= 0.0 { return }
+    let edges = stack_edges(c,first,top)
+    for k in 0..c.high {
+        let level = c.high-1-k
+        let r = paint.Row {}
+        let mark = scale_mark(c,level,top)
+        r.add("${paint.repeat(" ",paint.sub(axis-2,paint.width(mark)))}$mark  ",.Muted)
+        for i in 0..n {
+            let (glyph,ink,on) = stack_cell(edges[i],level,c.series,c.flat)
+            r.add(paint.repeat(glyph,bar),ink,false,.Plain,"",on)
+            if i+1 < n { r.add(paint.repeat(" ",slot-bar)) }
+        }
+        rows.push(move r)
+    }
+    if !c.ticks.is_empty() { rows.push(tick_row(c,axis,slot,bar,first)) }
+}
+// One cell of a stack. It can show two series: the lower one as a part of the
+// cell, and the one above as what is behind it.
+priv fn stack_cell(edges: Vec<u64>,level: u64,series: u64,flat: bool) -> (str,paint.Ink,paint.Ink) {
+    let low = 8*level
+    let from = 0u64
+    let parts: Vec<(u64,u64)> = []
+    for k in 0..edges.len() {
+        let a = paint.max(from,low)
+        let b = paint.min(edges[k],low+8)
+        if b > a { parts.push((k,b-a)) }
+        from = edges[k]
+    }
+    if parts.is_empty() { return (" ",.Text,.Base) }
+    let size = 0u64
+    let widest = 0u64
+    for i in 0..parts.len() { size += parts[i].1; if parts[i].1 > parts[widest].1 { widest = i } }
+    let ink = if series < 2 { paint.Ink.Accent } else { SERIES[paint.min(parts[widest].0,3)] }
+    if flat && series > 1 { return (if size >= 4 { TEXTURES[paint.min(parts[widest].0,3)].clone() } else { EIGHTHS[size-1].clone() },ink,.Base) }
+    if parts.len() == 1 || size < 8 { return (EIGHTHS[size-1].clone(),ink,.Base) }
+    let rest = 1u64
+    for i in 1..parts.len() { if parts[i].1 > parts[rest].1 { rest = i } }
+    (EIGHTHS[parts[0].1-1].clone(),SERIES[paint.min(parts[0].0,3)],SERIES[paint.min(parts[rest].0,3)])
+}
+priv fn single(all: Vec<f64>) -> Vec<Vec<f64>> { let out: Vec<Vec<f64>> = []; for n in all { out.push([n]) }; out }
+
+// A whole month in one line. A day without a report is blank, a quiet one low.
+priv fn trend(days: Vec<Option<f64>>,width: u64) -> paint.Row {
+    let r = paint.Row {}
+    if days.is_empty() { return r }
+    let slot = paint.max(1,paint.min(4,width/days.len()))
+    let top = 0.0
+    for n in days { if (n ?? 0.0) > top { top = n ?? 0.0 } }
+    for i in paint.sub(days.len(),width)..days.len() {
+        let n = days[i] ?? { r.add(paint.repeat(" ",slot)); continue }
+        if n <= 0.0 || top <= 0.0 { r.add(paint.repeat("▁",slot),.Edge); continue }
+        r.add(paint.repeat(EIGHTHS[paint.max(1,paint.min(7,paint.sub((n/top*8.0+0.5).to_u64(),1)))],slot),.Accent)
+    }
+    r
+}
+
+priv fn month_row(start: u64,weeks: u64,cell: u64,width: u64) -> paint.Row {
+    let months = "    "
+    let last = ""
+    for i in 0..weeks {
+        let name = session.month(start+7*i)
+        if name == last { continue }
+        // The first month gives way when only its last days are here.
+        if paint.width(months) > 4+cell*i && months.trim().len() == 3 && months.starts_with("    ${months.trim()}") { months = "    " }
+        if paint.width(months) <= 4+cell*i && 4+cell*i+3 <= width { months.push("${paint.repeat(" ",4+cell*i-paint.width(months))}$name ") }
+        last = name
+    }
+    paint.line(months.trim_end(),.Muted)
+}
+priv fn shade_key(flat: bool) -> paint.Row {
+    let key = paint.Row {}
+    key.add("    None ",.Muted)
+    for step in 0..5u64 {
+        let (glyph,ink) = shade(step,flat)
+        key.add(glyph,ink)
+        if step == 0 { key.add("   Less ",.Muted) } else if step < 4 && !flat { key.add(" ") }
+    }
+    key.add(" More",.Muted)
+    key
+}
+// A square for every day, a week in each column. Its step says in which
+// quarter of the active days it is, so one huge day does not flatten the rest.
+priv fn heatmap(mut rows: Vec<paint.Row>,days: Vec<f64>,start: u64,width: u64,flat: bool) {
+    let active: Vec<f64> = []
+    for n in days { if n > 0.0 { let at = 0u64; while at < active.len() && active[at] < n { at += 1 }; active.insert(at,n) ?? { return } } }
+    let weeks = (days.len()+6)/7
+    let cell = if 4+2*weeks <= width { 2u64 } else { 1u64 }
+    rows.push(month_row(start,weeks,cell,width))
+    let names = ["Mon","   ","Wed","   ","Fri","   ","   "]
+    for d in 0..7u64 {
+        let r = paint.Row {}
+        r.add("${names[d]} ",.Muted)
+        for i in 0..weeks {
+            let at = 7*i+d
+            if at >= days.len() { break }
+            let (glyph,ink) = shade(quarter(active,days[at]),flat)
+            r.add(if cell == 2 && !flat { "$glyph " } else { paint.repeat(glyph,cell) },ink)
+        }
+        rows.push(move r)
+    }
+    rows.push(shade_key(flat))
+}
+priv fn quarter(active: Vec<f64>,n: f64) -> u64 {
+    if n <= 0.0 { return 0 }
+    let up_to = 0u64
+    for v in active { if v <= n { up_to += 1 } }
+    1+paint.min(3,paint.sub(up_to*4,1)/paint.max(1,active.len()))
+}
+priv fn shade(step: u64,flat: bool) -> (str,paint.Ink) {
+    let ink: paint.Ink = match step { 0 => if flat { .Edge } else { .Chip }, 1 => .Low, 2 => .Mid, 3 => .High, _ => .Accent }
+    (if flat { match step { 0 => " ", 1 => "░", 2 => "▒", 3 => "▓", _ => "█" } } else { "■" },ink)
+}
+
+priv fn short_amount(unit: str,n: f64) -> str { if unit == "share" { share_text(n,100.0) } else if unit == "credits" && n < 1000.0 { session.amount(n) } else { session.abbreviated(session.rounded(n)) } }
+priv fn full_amount(unit: str,n: f64) -> str { if unit == "credits" { session.amount(n) } else { session.exact(session.rounded(n)) } }
+priv fn share_text(n: f64,all: f64) -> str {
+    if all <= 0.0 { return "—" }
+    let share = n/all*100.0
+    if share > 0.0 && share < 0.5 { "<1%" } else { "${session.rounded(share)}%" }
+}
+priv fn heat(used: u64) -> paint.Ink { if used >= 90 { .Error } else if used >= 75 { .Gold } else { .Accent } }
+priv fn right(text: str,cells: u64) -> str { "${paint.repeat(" ",paint.sub(cells,paint.width(text)))}$text" }

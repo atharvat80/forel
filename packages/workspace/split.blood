@@ -1,0 +1,259 @@
+namespace desk
+
+priv fn has_draft(w: Workspace) -> bool {
+    !w.prompt.is_empty() || !w.a.attachments.is_empty() || !w.a.mentioned.is_empty() ||
+        !w.extras.is_empty() || !w.a.notes.is_empty() || w.team.writing && !w.team.message.text().trim().is_empty() || !w.feedback.writing.is_empty() || w.a.focus == .Editing
+}
+
+@derive(Copy)
+priv struct Unfinished {
+    drafts: u64 = 0
+    queued: u64 = 0
+    pending: u64 = 0
+    running: u64 = 0
+    agents: u64 = 0
+    unsaved: u64 = 0
+}
+priv fn count_work(mut counts: Unfinished,w: Workspace) {
+    if has_draft(w) { counts.drafts += 1 }
+    counts.queued += w.a.queued.len()+w.a.steering.len()
+    counts.pending += w.a.requests.len()+w.a.inbox.len()+w.a.replying.len()
+    if w.a.busy || session.recapping(w.a) || w.a.stopping { counts.running += 1 }
+    if !w.a.demo && !w.a.offline {
+        let team = session.count_agents(w.a)
+        counts.agents += team.working+team.waiting
+    }
+    if w.prefs_failed || w.review_failed || w.a.writing || w.a.config_status == "Unsaved" { counts.unsaved += 1 }
+}
+pub fn guard_exit(mut w: Workspace,mut d: Sides) {
+    let counts = Unfinished {}
+    each(w,d) { one => count_work(mut counts,one) }
+    let risk = ""
+    if counts.drafts > 0 { risk.push(if counts.drafts == 1 { "1 draft  " } else { "${counts.drafts} drafts  " }) }
+    if counts.queued > 0 { risk.push("${counts.queued} queued  ") }
+    if counts.pending > 0 { risk.push("${counts.pending} pending  ") }
+    if counts.running > 0 { risk.push("${counts.running} running  ") }
+    if counts.agents > 0 { risk.push(if counts.agents == 1 { "1 agent working  " } else { "${counts.agents} agents working  " }) }
+    if counts.unsaved > 0 { risk.push("${counts.unsaved} unsaved  ") }
+    if !d.chats.is_empty() { risk.push(if d.chats.len() == 1 { "1 side chat" } else { "${d.chats.len()} side chats" }) }
+    if risk.is_empty() { return }
+    w.a.quit = false
+    if d.focused && available(d) { d.quit_from_side = d.chats[d.current].a.side.serial }
+    if d.panes.reader { d.quit_from_reader = true }
+    d.focused = false
+    if w.menu == QUIT_MENU { return }
+    let action = if w.handoff.is_empty() { "Quit and discard" } else { "Discard and open Codex" }
+    open(mut w,QUIT_MENU,[session.Choice { label:"Stay",description:risk.trim() },
+        session.Choice { label:action.clone(),description:"" }])
+}
+
+priv fn full_page(w: Workspace) -> bool {
+    let focus = if w.a.focus == .Confirm { w.previous } else { w.a.focus }
+    focus != .Chat && !beside(w) || w.feedback.open
+}
+
+priv fn dialog_open(w: Workspace) -> bool {
+    !w.menu.is_empty() || !w.a.requests.is_empty() && !docked(w) ||
+        w.a.focus == .Confirm || viewing(w)
+}
+
+priv fn overlay(w: Workspace) -> bool { full_page(w) || dialog_open(w) || !w.feedback.writing.is_empty() }
+
+// The conversation, or the transcript that stands in its column.
+priv fn chat_column(mut w: Workspace,mut p: Panes,settings: prefs.Preferences,cols: u64,rows: u64) -> paint.Scene {
+    if p.reader {
+        let s = read_agent(mut w,mut p,settings,cols,rows)
+        if p.reader { return s }
+    }
+    base_frame(mut w,cols,rows)
+}
+
+priv fn conversations(mut main: Workspace,mut d: Sides,cols: u64,rows: u64,page: bool) -> paint.Scene {
+    d.divider = 0
+    main.sessions_visible = d.panes.dock_left > 0
+    main.passive = !d.panes.focus.is_empty()
+    let toggle = key_for(main,"global.toggle_side_conversation")
+    let away = if main.passive { "Esc" } else { toggle.clone() }
+    main.reach = if available(d) && d.focused { toggle.clone() } else { away.clone() }
+    let settings = main.prefs.clone()
+    if !available(d) || !d.visible { return chat_column(mut main,mut d.panes,settings,cols,rows) }
+    let i = d.current
+    d.chats[i].passive = !d.panes.focus.is_empty()
+    d.chats[i].reach = if d.focused { away.clone() } else { move toggle }
+    if cols < 100 || rows < 13 || page {
+        if d.focused { return chat_column(mut d.chats[i],mut d.panes,settings,cols,rows) }
+        return chat_column(mut main,mut d.panes,settings,cols,rows)
+    }
+    let preferred = if d.percent == 0 { cols/3 } else { (cols*d.percent+50)/100 }
+    let width = paint.max(36,paint.min(cols-65,preferred))
+    let left = cols-width-1
+    d.divider = left
+    main.passive = d.focused || !d.panes.focus.is_empty()
+    d.chats[i].passive = !d.focused || !d.panes.focus.is_empty()
+    let s = if d.focused { base_frame(mut main,left,rows) } else { chat_column(mut main,mut d.panes,settings,left,rows) }
+    d.right = if d.focused { chat_column(mut d.chats[i],mut d.panes,settings,width,rows) } else { base_frame(mut d.chats[i],width,rows) }
+    // Hit regions stay in pane coordinates. Only paint runs share the grid.
+    s.cols = cols
+    for y in 0..rows { s.put(left,y,1,"│",if d.resizing { .Accent } else { .Edge }) }
+    for r in d.right.runs {
+        let part = r.clone()
+        part.x += left+1
+        s.runs.push(move part)
+    }
+    s
+}
+
+priv fn toggle_binding(code: u32,mods: u8) -> bool {
+    (mods & terminal.MOD_CTRL) != 0 && (code == '/' || code == '7' || code == '_') ||
+        (mods & terminal.MOD_SUPER) != 0 && code == '/'
+}
+
+// Dragging the line between two chats changes how they share the window.
+priv fn drag_divider(mut d: Sides,kind: u8,button: u8,x: u64) -> bool {
+    if d.divider == 0 || !available(d) { return false }
+    if x == d.divider && kind == terminal.MOUSE_PRESS && button == 0 {
+        d.resizing = true
+        return true
+    }
+    if !d.resizing || kind != terminal.MOUSE_DRAG { return false }
+    let width = paint.max(36,paint.min(d.panes.width-65,paint.sub(d.panes.width,x+1)))
+    d.percent = (width*100+d.panes.width/2)/d.panes.width
+    true
+}
+// A transcript stands in this column. It has the same coordinates.
+priv fn reader_pointer(mut w: Workspace,mut d: Sides,s: paint.Scene,kind: u8,button: u8,x: u64,y: u64,split: bool,right: bool) {
+    let speed = std.num.parse_u64(w.prefs.value(.Speed)) ?? 3
+    let at = if split && right { paint.sub(x,d.divider+1) } else { x }
+    let ev = terminal.Event.Mouse { kind,button,col:at.to_u32(),row:y.to_u32(),mods:0,sub_x:0,sub_y:0 }
+    let rx = std.bytes.Bytes.new()
+    if !right { reader_event(mut w,mut d.panes,ev,s,speed,rx) }
+    else if split { let scene = d.right.clone(); reader_event(mut d.chats[d.current],mut d.panes,ev,scene,speed,rx) }
+    else { reader_event(mut d.chats[d.current],mut d.panes,ev,s,speed,rx) }
+}
+// Whether the press only moved the keyboard, to a request that waits there.
+priv fn press_side(w: Workspace,mut d: Sides,split: bool,right: bool) -> bool {
+    d.capture = right
+    if !split || right == d.focused { return false }
+    d.focused = right
+    if right { !d.chats[d.current].a.requests.is_empty() } else { !w.a.requests.is_empty() }
+}
+priv fn pointer(mut w: Workspace,mut d: Sides,s: paint.Scene,kind: u8,button: u8,x: u64,y: u64) {
+    let split = d.divider > 0 && available(d)
+    if kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_LEAVE { d.resizing = false }
+    if drag_divider(mut d,kind,button,x) { return }
+    let hold = kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_RELEASE
+    let right = if !split { d.focused } else if hold { d.capture } else { x > d.divider }
+    if kind == terminal.MOUSE_PRESS && press_side(w,mut d,split,right) { return }
+    if d.panes.reader && right == (d.focused && available(d)) { reader_pointer(mut w,mut d,s,kind,button,x,y,split,right); return }
+    if right && available(d) {
+        w.hover = paint.Hit {}
+        w.hover_link = ""
+        if split { mouse(mut d.chats[d.current],d.right,kind,button,paint.sub(x,d.divider+1),y) }
+        else { mouse(mut d.chats[d.current],s,kind,button,x,y) }
+    } else {
+        if available(d) { d.chats[d.current].hover = paint.Hit {}; d.chats[d.current].hover_link = "" }
+        mouse(mut w,s,kind,button,x,y)
+    }
+}
+
+pub fn tell_all(mut w: Workspace,mut d: Sides,now: u64) {
+    front_and_sides(mut w,mut d) { one => tell_time(mut one,now) }
+}
+// Redraw once a waiting request starts to accept answers.
+pub fn requests_deadline(w: Workspace,d: Sides) -> u64 {
+    let out = request_deadline(w)
+    for chat in d.chats { let at = request_deadline(chat); if at != 0 && (out == 0 || at < out) { out = at } }
+    out
+}
+
+// The whole window: a margin above and below everything, where there is room.
+pub fn screen(mut w: Workspace,mut d: Sides,cols: u64,rows: u64,now: u64 = 0) -> paint.Scene {
+    let inset = paint.margin(w.prefs.value(.Density),rows)
+    let s = windows(mut w,mut d,cols,rows-2*inset,now)
+    s.pad(inset)
+    s
+}
+
+priv fn modal_now(w: Workspace,d: Sides) -> bool {
+    if d.panes.reader && !pane_modal(w,d) { return false }
+    dialog_open(if d.focused && available(d) { d.chats[d.current] } else { w })
+}
+// A main conversation in the background counts as out of sight whatever the
+// window does. `sync_background` sees to that.
+priv fn window_focus(mut w: Workspace,mut d: Sides,gained: bool) {
+    d.resizing = false
+    front_and_sides(mut w,mut d) { one => {
+        one.gesture = composer.Gesture {}
+        one.focused = gained
+        one.drag_track = ""
+        one.hover = paint.Hit {}
+    } }
+}
+// Keys that are about the side chat itself, not about what is written in it.
+priv fn side_shortcut(mut w: Workspace,d: Sides,code: u32,mods: u8) -> bool {
+    let side = d.focused && available(d)
+    let free = if side { !overlay(d.chats[d.current]) } else { !overlay(w) }
+    if toggle_binding(code,mods) && free && available(d) { w.side_action = "toggle"; return true }
+    if !side || (mods & terminal.MOD_CTRL) == 0 { return false }
+    if code == 'q' { w.a.quit = true; return true }
+    if !free || code != 'c' && code != 'd' { return false }
+    if !draft_free(d.chats[d.current]) || d.chats[d.current].a.busy || code == 'c' && settling(d.chats[d.current]) { return false }
+    w.side_action = "close"
+    true
+}
+priv fn dispatch_typed(mut w: Workspace,mut d: Sides,s: paint.Scene,raw: terminal.Event,rx: std.bytes.Bytes) {
+    let side = d.focused && available(d)
+    let ev = (if side { translate(mut d.chats[d.current],raw,false) } else { translate(mut w,raw,false) }) ?? { return }
+    if ev is .Key { code,mods,kind,.. } && kind == terminal.KEY_PRESS && side_shortcut(mut w,d,code,mods) { return }
+    if side { event(mut d.chats[d.current],s,ev,rx) }
+    else { event(mut w,s,ev,rx) }
+}
+priv fn dispatch_mouse(mut w: Workspace,mut d: Sides,s: paint.Scene,kind: u8,button: u8,x: u64,y: u64) {
+    if !s.modal { pointer(mut w,mut d,s,kind,button,paint.sub(x,d.panes.dock_left),y) }
+    else if d.focused && available(d) { mouse(mut d.chats[d.current],s,kind,button,x,y) }
+    else { mouse(mut w,s,kind,button,x,y) }
+}
+pub fn dispatch(mut w: Workspace,mut d: Sides,s: paint.Scene,raw: terminal.Event,rx: std.bytes.Bytes,now: u64 = 1) {
+    tell_all(mut w,mut d,now)
+    // The margin belongs to the row beside it, so a throw to the edge still lands.
+    let ev = if raw is .Mouse { kind,button,col,row,mods,sub_x,sub_y } {
+        let y = paint.min(paint.sub(row.to_u64(),s.inset),paint.sub(s.rows,1))
+        terminal.Event.Mouse { kind,button,col,row:y.to_u32(),mods,sub_x,sub_y }
+    } else { raw }
+    let free = ev is .Key { code,mods,.. } && given_away(w,key_name(code,mods))
+    let ev = translate(mut w,ev,true) ?? { return }
+    if w.a.closing && w.menu.is_empty() && !(ev is .Focus { .. }) {
+        closing_event(mut w,s,ev)
+        after(mut w,mut d)
+        return
+    }
+    if !free && voice_key(mut w,mut d,ev,now) { return }
+    // Keyboard and mouse events can arrive together before the next paint.
+    if ev is .Mouse { .. } {
+        w.pointer_time = now
+        if available(d) { d.chats[d.current].pointer_time = now }
+        if modal_now(w,d) != s.modal { return }
+    }
+    if pane_event(mut w,mut d,s,ev,rx) {
+        // A pane consumed this event. Its action may still launch a workspace command.
+    } else if ev is .Mouse { kind,button,col,row,.. } { dispatch_mouse(mut w,mut d,s,kind,button,col.to_u64(),row.to_u64()) }
+    else if ev is .Focus { gained } { window_focus(mut w,mut d,gained) }
+    else { dispatch_typed(mut w,mut d,s,ev,rx) }
+    after(mut w,mut d)
+}
+// What a key or a click asked for beyond its own conversation.
+priv fn after(mut w: Workspace,mut d: Sides) {
+    share_prefs(mut w,mut d)
+    pane_actions(mut w,mut d)
+    side_actions(mut w,mut d)
+    if !w.navigation.is_empty() { change_thread(mut w,mut d) }
+    if w.a.quit && !w.exit_confirmed { guard_exit(mut w,mut d) }
+    // Staying goes back to where the question came up.
+    if w.menu == QUIT_MENU { return }
+    if d.quit_from_side > 0 {
+        let serial = d.quit_from_side
+        d.quit_from_side = 0
+        if !w.a.quit { shift_side(mut d,serial) }
+    }
+    if d.quit_from_reader { d.quit_from_reader = false; d.panes.reader = true }
+}

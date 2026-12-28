@@ -1,0 +1,138 @@
+namespace desk
+
+struct Transfer {
+    field: str = ""
+    revision: u64 = 0
+    cut: bool = false
+}
+
+priv fn editor_field(w: Workspace) -> str {
+    if priority_menu(w) || w.skip_confirm { return "" }
+    if !w.a.requests.is_empty() && !ready(w) { if !typing_below(w) { return "" } }
+    else if !w.a.requests.is_empty() && reachable(w) || w.a.focus == .Confirm { return if engine.asking(w.a) { "answer-cursor" } else { "" } }
+    if !w.menu.is_empty() || viewing(w) { return "" }
+    if !w.feedback.writing.is_empty() { return "note-cursor" }
+    if w.feedback.open { return "" }
+    if w.a.focus == .Editing && !w.view.preview { return "draft" }
+    if w.a.focus == .Chat { return if w.find.open { "" } else { "cursor" } }
+    ""
+}
+
+// Where a click has to land for the field that takes the keys.
+priv fn field_target(field: str) -> paint.Action {
+    match field { "answer-cursor" => .AnswerCursor, "note-cursor" => .NoteCursor, "draft" => .Draft, "cursor" => .Cursor, _ => .None }
+}
+
+priv fn transfer(mut w: Workspace,field: str,cut: bool,automatic: bool) -> bool {
+    let (text,rev) = if field == "answer-cursor" { (w.answer.selected(),w.answer.revision) }
+        else if field == "note-cursor" { (w.note.selected(),w.note.revision) }
+        else if field == "draft" { (w.draft.selected(),w.draft.revision) }
+        else if field == "cursor" { (w.prompt.selected(),w.prompt.revision) }
+        else { return false }
+    if text.is_empty() { return false }
+    w.ask(.Copy(move text))
+    // Selection release copies the text but leaves the range editable.
+    w.transfer = if !automatic && (cut || w.prefs.on(.Deselect)) {
+        Transfer { field:field.clone(),revision:rev,cut }
+    } else { Transfer {} }
+    true
+}
+
+priv fn finish_transfer(mut e: composer.Editor,t: Transfer,text: str) {
+    if e.revision != t.revision || !e.marked() || e.selected() != text { return }
+    if t.cut { let _ = e.insert("") } else { e.unmark() }
+}
+// `text` is what was to be copied. `why` says what went wrong, or how the text
+// went out when that was not the usual way.
+pub fn clipboard_result(mut w: Workspace,text: str,ok: bool,why: str = "") {
+    let t = w.transfer.clone()
+    if ok && t.field == "document" { w.doc_select.selected = false }
+    else if ok && t.field == "transcript" { w.select.selection = false }
+    else if ok && !t.field.is_empty() && editor_field(w) == t.field {
+        if t.field == "answer-cursor" {
+            finish_transfer(mut w.answer,t,text)
+            w.a.answer = w.answer.text()
+        } else if t.field == "note-cursor" { finish_transfer(mut w.note,t,text) }
+        else if t.field == "draft" { finish_transfer(mut w.draft,t,text) }
+        else { finish_transfer(mut w.prompt,t,text); reconcile_skills(mut w) }
+    }
+    let feedback = if !ok { if why.is_empty() { "Clipboard unavailable" } else { why.clone() } }
+        else { "${if t.cut { "Cut" } else { "Copied" }}${if why.is_empty() { "" } else { " $why" }}" }
+    if t.field == "agent" { w.agent_feedback = feedback.clone() } else { w.a.hint = feedback.clone() }
+    w.transfer = Transfer {}
+}
+
+priv fn mark_key(mut e: composer.Editor,k: tui.KeyEvent) -> bool {
+    if k.code == terminal.KEY_ESCAPE {
+        if !e.marked() { return false }
+        e.unmark()
+    } else if k.code == 'a' { e.select_all() }
+    else { e.key(k) }
+    true
+}
+priv fn edit_shortcut(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let c = k.code
+    let cmd = (k.mods & terminal.MOD_SUPER) != 0
+    let extend = (k.mods & terminal.MOD_SHIFT) != 0 && composer.navigation(c)
+    if !extend && c != terminal.KEY_ESCAPE && !(cmd && (c == 'a' || c == 'x' || c == 'c' || c == 'v')) { return false }
+    let field = editor_field(w)
+    if field.is_empty() { return false }
+    if cmd && c == 'v' { w.ask(.Paste); return true }
+    if cmd && (c == 'x' || c == 'c') {
+        if !transfer(mut w,field,c == 'x',false) {
+            if field == "cursor" && c == 'c' { copy(mut w) }
+            else { w.a.hint = "Select text first" }
+        }
+        return true
+    }
+    if field == "answer-cursor" { return mark_key(mut w.answer,k) }
+    if field == "note-cursor" { return mark_key(mut w.note,k) }
+    if field == "draft" { return mark_key(mut w.draft,k) }
+    if !mark_key(mut w.prompt,k) { return false }
+    w.select.selection = false
+    w.inline_menu = .None
+    true
+}
+
+priv fn editor_pointer(mut w: Workspace,hit: paint.Hit,kind: u8,x: u64,y: u64) -> bool {
+    let press = kind == terminal.MOUSE_PRESS
+    if !press && !w.gesture.down { return false }
+    let field = editor_field(w)
+    if field.is_empty() || (if press { hit.action != field_target(field) && hit.action != .Spelling } else { w.gesture.field != field }) {
+        w.gesture = composer.Gesture {}
+        return false
+    }
+    if press {
+        if w.gesture.field != field { w.gesture = composer.Gesture { field:field.clone() } }
+        w.select.selecting = false
+        w.a.hint = ""
+        if field == "cursor" { w.select.selection = false; w.inline_menu = .None; w.vim_normal = false }
+        if field == "draft" { w.doc_select.selected = false }
+    }
+    if field == "cursor" { w.prompt.pointer(mut w.gesture,kind,x,y,w.pointer_time) }
+    else if field == "draft" { w.draft.pointer(mut w.gesture,kind,x,y,w.pointer_time) }
+    else if field == "note-cursor" { w.note.pointer(mut w.gesture,kind,x,y,w.pointer_time) }
+    else { w.answer.pointer(mut w.gesture,kind,x,y,w.pointer_time) }
+    if kind == terminal.MOUSE_RELEASE && w.gesture.field == field {
+        if w.prefs.on(.Select) { let _ = transfer(mut w,field,false,true) }
+        if hit.action == .Spelling && w.gesture.clicks == 1 && w.gesture.last != 0 { suggest(mut w,hit.index) }
+        else if field == "cursor" { completion(mut w) }
+    }
+    true
+}
+
+pub fn tick_editor(mut w: Workspace,now: u64) -> bool {
+    if !w.gesture.down { return false }
+    let reader = w.gesture.field == "reader" && w.select.selecting && !dialog_open(w) && !w.feedback.open
+    if !reader && w.gesture.field != editor_field(w) || !w.focused || w.passive {
+        w.gesture = composer.Gesture {}
+        w.select.selecting = false
+        return false
+    }
+    if w.gesture.due == 0 || now < w.gesture.due { return false }
+    let x = w.gesture.x
+    let y = w.gesture.y
+    w.pointer_time = now
+    if reader { reader_drag(mut w,x,y); return true }
+    editor_pointer(mut w,paint.Hit {},terminal.MOUSE_DRAG,x,y)
+}

@@ -1,0 +1,447 @@
+namespace review
+
+// A logical patch line is independent of its representation at this width.
+// One that wraps has a record for each row. Only the first holds its text.
+pub struct Line {
+    // The row that the line starts on.
+    head: u64 = 0
+    // What a wrapped row shows of the source on each side, without the sign.
+    left_part: paint.Span = paint.Span { start:0,end:0 }
+    right_part: paint.Span = paint.Span { start:0,end:0 }
+    left: str = ""
+    right: str = ""
+    old: u64 = 0
+    new_line: u64 = 0
+    path: str = ""
+    old_path: str = ""
+    comparison: str = ""
+    context: str = ""
+    // From the source, unlike a heading.
+    code: bool = false
+    // Horizontal offset of the cached paint row. Source and anchors never pan.
+    edge: u64 = 0
+    // The words that changed on each side.
+    left_words: Vec<paint.Span> = []
+    right_words: Vec<paint.Span> = []
+}
+pub struct Document {
+    rows: Vec<paint.Row> = []
+    lines: Vec<Line> = []
+    paths: Vec<str> = []
+    labels: Vec<str> = []
+    offsets: Vec<u64> = []
+    files: Vec<u64> = []
+    // For each file, the lines it adds and removes and whether only its name shows.
+    added: Vec<u64> = []
+    removed: Vec<u64> = []
+    shut: Vec<bool> = []
+    // The labels of the files to fold.
+    folded: Vec<str> = []
+    hunks: Vec<u64> = []
+    width: u64 = 0
+    pan: u64 = 0
+    max_pan: u64 = 0
+    // Long lines go on below instead of being cut.
+    wrap: bool = false
+    // At least one line needed that.
+    long: bool = false
+    split: bool = false
+    layout: str = ""
+    density: str = ""
+    key: str = ""
+    text: str = ""
+    version: u64 = 0
+    revision: u64 = 0
+    // How often a source was read into lines. Panning must not add to it.
+    parses: u64 = 0
+    recuts: u64 = 0
+}
+
+// Change token only. A comment must also match the actual source excerpt.
+pub fn stamp(text: str) -> u64 {
+    let n = 1u64
+    for i in 0..text.len() { n = (n*257 + text.byte(i).to_u64()) % 4294967291 }
+    n
+}
+priv fn heading(mut d: Document,text: str,hunk: bool,move line: Line = Line {}) {
+    let r = paint.Row { surface: .Panel }
+    r.add(text,if hunk { .Muted } else { .Bright },true)
+    line.head = d.rows.len()
+    d.lines.push(move line)
+    d.rows.push(move r)
+}
+priv fn number(field: str) -> u64 {
+    if field.len() < 2 || !(field.starts_with("-") || field.starts_with("+")) { return 0 }
+    let end = field.find(",") ?? field.len()
+    std.num.parse_u64(field[1..end]) ?? 0
+}
+// The visible part of a line, the byte it starts at, and the columns left of
+// it when the edge falls inside a tab or a wide character.
+priv fn slice(text: str,pan: u64,width: u64) -> (str,u64,u64) {
+    let pos = 0u64
+    let cols = 0u64
+    while pos < text.len() && cols < pan {
+        let next = std.text.next_grapheme(text,pos)
+        cols += paint.width(text[pos..next])
+        pos = next
+    }
+    let gap = paint.sub(cols,pan)
+    (paint.clip(text[pos..].clone(),paint.sub(width,gap)),pos,gap)
+}
+priv fn sign_size(raw: str) -> u64 { if raw.starts_with("+") || raw.starts_with("-") || raw.starts_with(" ") { 1 } else { 0 } }
+// The number, the sign and a space after each. The source starts there.
+priv fn margin_size(raw: str,n: u64) -> u64 { paint.max(4,paint.width("$n"))+1+2*sign_size(raw) }
+priv fn add_sign(mut r: paint.Row,raw: str,ink: paint.Ink) { if sign_size(raw) > 0 { r.add("${raw[0..1]} ",ink) } }
+// Where a line of source breaks to fit in `room` columns. The parts leave
+// nothing out, so together they are the line again. Spaces at a break belong to
+// the part before it.
+priv fn breaks(text: str,room: u64) -> Vec<paint.Span> {
+    if paint.width(text) <= room { return [paint.Span { start:0,end:text.len() }] }
+    let out: Vec<paint.Span> = []
+    let scan = paint.Scan {}
+    let at = 0u64
+    while at < text.len() {
+        let from = at
+        let line = paint.wrapped_line(text,room,mut at,mut scan)
+        let next = paint.min(at,text.len())
+        // A row of nothing but the indent helps nobody, so cut the word after it.
+        if next < text.len() && text[from..line.end].trim().is_empty() || next <= from {
+            let cut = from
+            let cols = 0u64
+            while cut < text.len() {
+                let stop = std.text.next_grapheme(text,cut)
+                cols += paint.width(text[cut..stop])
+                if cols > room && cut > from { break }
+                cut = stop
+            }
+            next = paint.max(next,cut)
+        }
+        if next < text.len() && text.len()-next == 1 && text.byte(next) == '\r' { next = text.len() }
+        out.push(paint.Span { start:from,end:next })
+        at = next
+    }
+    out
+}
+// The source on one side of a row, and the columns it is drawn in.
+pub struct Side { text: str = "", x: u64 = 0, room: u64 = 0 }
+pub fn side(d: Document,i: u64,left: bool) -> Option<Side> {
+    if i >= d.lines.len() || d.lines[i].old == 0 && d.lines[i].new_line == 0 { return .None }
+    let line = d.lines[d.lines[i].head]
+    let before = if d.split { left } else { line.new_line == 0 }
+    let part = if before { d.lines[i].left_part } else { d.lines[i].right_part }
+    let n = if before { line.old } else { line.new_line }
+    // The other side can take more rows than this one.
+    if n == 0 || i != line.head && part.start == part.end { return .Some(Side {}) }
+    let size = if d.split { (d.width-3)/2 } else { d.width }
+    let sign = if before { sign_size(line.left) } else { sign_size(line.right) }
+    let margin = if before { margin_size(line.left,n) } else { margin_size(line.right,n) }
+    let (from,to) = if d.wrap { (sign+part.start,sign+part.end) } else { (sign,if before { line.left.len() } else { line.right.len() }) }
+    let text = if before { line.left[from..to].clone() } else { line.right[from..to].clone() }
+    .Some(Side { text:move text,x:margin+(if d.split && !before { size+3 } else { 0 }),room:paint.sub(size,margin) })
+}
+priv fn cell(mut r: paint.Row,raw: str,n: u64,width: u64,pan: u64,ink: paint.Ink,pad: bool,words: Vec<paint.Span>) {
+    let label = if n == 0 { "" } else { "$n" }
+    let space = paint.max(4,paint.width(label))
+    r.add("${paint.repeat(" ",space-paint.width(label))}$label ",.Muted)
+    // The sign stays in the margin while the source moves under it. Without
+    // colors it is all that tells an added line from a removed one.
+    let sign = sign_size(raw)
+    let (part,start,gap) = slice(raw[sign..].clone(),pan,paint.sub(width,space+1+2*sign))
+    add_sign(mut r,raw,ink)
+    if gap > 0 { r.add(paint.repeat(" ",gap)) }
+    // Ranges count the sign in front of the source.
+    r.add_marked(part,start+sign,ink,words,if ink == .Green { .AddedWord } else { .RemovedWord })
+    let used = space+1+2*sign+gap+paint.width(part)
+    if pad { r.add(paint.repeat(" ",paint.sub(width,used))) }
+}
+// One row of a wrapped line. The number stands on the first. The sign stands
+// on each, because without colors it is all that tells what the row is.
+priv fn wrapped_cell(mut r: paint.Row,raw: str,n: u64,first: bool,part: paint.Span,width: u64,ink: paint.Ink,pad: bool,words: Vec<paint.Span>) {
+    if !first && part.start == part.end { if pad { r.add(paint.repeat(" ",width)) }; return }
+    let label = if n == 0 { "" } else { "$n" }
+    let space = paint.max(4,paint.width(label))
+    let sign = sign_size(raw)
+    let room = paint.max(1,paint.sub(width,space+1+2*sign))
+    r.add("${paint.repeat(" ",space-paint.width(label))}${if first { label } else { paint.repeat(" ",paint.width(label)) }} ",.Muted)
+    let from = sign+part.start
+    let to = sign+part.end
+    // Spaces at a break can reach past the edge.
+    if paint.width(raw[from..to]) > room { while to > from && (raw.byte(to-1) == ' ' || raw.byte(to-1) == '\t') { to -= 1 } }
+    let shown = paint.clip(raw[from..to].clone(),room)
+    let used = space+1+2*sign+paint.width(shown)
+    add_sign(mut r,raw,ink)
+    r.add_marked(shown,from,ink,words,if ink == .Green { .AddedWord } else { .RemovedWord })
+    if pad { r.add(paint.repeat(" ",paint.sub(width,used))) }
+}
+priv fn source_parts(raw: str,n: u64,size: u64) -> Vec<paint.Span> {
+    let sign = sign_size(raw)
+    breaks(raw[sign..].clone(),paint.max(1,paint.sub(size,margin_size(raw,n))))
+}
+priv fn append_wrapped(mut d: Document,move line: Line) {
+    let size = if d.split { (d.width-3)/2 } else { d.width }
+    let none = paint.Span { start:0,end:0 }
+    // Only what is drawn. Unified shows one side of each line.
+    let left: Vec<paint.Span> = if line.old > 0 && (d.split || line.new_line == 0) { source_parts(line.left,line.old,size) } else { [none] }
+    let right: Vec<paint.Span> = if line.new_line > 0 { source_parts(line.right,line.new_line,size) } else { [none] }
+    let count = paint.max(left.len(),right.len())
+    if count > 1 { d.long = true }
+    let head = d.rows.len()
+    line.code = true
+    line.head = head
+    line.left_part = left[0]
+    line.right_part = right[0]
+    for j in 0..count {
+        let a = if j < left.len() { left[j] } else { none }
+        let b = if j < right.len() { right[j] } else { none }
+        d.rows.push(wrapped_row(d.split,size,line,j == 0,a,b))
+        if j > 0 { d.lines.push(Line { head,left_part:a,right_part:b,old:line.old,new_line:line.new_line }) }
+        else { d.lines.push(line.clone()) }
+    }
+}
+priv fn wrapped_row(split: bool,size: u64,line: Line,first: bool,a: paint.Span,b: paint.Span) -> paint.Row {
+    let change = line.old == 0 || line.new_line == 0 || line.left.starts_with("-")
+    let surface: paint.Ink = if split { .Base } else if line.new_line == 0 { .Removed } else if line.old == 0 { .Added } else { .Base }
+    let r = paint.Row { surface,wrapped:!first }
+    if split || line.new_line == 0 { wrapped_cell(mut r,line.left,line.old,first,a,size,if change { .Error } else { .Text },split,line.left_words) }
+    if split { r.add(" │ ",.Edge) }
+    if split || line.new_line > 0 { wrapped_cell(mut r,line.right,line.new_line,first,b,size,if change { .Green } else { .Text },false,line.right_words) }
+    r
+}
+priv fn append_line(mut d: Document,move line: Line,source_only: bool) {
+    if source_only {
+        line.head = d.lines.len()
+        d.lines.push(move line)
+        return
+    }
+    if d.wrap { append_wrapped(mut d,move line); return }
+    let size = if d.split { (d.width-3)/2 } else { d.width }
+    // The sign is part of the raw line and of the margin.
+    let before = paint.sub(paint.width(line.left)+margin_size(line.left,line.old),sign_size(line.left))
+    let after = paint.sub(paint.width(line.right)+margin_size(line.right,line.new_line),sign_size(line.right))
+    d.max_pan = paint.max(d.max_pan,paint.sub(paint.max(before,after),size))
+    line.code = true
+    line.head = d.rows.len()
+    line.edge = d.pan
+    d.rows.push(cut_line(d,line,d.pan))
+    d.lines.push(move line)
+}
+// A pan changes no row positions. Refresh a cached slice only when needed.
+pub fn expose(mut d: Document,i: u64) {
+    if d.wrap || i >= d.lines.len() || !d.lines[i].code || d.lines[i].edge == d.pan { return }
+    d.rows[i] = cut_line(d,d.lines[i],d.pan)
+    d.lines[i].edge = d.pan
+    d.recuts += 1
+}
+// A keyboard selection may still end at the old horizontal offset.
+pub fn row_text_at(d: Document,i: u64,pan: u64) -> str {
+    if !d.wrap && i < d.lines.len() && d.lines[i].code && d.lines[i].edge != pan {
+        return paint.row_text(cut_line(d,d.lines[i],pan))
+    }
+    paint.row_text(d.rows[i])
+}
+// The part of a line that the pan leaves in view.
+priv fn cut_line(d: Document,line: Line,pan: u64) -> paint.Row {
+    let r = paint.Row {}
+    let change = line.old == 0 || line.new_line == 0 || line.left.starts_with("-")
+    let size = if d.split { (d.width-3)/2 } else { d.width }
+    if d.split {
+        cell(mut r,line.left,line.old,size,pan,if change { .Error } else { .Text },true,line.left_words)
+        r.add(" │ ",.Edge)
+        cell(mut r,line.right,line.new_line,size,pan,if change { .Green } else { .Text },false,line.right_words)
+    } else if line.new_line == 0 {
+        r.surface = .Removed
+        cell(mut r,line.left,line.old,size,pan,.Error,false,line.left_words)
+    } else {
+        if line.old == 0 { r.surface = .Added }
+        cell(mut r,line.right,line.new_line,size,pan,if change { .Green } else { .Text },false,line.right_words)
+    }
+    r
+}
+// A split needs two six-cell gutters and a three-cell divider. Prefer
+// unified if more than a quarter of the actual source would be truncated.
+priv fn useful_split(lines: Vec<str>,width: u64) -> bool {
+    if width < 77 { return false }
+    let room = (width-3)/2-6
+    let count = 0u64
+    let clipped = 0u64
+    for line in lines {
+        if line.starts_with("+++ ") || line.starts_with("--- ") { continue }
+        if !line.starts_with("+") && !line.starts_with("-") && !line.starts_with(" ") { continue }
+        count += 1
+        if paint.width(line) > room { clipped += 1 }
+    }
+    count > 0 && clipped*4 <= count
+}
+// Where the patch is being read: the file, the hunk and the next line numbers.
+priv struct Reading {
+    file: session.PatchPaths = session.PatchPaths {}
+    comparison: str = ""
+    context: str = ""
+    old: u64 = 1
+    after: u64 = 1
+    shut: bool = false
+    folded: Vec<str> = []
+    source_only: bool = false
+}
+priv fn is_folded(labels: Vec<str>,label: str) -> bool {
+    let lo = 0u64
+    let hi = labels.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if labels[mid] == label { return true }
+        if labels[mid] < label { lo = mid+1 } else { hi = mid }
+    }
+    false
+}
+// Comment reconciliation needs source positions, paths and excerpts only.
+pub fn patch_source(key: str,text: str) -> Document {
+    let d = Document { key:key.clone(),version:stamp(text) }
+    if !text.is_empty() { parse(mut d,text,true) }
+    d
+}
+priv fn parse(mut d: Document,text: str,source_only: bool = false) {
+    if text.is_empty() { heading(mut d,"No changes",false); return }
+    let lines = text.split("\n")
+    if d.layout == "Auto" { d.split = useful_split(lines,d.width) }
+    let at = Reading { folded:d.folded.clone(),source_only }
+    at.folded.sort()
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        if line.is_empty() && i+1 == lines.len() { break }
+        if read_header(mut d,mut at,lines,i) { i += 1; continue }
+        if line.starts_with("-") || line.starts_with("+") { append_change(mut d,mut at,lines,mut i); continue }
+        if at.shut { i += 1; continue }
+        if !at.context.is_empty() && !line.starts_with("\\") {
+            append_line(mut d,Line { left: line.clone(), right: line.clone(), old:at.old, new_line:at.after,
+                path: at.file.after.clone(), old_path: at.file.before.clone(), comparison: at.comparison.clone(), context: at.context.clone() },source_only)
+            at.old += 1
+            at.after += 1
+        } else if !source_only { heading(mut d,line,true) }
+        i += 1
+    }
+}
+// Takes a line that says what follows. False for the source itself.
+priv fn read_header(mut d: Document,mut at: Reading,lines: Vec<str>,i: u64) -> bool {
+    let line = lines[i]
+    if d.key == "worktree" && (line == "comparison Staged" || line == "comparison Unstaged" || line == "comparison Untracked") {
+        at.comparison = line[11..].clone()
+        at.context = ""
+        return true
+    }
+    if line.starts_with("diff --git ") || at.context.is_empty() && line.starts_with("+++ ") {
+        if line.starts_with("+++ ") && !at.file.after.is_empty() { return true }
+        at.file = session.patch_paths(lines,i)
+        at.context = ""
+        if at.source_only { return true }
+        let path = if at.file.before == at.file.after { at.file.after.clone() } else { "${at.file.before} → ${at.file.after}" }
+        let label = if at.comparison.is_empty() { path.clone() } else { "${at.comparison}  $path" }
+        d.paths.push(at.file.after.clone())
+        d.labels.push(label.clone())
+        d.files.push(d.rows.len())
+        at.shut = is_folded(at.folded,label)
+        d.shut.push(at.shut)
+        d.added.push(0)
+        d.removed.push(0)
+        // Its comments are counted here while they are out of sight.
+        heading(mut d,label,false,Line { path:at.file.after.clone(),old_path:at.file.before.clone(),comparison:at.comparison.clone() })
+        return true
+    }
+    if line.starts_with("@@") {
+        let parts = line.split(" ")
+        if parts.len() >= 3 {
+            at.old = number(parts[1])
+            at.after = number(parts[2])
+        }
+        at.context = line.clone()
+        if at.shut || at.source_only { return true }
+        d.hunks.push(d.rows.len())
+        heading(mut d,line,true)
+        return true
+    }
+    at.context.is_empty() && (line.starts_with("--- ") || line.starts_with("index "))
+}
+// The words that changed in each pair of lines, counted with the sign.
+priv fn changed_marks(lines: Vec<str>,start: u64,mid: u64,pairs: u64) -> Vec<(Vec<paint.Span>,Vec<paint.Span>)> {
+    let marks: Vec<(Vec<paint.Span>,Vec<paint.Span>)> = []
+    for j in 0..pairs {
+        let (a,b) = paint.changed_words(lines[start+j][1..].clone(),lines[mid+j][1..].clone())
+        for m in mut a { m.start += 1; m.end += 1 }
+        for m in mut b { m.start += 1; m.end += 1 }
+        marks.push((move a,move b))
+    }
+    marks
+}
+// The removed lines from here and the added ones that take their place.
+priv fn append_change(mut d: Document,mut at: Reading,lines: Vec<str>,mut i: u64) {
+    let start = i
+    while i < lines.len() && lines[i].starts_with("-") { i += 1 }
+    let mid = i
+    while i < lines.len() && lines[i].starts_with("+") { i += 1 }
+    let removed = mid-start
+    let added = i-mid
+    if !d.files.is_empty() { d.added[d.files.len()-1] += added; d.removed[d.files.len()-1] += removed }
+    if at.shut { return }
+    let marks = changed_marks(lines,start,mid,if at.source_only { 0u64 } else { paint.min(removed,added) })
+    let length = if d.split { paint.max(removed,added) } else { removed+added }
+    for j in 0..length {
+        let pair = if d.split { j } else if j >= removed { j-removed } else { marks.len() }
+        let record = Line { path: at.file.after.clone(),old_path: at.file.before.clone(),comparison: at.comparison.clone(),context: at.context.clone() }
+        if j < marks.len() { record.left_words = marks[j].0.clone() }
+        if pair < marks.len() { record.right_words = marks[pair].1.clone() }
+        if j < removed {
+            record.left = lines[start+j].clone()
+            record.old = at.old
+            at.old += 1
+        }
+        if d.split && j < added || !d.split && j >= removed {
+            record.right = if d.split { lines[mid+j].clone() } else { lines[start+j].clone() }
+            record.new_line = at.after
+            at.after += 1
+        }
+        append_line(mut d,move record,at.source_only)
+    }
+}
+
+pub fn refresh(mut d: Document,key: str,text: str,width: u64,layout: str,density: str,pan: u64,mut book: transcript.Diagrams,wrap: bool = false,folded: Vec<str> = []) {
+    // Nothing is cut from a wrapped line, so there is no edge to move.
+    let edge = if wrap { 0u64 } else { pan }
+    if d.width == width && d.key == key && d.layout == layout && d.density == density && d.wrap == wrap && d.folded == folded && d.text == text {
+        d.pan = edge
+        return
+    }
+    let version = if d.parses > 0 && d.text == text { d.version } else { stamp(text) }
+    d = Document { key: key.clone(),text: text.clone(),width,layout: layout.clone(),density: density.clone(),pan:edge,wrap,folded:folded.clone(),
+        split: layout == "Split", version,parses:d.parses+1,recuts:d.recuts }
+    if key.starts_with("plan/") {
+        transcript.document(mut d.rows,text,width,1,mut book,0,key)
+        plan_offsets(mut d)
+    }
+    else { parse(mut d,text) }
+}
+
+// The file that a row belongs to.
+pub fn file_at(d: Document,row: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = d.files.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if d.files[mid] <= row { lo = mid+1 } else { hi = mid }
+    }
+    if lo > 0 { .Some(lo-1) } else { .None }
+}
+
+pub fn jump(marks: Vec<u64>,from: u64,back: bool) -> u64 {
+    if marks.is_empty() { return from }
+    if back {
+        let i = marks.len()
+        while i > 0 {
+            i -= 1
+            if marks[i] < from { return marks[i] }
+        }
+        marks[marks.len()-1]
+    } else {
+        for n in marks { if n > from { return n } }
+        marks[0]
+    }
+}

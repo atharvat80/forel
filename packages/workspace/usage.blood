@@ -1,0 +1,127 @@
+namespace desk
+
+priv fn paired(left: str,right: str,width: u64) -> str {
+    let value = ui.tokens.fit(right,paint.sub(width,paint.width(left)+1),.Right)
+    let gap = paint.repeat(" ",paint.max(1,paint.sub(width,paint.width(left)+paint.width(value))))
+    "$left$gap$value"
+}
+
+priv fn boundary(n: u64,capacity: u64,cells: u64) -> u64 {
+    if n >= capacity { return cells }
+    ((n.to_f64()/capacity.to_f64())*cells.to_f64()+0.5).to_u64()
+}
+
+// What is known about the window: its value, the color of that, its size and a bar.
+priv fn context_level(u: session.Usage,cells: u64) -> (str,paint.Ink,str,paint.Row) {
+    let bar = paint.Row {}
+    let used = u.context ?? { return (if u.total is .Some(_) { "Updating…" } else { "" },.Muted,"",bar) }
+    let limit = u.capacity ?? 0
+    if limit == 0 { return (session.abbreviated(used),.Muted,"",bar) }
+    let pct = percent_used(used,limit)
+    segments(mut bar,u,used,limit,cells)
+    ("$pct%",if pct >= 90 { .Error } else if pct >= 75 { .Gold } else { .Accent },"${session.abbreviated(used)} of ${session.abbreviated(limit)}",bar)
+}
+// How full the window is, for this conversation or one of its subagents.
+priv fn usage_panel(mut p: Panel,w: Workspace,cells: u64,one: Option<u64> = .None) {
+    let u = if one is .Some(i) { w.a.info.agents[i].usage.clone() } else { w.a.usage.clone() }
+    let (value,color,size,bar) = context_level(u,cells)
+    if value.is_empty() && one is .None { value = "No usage yet" }
+    // An empty bar and a dash hold their rows until Codex reports a size, also
+    // while it compacts, so the sections below stay where they are.
+    if one is .None && u.context is .None && (u.total is .None || u.capacity is .Some(_)) { bar.add(paint.repeat("█",cells),.Edge) }
+    let detail = section(mut p,"tokens","Context",value,cells,color)
+    if detail {
+        if !bar.parts.is_empty() { p.lines.push(PaneRow { label:"",visual:move bar,continuation:true }) }
+        if one is .Some(i) { agent_context(mut p,w,i,u,size,cells) } else { own_context(mut p,w,u,size,color,cells) }
+    }
+    near_limits(mut p,w,cells)
+}
+priv fn agent_context(mut p: Panel,w: Workspace,i: u64,u: session.Usage,size: str,cells: u64) {
+    if u.total is .None && u.context is .None {
+        // Codex sends it only while the agent works.
+        let words: Vec<paint.Row> = []
+        paint.block(mut words,"Codex did not report this for ${session.agent_label(w.a.info.agents[i])}.",cells,.Muted)
+        for r in words { p.lines.push(PaneRow { label:paint.row_text(r),ink:.Muted,continuation:true }) }
+    } else { p.lines.push(details_row(size,cells)) }
+    if u.total is .Some(_) { metric(mut p,"Thread total",u.total,cells) }
+}
+priv fn own_context(mut p: Panel,w: Workspace,u: session.Usage,size: str,color: paint.Ink,cells: u64) {
+    p.lines.push(details_row(size,cells))
+    if u.total is .Some(_) { metric(mut p,"Thread total",u.total,cells) }
+    else { p.lines.push(PaneRow { label:paired("Thread total","—",cells),ink:.Muted,continuation:true }) }
+    let filling = if u.context is .Some(used) && u.capacity is .Some(limit) { percent_used(used,limit) >= 60 } else { false }
+    if w.a.side.serial == 0 && filling { line(mut p,"Compact context…","compact","",if color == .Accent { .Text } else { .Gold }) }
+}
+// A limit that is nearly used up shows even when the rest is folded.
+priv fn near_limits(mut p: Panel,w: Workspace,cells: u64) {
+    for limit in w.a.limits {
+        let used = session.limit_used(limit,w.a.now_ms)
+        if used < 75 { continue }
+        let left = if limit.resets > w.a.now_ms && w.a.now_ms > 0 { "$used%, ${until(limit.resets-w.a.now_ms)}" } else { "$used%" }
+        p.lines.push(PaneRow { label:paired("${limit.name} limit",left,cells),action:"usage",value:"account",ink:heat(used) })
+    }
+}
+// The size, with the way to the usage page at the other end of the line.
+priv fn details_row(size: str,cells: u64) -> PaneRow {
+    let name = "Details ${paint.FOCUS}"
+    let left = size.clone()
+    if paint.width(left)+11 > cells { left = left.replace(" of ","/") }
+    if paint.width(left)+11 > cells { name = paint.FOCUS.clone() }
+    let r = paint.Row {}
+    if !left.is_empty() { r.add("$left${paint.repeat(" ",paint.sub(cells,paint.width(left)+paint.width(name)))}",.Muted) }
+    r.add(name,.Soft)
+    PaneRow { label:paint.row_text(r),action:"usage",visual:move r }
+}
+
+// The latest request split into what Codex reused, sent anew and wrote back,
+// or a single part when that is not known. Every used part has a color of its
+// own, so gray is left for the free space.
+priv fn split_usage(u: session.Usage,used: u64) -> Vec<(str,u64,paint.Ink)> {
+    let b = session.breakdown(u,used) ?? { return [("Used",used,.Accent)] }
+    [("Cached",b.cached,.Cached),("New",b.fresh,.Accent),("Output",b.output,.Number)]
+}
+// Each edge is placed on its own, so rounding never moves the end of the bar.
+// A part too small for a cell is a sliver at the edge of one, so it still shows.
+priv fn segments(mut bar: paint.Row,u: session.Usage,used: u64,limit: u64,cells: u64) {
+    let parts = split_usage(u,used)
+    let free = parts.len()
+    parts.push(("Free",paint.sub(limit,used),.Edge))
+    let counts: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let inks: Vec<paint.Ink> = []
+    let sum = 0u64
+    let end = 0u64
+    for i in 0..parts.len() {
+        let (_,n,ink) = parts[i]
+        sum += n
+        let edge = if i == free { cells } else { paint.max(end,boundary(sum,limit,cells)) }
+        counts.push(n)
+        sizes.push(edge-end)
+        inks.push(ink)
+        end = edge
+    }
+    let thin = [false,false,false,false]
+    for i in 0..parts.len() {
+        if counts[i] == 0 || sizes[i] > 0 { continue }
+        let widest = 0u64
+        for j in 1..sizes.len() { if sizes[j] > sizes[widest] { widest = j } }
+        if sizes[widest] < 2 { continue }
+        sizes[widest] -= 1
+        sizes[i] = 1
+        // Free space is the track itself, so it always fills its cell.
+        thin[i] = i < free
+    }
+    for i in 0..sizes.len() {
+        if !thin[i] { bar.add(paint.repeat("█",sizes[i]),inks[i]); continue }
+        // The rest of the cell belongs to whatever comes next.
+        let next = for j in i+1..sizes.len() { if sizes[j] > 0 { break inks[j] } } else { .Edge }
+        bar.add("▏",inks[i],false,.Plain,"",next)
+    }
+}
+priv fn legend(mut r: paint.Row,part: (str,u64,paint.Ink),cells: u64) {
+    let (name,n,ink) = part
+    let value = session.exact(n)
+    r.add("■ ",ink)
+    r.add(name,.Muted)
+    r.add("${paint.repeat(" ",paint.max(1,paint.sub(cells,2+paint.width(name)+paint.width(value))))}$value",.Text)
+}

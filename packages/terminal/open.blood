@@ -1,0 +1,303 @@
+namespace platform
+
+// Where a linked path lives. Relative paths belong to the conversation's project.
+pub fn locate(path: str,project: str) -> str needs { std.sys.Env } {
+    if path.starts_with("/") { return path.clone() }
+    if path == "~" { return std.os.env("HOME") ?? "" }
+    if path.starts_with("~/") {
+        let home = std.os.env("HOME") ?? ""
+        return if home.is_empty() { "" } else { "$home/${path[2..]}" }
+    }
+    if project.is_empty() { "" } else { "$project/$path" }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let info = std.sys.Fs.stat(path) ?? { return false }
+    info.kind == .File
+}
+
+// Start a helper that outlives this frame. It gets no terminal and no shell.
+priv fn launch(program: str,args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let started = try std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true,detached:true })
+    match started {
+        .Ok(c) => {
+            match std.sys.IoChild.detach(move c) {
+                .Ok(_) => true
+                .Err(std.sys.IoDetachError { child, .. }) => { child.abort(); false }
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+// The caller has already limited the scheme to http, https or mailto.
+pub fn open_url(url: str) -> bool needs { std.sys.Process } {
+    launch(if std.os.macos() { "open" } else { "xdg-open" },[url.clone()])
+}
+
+priv fn base_name(path: str) -> str {
+    if path.contains("/") { path[(path.rfind("/") ?? 0)+1..].clone() } else { path.clone() }
+}
+
+// The editors whose habits are known. One with a window of its own starts beside
+// Forel, and any other needs the terminal.
+@derive(Copy,std.Eq)
+priv enum LineForm { Goto, Place, Plus, Flag }
+priv struct EditorKind { names: str, windowed: bool, form: LineForm }
+const EDITORS: Vec<EditorKind> = [
+    EditorKind { names:"code code-insiders codium vscodium cursor windsurf",windowed:true,form:.Goto },
+    EditorKind { names:"zed zeditor subl",windowed:true,form:.Place },
+    EditorKind { names:"hx helix",windowed:false,form:.Place },
+    EditorKind { names:"vi vim nvim view nano emacs emacsclient micro kak joe ne",windowed:false,form:.Plus },
+    EditorKind { names:"bbedit",windowed:true,form:.Plus },
+    EditorKind { names:"mate",windowed:true,form:.Flag }
+]
+priv fn editor_kind(program: str) -> Option<EditorKind> {
+    let name = base_name(program)
+    for kind in EDITORS { for known in kind.names.split(" ") { if known == name { return .Some(kind.clone()) } } }
+    .None
+}
+
+// Arguments that put an editor on a line. Editors without a known form get
+// only the path.
+pub fn editor_args(program: str,path: str,line: u64,col: u64) -> Vec<str> {
+    if line == 0 { return [path.clone()] }
+    let kind = editor_kind(program) ?? { return [path.clone()] }
+    let place = if col > 0 { "$path:$line:$col" } else { "$path:$line" }
+    match kind.form {
+        .Goto => ["--goto",place]
+        .Place => [place]
+        .Plus => ["+$line",path.clone()]
+        .Flag => ["-l","$line",path.clone()]
+    }
+}
+
+pub fn windowed_editor(program: str) -> bool { if editor_kind(program) is .Some(kind) { kind.windowed } else { false } }
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' }
+// Whether a backslash inside this quote, or outside of any, does something.
+priv fn keeps_next(quote: u8,next: u8) -> bool { quote == 0 || quote == '"' && (next == '"' || next == '\\') }
+// Splits an editor setting into the program and its arguments. Spaces separate
+// words. Quotes keep them together: '...' as it stands, "..." except for \" and
+// \\. Outside quotes a backslash keeps the next character. Nothing else is
+// special, because no shell ever sees this. None when a quote stays open.
+pub fn command_words(text: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = ""
+    // An empty pair of quotes is a word too.
+    let begun = false
+    let quote = 0u8
+    let from = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        let next = if i+1 < text.len() { text.byte(i+1) } else { 0u8 }
+        if quote == 0 && blank(c) {
+            word.push(text[from..i])
+            if begun || !word.is_empty() { words.push(std.mem.take(mut word)) }
+            begun = false
+            from = i+1
+        } else if quote == 0 && (c == '\'' || c == '"') || quote != 0 && c == quote {
+            word.push(text[from..i])
+            quote = if quote == 0 { c } else { 0u8 }
+            begun = true
+            from = i+1
+        } else if c == '\\' && next != 0 && keeps_next(quote,next) {
+            word.push(text[from..i])
+            from = i+1
+            i += 1
+        }
+        i += 1
+    }
+    if quote != 0 { return .None }
+    word.push(text[from..])
+    if begun || !word.is_empty() { words.push(move word) }
+    .Some(move words)
+}
+// Where a word of an editor command takes something of the file to open.
+priv fn takes_place(word: str) -> bool { word.contains("{file}") || word.contains("{line}") || word.contains("{column}") }
+// Each place is filled in once, so a path with braces in it stays as it is.
+priv fn fill_places(word: str,path: str,line: u64,col: u64) -> str {
+    let out = ""
+    let at = 0u64
+    while at < word.len() {
+        let rest = word[at..]
+        if rest.starts_with("{file}") { out.push(path); at += 6 }
+        else if rest.starts_with("{line}") { out.push("${if line == 0 { 1u64 } else { line }}"); at += 6 }
+        else if rest.starts_with("{column}") { out.push("${if col == 0 { 1u64 } else { col }}"); at += 8 }
+        else {
+            let next = std.bytes.find_byte(word,at+1,word.len(),'{')
+            out.push(word[at..next])
+            at = next
+        }
+    }
+    out
+}
+// The program and its arguments for one file. A command can say where the
+// file, the line and the column go with {file}, {line} and {column}. One that
+// says none of it gets the file last, in the form a known editor takes a line
+// in. The path is only ever an argument: a command whose program would come
+// from it gives nothing.
+pub fn editor_call(words: Vec<str>,path: str,line: u64,col: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if words.is_empty() || words[0].is_empty() || takes_place(words[0]) { return out }
+    let placed = false
+    let named = false
+    for word in words { if takes_place(word) { placed = true }; if word.contains("{file}") { named = true } }
+    for word in words { out.push(if placed { fill_places(word,path,line,col) } else { word.clone() }) }
+    if !placed { for arg in editor_args(words[0],path,line,col) { out.push(arg.clone()) } }
+    else if !named { out.push(path.clone()) }
+    out
+}
+// The editor the user named counts first, then VISUAL, then EDITOR, each
+// unless it is empty. No words when none is set, and None when the setting
+// can't be read.
+priv fn editor_words(named: str = "") -> Option<Vec<str>> needs { std.sys.Env } {
+    for chosen in [named.clone(),std.os.env("VISUAL") ?? "",std.os.env("EDITOR") ?? ""] {
+        if chosen.trim().is_empty() { continue }
+        let words = command_words(chosen) ?? { return .None }
+        return if words[0].is_empty() { .None } else { .Some(move words) }
+    }
+    .Some([])
+}
+// Most editors end a file with a newline of their own, so one is taken off again
+// where the draft had none. Everything else stays as it was written.
+pub fn edited_text(before: str,after: str) -> str {
+    if before.ends_with("\n") || !after.ends_with("\n") { return after.clone() }
+    after[0..after.len()-(if after.ends_with("\r\n") { 2u64 } else { 1u64 })].clone()
+}
+
+@derive(Copy,std.Eq)
+pub enum Opened { Done, NeedsTerminal, Failed }
+
+// Opens text in the user's editor. Nothing here asks the system to open the
+// file by type, because that could run a script or an application.
+pub fn open_file(path: str,line: u64,col: u64,named: str = "") -> Opened needs { std.sys.Process, std.sys.Env } {
+    let words = editor_words(named) ?? { return .Failed }
+    if words.is_empty() {
+        if !std.os.macos() { return .NeedsTerminal }
+        return if launch("open",["-t",path.clone()]) { .Done } else { .Failed }
+    }
+    let call = editor_call(words,path,line,col)
+    if call.is_empty() { return .Failed }
+    if !windowed_editor(call[0]) { return .NeedsTerminal }
+    let program = call.remove(0) ?? { return .Failed }
+    if launch(program,call) { .Done } else { .Failed }
+}
+
+// Empty for a path that is not there.
+priv fn real_path(path: str) -> str needs { std.sys.Fs } {
+    if !path.starts_with("/") { return "" }
+    let real = std.sys.Fs.resolve(path) ?? { return "" }
+    if std.sys.Fs.exists(real) ?? false { real } else { "" }
+}
+
+// Whether something that may write in `root` could change what is in `dir`.
+// Codex keeps the .codex folder of a root from its own commands.
+pub fn within_reach(dir: str,root: str) -> bool {
+    let base = if root.ends_with("/") { root[..root.len()-1].clone() } else { root.clone() }
+    if dir == base || base.starts_with("$dir/") { return true }
+    dir.starts_with("$base/") && !dir[base.len()+1..].starts_with(".codex/")
+}
+
+// A folder for drafts that no command of a running turn can change. `open` are
+// the folders those may write to. Empty when there is none.
+pub fn draft_folder(homes: Vec<str>,open: Vec<str>) -> str needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    for root in open {
+        if !root.is_empty() { roots.push(root.clone()) }
+        let real = real_path(root)
+        if !real.is_empty() { roots.push(move real) }
+    }
+    for home in homes {
+        let real = real_path(home)
+        if real.is_empty() { continue }
+        let dir = "$real/editor"
+        if for root in roots { if within_reach(dir,root) { break true } } else { false } { continue }
+        // It is there from the last time, or it can't be used.
+        let made = try std.sys.Fs.create_dir_mode(dir,448)
+        if made is .Err(_) && !(std.sys.Fs.exists(dir) ?? false) { continue }
+        let info = std.sys.Fs.lstat(dir) ?? { continue }
+        if info.kind == .Dir { return dir }
+    }
+    ""
+}
+
+// The text as the user left it in their editor, or nothing when that failed.
+pub fn editor(text: str,folder: str,named: str = "") -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let path = "$folder/draft-${std.sys.Clock.now()}.md"
+    if write_new(path,text) != .Done { return .None }
+    defer { let _ = erase(path) }
+    if !edit_here(path,0,0,named) { return .None }
+    let result: Option<str> = try std.sys.Fs.read_text(path)
+    if result is .Some(t) { .Some(edited_text(text,t)) } else { .None }
+}
+
+pub fn edit_here(path: str,line: u64,col: u64,named: str = "") -> bool needs { std.sys.Process, std.sys.Env } {
+    let words = editor_words(named) ?? { return false }
+    if words.is_empty() { words.push("vi") }
+    let call = editor_call(words,path,line,col)
+    let program = call.remove(0) ?? { return false }
+    interactive(program,call) == 0
+}
+
+// The caller has checked that the content is an image.
+pub fn view_image(path: str) -> bool needs { std.sys.Process } {
+    if std.os.macos() { launch("open",["-a","Preview",path.clone()]) } else { launch("xdg-open",[path.clone()]) }
+}
+
+// An image on the macOS clipboard. A copied file gives its own path. Copied
+// pixels are saved privately, because Codex reads images from disk.
+pub fn clipboard_image() -> (str,bool) needs { std.sys.Process, std.sys.Env, std.os.Libc } {
+    if !std.os.macos() { return ("",false) }
+    let executable = std.os.self_path() ?? ""
+    let slash = executable.rfind("/") ?? 0
+    if slash == 0 { return ("",false) }
+    let reply = capture("${executable[0..slash]}/forel-spell",["--clipboard-image",std.sys.temp_dir()],"",1_000_000_000).trim_end()
+    if !reply.starts_with("owned\t") { return (reply.clone(),false) }
+    // Only helper-created PNGs can transfer ownership. File URLs remain user-owned.
+    let path = reply[6..].clone()
+    let dir = std.sys.temp_dir()
+    let root = if dir.ends_with("/") { dir.clone() } else { "$dir/" }
+    let prefix = "${root}forel-images/pasted-"
+    if !path.starts_with(prefix) || !path.ends_with(".png") || path[prefix.len()..].contains("/") { return ("",false) }
+    (move path,true)
+}
+
+// A new folder that only the user can enter. A name that is taken, by a link
+// too, is never used. Empty when none could be made.
+priv fn private_folder(stem: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let seed = std.sys.Clock.now()
+    for attempt in 0..16u64 {
+        let folder = "$stem.${seed+attempt*7919}"
+        let made = try std.sys.Fs.create_dir_mode(folder,448)
+        if made is .Ok(_) { return folder }
+    }
+    ""
+}
+
+// A private copy of a file under its own name, so what is sent later is what
+// was dropped. Empty when it could not be made.
+pub fn keep_copy(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let folder = private_folder("${std.sys.temp_dir()}/forel-image")
+    if folder.is_empty() { return "" }
+    let to = "$folder/${path[(path.rfind("/") ?? 0)+1..]}"
+    let _ = std.sys.Fs.copy_file(path,to) ?? { discard_copy(to); return "" }
+    to
+}
+
+// Only for an uncommitted path made by keep_copy, in its own private folder.
+pub fn discard_copy(path: str) needs { std.sys.Fs } {
+    let slash = path.rfind("/") ?? { return }
+    let _ = erase(path)
+    let _ = erase(path[..slash])
+}
+
+pub fn reveal(path: str) -> bool needs { std.sys.Process } {
+    if std.os.macos() { return launch("open",["-R",path.clone()]) }
+    let slash = path.rfind("/") ?? 0
+    launch("xdg-open",[if slash == 0 { "/" } else { path[0..slash].clone() }])
+}

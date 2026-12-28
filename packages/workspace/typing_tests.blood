@@ -1,0 +1,196 @@
+namespace desk
+
+// Mentions, commands, Vim keys, dragging and corrections in the composer.
+priv fn typing_bench(files: Vec<str> = [],vim: bool = false) -> Bench {
+    let b = quiet_bench(100,24)
+    if !files.is_empty() {
+        for name in files { b.w.files.list.push(session.Choice { label:name.clone(),description:"" }) }
+        b.w.files.loaded = true
+    }
+    if vim { b.w.prefs.set(.Vim,"On"); b.w.vim_normal = true }
+    b
+}
+priv fn sent_turns(b: Bench) -> u64 {
+    let n = 0u64
+    for line in b.w.a.outbox { if line.contains("\"turn/start\"") { n += 1 } }
+    n
+}
+priv fn vim_at(mut b: Bench,text: str,at: u64) {
+    b.w.prompt.set_text(text.clone())
+    composer.place(mut b.w.prompt,at)
+    b.w.vim_normal = true
+}
+
+test "Enter takes a mention only when it was begun by name" {
+    let b = typing_bench(["src/main.ts","src/malice/index.ts","docs/alarm-clock.ts"])
+    b.w.a.skills = [session.Choice { label:"test-skill",description:"Test",value:"/s/SKILL.md" }]
+    b.write("echo $$TEST")
+    assert b.w.inline_menu != .None
+    b.tap(terminal.KEY_ENTER)
+    assert sent_turns(b) == 1 && b.w.a.outbox[b.w.a.outbox.len()-1].contains("echo $$TEST")
+    let c = typing_bench(["src/main.ts","src/malice/index.ts","docs/alarm-clock.ts"])
+    c.write("ping @alice")
+    assert c.w.inline_menu != .None && !reads(c.draw(),"↵ Insert")
+    c.tap(terminal.KEY_ENTER)
+    assert sent_turns(c) == 1
+    // Tab, an arrow key or the start of the name still completes it.
+    let d = typing_bench(["src/main.ts","src/malice/index.ts"])
+    d.write("see @main")
+    assert reads(d.draw(),"↵ Insert")
+    d.tap(terminal.KEY_ENTER)
+    assert sent_turns(d) == 0 && d.w.prompt.text() == "see @src/main.ts "
+    d.write("@alice")
+    d.tap(terminal.KEY_TAB)
+    assert d.w.prompt.text() == "see @src/main.ts @src/malice/index.ts "
+}
+
+test "a message with the first file mention waits for the files" {
+    let b = typing_bench()
+    b.w.files.loaded = false
+    b.write("ask @ma")
+    assert b.w.load.files
+    b.tap(terminal.KEY_ENTER)
+    assert sent_turns(b) == 0 && b.w.prompt.text() == "ask @ma"
+    assert reads(b.draw(),"Loading files…")
+    b.w.files.list = [session.Choice { label:"src/main.ts",description:"" }]
+    files_ready(mut b.w)
+    assert sent_turns(b) == 0 && b.w.prompt.text() == "ask @src/main.ts "
+    // Text that names no file goes out by itself, and a second Enter does not wait.
+    let c = typing_bench()
+    c.write("ping @zed")
+    c.tap(terminal.KEY_ENTER)
+    c.w.files.list = [session.Choice { label:"src/main.ts",description:"" }]
+    files_ready(mut c.w)
+    assert sent_turns(c) == 1 && c.w.prompt.is_empty()
+    let d = typing_bench()
+    d.write("ping @zed")
+    d.tap(terminal.KEY_ENTER)
+    d.tap(terminal.KEY_ENTER)
+    assert sent_turns(d) == 1
+    // Any other key takes the message back.
+    let e = typing_bench()
+    e.write("ping @zed")
+    e.tap(terminal.KEY_ENTER)
+    e.tap(terminal.KEY_ESCAPE)
+    e.w.files.list = [session.Choice { label:"src/main.ts",description:"" }]
+    files_ready(mut e.w)
+    assert sent_turns(e) == 0 && e.w.prompt.text() == "ping @zed"
+}
+
+test "a file name with spaces is quoted" {
+    let b = typing_bench(["docs/my notes.md"])
+    b.write("see @docs/my")
+    b.tap(terminal.KEY_TAB)
+    assert b.w.prompt.text() == "see @\"docs/my notes.md\" " && b.w.inline_menu == .None
+    b.w.prompt.clear()
+    open(mut b.w,FILES_MENU,b.w.files.list.clone())
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.prompt.text() == "@\"docs/my notes.md\" "
+}
+
+test "the rewind warning stands above the choices" {
+    let b = typing_bench()
+    confirm_rewind(mut b.w,session.Choice { label:"Fix the login bug",description:"",value:"u1" })
+    let s = b.draw()
+    assert reads(s,"everything after it")
+    for r in s.runs {
+        if r.text != "Cancel" { continue }
+        for other in s.runs { assert other.y != r.y || !other.text.contains("Removes") }
+    }
+}
+
+test "a command that needs text says so" {
+    let b = typing_bench()
+    b.write("/spell")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.prompt.text() == "/spell " && reads(b.draw(),"Type the text to check, then press Enter")
+}
+
+test "a command's own name ranks above another command's alias" {
+    let list = commands.catalog()
+    let order = commands.filter(list,"cl",.Slash)
+    assert list[order[0]].label == "clear" && list[order[1]].label == "close" && list[order[2]].label == "stop"
+    let named = commands.filter(list,"clean",.Slash)
+    assert list[named[0]].label == "stop"
+}
+
+test "a drag takes the character under the pointer" {
+    let b = typing_bench()
+    b.w.prompt.set_text("One two three")
+    let s = b.draw()
+    let x = b.w.prompt.x
+    let y = b.w.prompt.y
+    drag_text(mut b.w,s,x+4,y,x+6,y)
+    assert b.w.prompt.selected() == "two"
+    drag_text(mut b.w,s,x+6,y,x+4,y)
+    assert b.w.prompt.selected() == "two"
+    drag_text(mut b.w,s,x+8,y,x+40,y)
+    assert b.w.prompt.selected() == "three"
+    // Going back to where the drag began selects nothing.
+    mouse(mut b.w,s,terminal.MOUSE_PRESS,0,x+4,y)
+    mouse(mut b.w,s,terminal.MOUSE_DRAG,0,x+7,y)
+    mouse(mut b.w,s,terminal.MOUSE_DRAG,0,x+4,y)
+    assert !b.w.prompt.marked()
+}
+
+test "side chat keys explain themselves without a side chat" {
+    let keys: Vec<u32> = ['h','w',terminal.KEY_LEFT,terminal.KEY_RIGHT]
+    for key in keys {
+        let b = typing_bench()
+        chord(mut b,key)
+        assert reads(b.draw(),"No side chat here    /side Start one")
+    }
+}
+
+test "Vim Normal mode moves by word, line and draft" {
+    let b = typing_bench([],true)
+    let text = "foo bar.baz qux\n  second line\nend"
+    let steps: Vec<(u32,u64,u64)> = [('w',0,4),('w',4,7),('w',7,8),('w',12,18),('b',18,12),('b',8,7),('b',5,4),('e',0,2),('e',2,6),
+        ('0',9,0),('$',9,14),('0',20,16),('^',20,18),('G',3,30),(terminal.KEY_HOME,9,0),(terminal.KEY_END,9,15),
+        (terminal.KEY_LEFT,9,8),(terminal.KEY_RIGHT,9,10),(terminal.KEY_BACKSPACE,9,8),('h',9,8),('l',9,10)]
+    for step in steps {
+        vim_at(mut b,text,step.1)
+        b.tap(step.0)
+        assert b.w.prompt.caret() == step.2
+        assert b.w.prompt.text() == text && b.w.vim_normal
+    }
+    vim_at(mut b,text,20)
+    b.tap('g')
+    b.tap('g')
+    assert b.w.prompt.caret() == 0
+    // The word keys stop at both ends.
+    vim_at(mut b,"one",2)
+    b.tap('w')
+    b.tap('e')
+    assert b.w.prompt.caret() == 2
+    vim_at(mut b,"",0)
+    let keys: Vec<u32> = ['w','b','e','$','G','^','0']
+    for key in keys { b.tap(key) }
+    assert b.w.prompt.is_empty() && b.w.vim_normal
+}
+
+test "Vim Normal mode keeps Ctrl keys and starts typing where asked" {
+    let b = typing_bench([],true)
+    let starts: Vec<(u32,u64,str)> = [('i',4,"foo Zbar"),('a',4,"foo bZar"),('I',4,"Zfoo bar"),('A',1,"foo barZ"),('o',1,"foo bar\nZ"),('O',5,"Z\nfoo bar"),('a',7,"foo barZ")]
+    for start in starts {
+        vim_at(mut b,"foo bar",start.1)
+        b.tap(start.0)
+        assert !b.w.vim_normal
+        b.tap('Z')
+        assert b.w.prompt.text() == start.2
+    }
+    vim_at(mut b,"foo bar",7)
+    b.tap('w',CTRL)
+    assert b.w.prompt.text() == "foo " && b.w.vim_normal
+    b.tap('z',CTRL)
+    assert b.w.prompt.text() == "foo bar" && b.w.vim_normal
+    b.tap('a',CTRL)
+    assert b.w.prompt.caret() == 0 && b.w.vim_normal
+    b.tap('d')
+    assert b.w.prompt.text() == "foo bar" && reads(b.draw(),"No Vim key d here    i Type")
+    b.w.prompt.set_text("one\ntwo")
+    composer.place(mut b.w.prompt,3)
+    b.tap('a')
+    b.tap('Z')
+    assert b.w.prompt.text() == "oneZ\ntwo"
+}

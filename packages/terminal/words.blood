@@ -1,0 +1,199 @@
+namespace platform
+
+// Developer terms from cspell-dicts, which a general dictionary marks as
+// mistakes. A copy ships beside the program. Newer ones arrive once a week.
+priv const SOURCE: str = "https://raw.githubusercontent.com/streetsidesoftware/cspell-dicts/main/dictionaries/"
+priv const LIST_LIMIT: u64 = 524_288
+priv const DAY: u64 = 86_400
+priv const ETAG: str = "# etag: "
+
+priv struct WordList { name: str, path: str }
+priv fn word_lists() -> Vec<WordList> {
+    let out: Vec<WordList> = []
+    for name in ["software-terms","coding-terms","software-tools","computing-acronyms","software-services","network-protocols","cybersecurity-terms"] {
+        out.push(WordList { name:name.clone(),path:"software-terms/src/$name.txt" })
+    }
+    out.push(WordList { name:"git",path:"git/src/terms.txt" })
+    out.push(WordList { name:"docker",path:"docker/src/docker-words.txt" })
+    out.push(WordList { name:"k8s",path:"k8s/src/k8s.txt" })
+    out.push(WordList { name:"npm",path:"npm/src/npm.txt" })
+    out.push(WordList { name:"npm-tools",path:"npm/src/tools.txt" })
+    out
+}
+priv fn bundled_dir() -> str needs { std.os.Libc } {
+    let executable = std.os.self_path() ?? ""
+    let slash = executable.rfind("/") ?? 0
+    if slash == 0 { "" } else { "${executable[0..slash]}/forel-words" }
+}
+priv fn cached_dir() -> str needs { std.sys.Env } {
+    places().words
+}
+
+// Each line has a term and maybe a comment. Terms with digits or symbols are
+// names that the checker already leaves alone. Stars and pluses mark compounds
+// and an exclamation mark forbids a word.
+priv fn add_terms(mut words: Set<str>,text: str) {
+    for line in text.lines() {
+        let end = line.find("#") ?? line.len()
+        for raw in line[0..end].trim().split(" ") {
+            let term = raw.replace("*","").replace("+","")
+            if term.starts_with("!") || term.starts_with("~") { continue }
+            for part in term.split("-") {
+                let plain = part.len() >= 3 && part.len() <= 40
+                for i in 0..part.len() { if !letter(part.byte(i)) && part.byte(i) < 128 { plain = false } }
+                if plain { let _ = words.insert(std.text.lower(part)) }
+            }
+        }
+    }
+}
+priv fn developer_words() -> Set<str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let words: Set<str> = Set.new<str>()
+    let bundled = bundled_dir()
+    let cached = cached_dir()
+    for list in word_lists() {
+        if !bundled.is_empty() { add_terms(mut words,read("$bundled/${list.name}.txt")) }
+        if !cached.is_empty() { add_terms(mut words,read("$cached/${list.name}.txt")) }
+    }
+    words
+}
+// Covers a plural and a possessive as well.
+priv fn is_term(words: Set<str>,word: str) -> bool {
+    let low = std.text.lower(word).replace("’","'")
+    if low.ends_with("'s") { low = low[0..low.len()-2].clone() }
+    words.contains(low) || low.len() > 4 && low.ends_with("s") && words.contains(low[0..low.len()-1].clone())
+}
+
+// A page about an error, a cut-off file or something else entirely must never
+// replace a working list.
+priv fn plausible(text: str,before: str) -> bool {
+    if text.len() < 64 || text.len() > LIST_LIMIT || !text.ends_with("\n") { return false }
+    let count = 0u64
+    for line in text.lines() {
+        if line.len() > 400 { return false }
+        for i in 0..line.len() { if line.byte(i) < 32 && line.byte(i) != '\t' && line.byte(i) != '\r' { return false } }
+        let end = line.find("#") ?? line.len()
+        let term = line[0..end].trim()
+        if term.contains("<") || term.contains(">") { return false }
+        if !term.is_empty() { count += 1 }
+    }
+    let old = 0u64
+    for line in before.lines() { if !line.trim().is_empty() && !line.trim().starts_with("#") { old += 1 } }
+    count > 0 && count >= old/2
+}
+// It goes back to the server in a header, so it must be one plain token.
+priv fn safe_etag(tag: str) -> bool {
+    if tag.len() < 3 || tag.len() > 200 { return false }
+    for i in 0..tag.len() { if tag.byte(i) <= 32 || tag.byte(i) > 126 { return false } }
+    tag.ends_with("\"") && (tag.starts_with("\"") || tag.starts_with("W/\""))
+}
+
+@derive(Copy)
+priv enum Fetched { New, Same, Bad, Offline }
+priv fn fetch_list(list: WordList,dir: str,bundled: str) -> Fetched needs { std.sys.Fs, std.sys.Process } {
+    let path = "$dir/${list.name}.txt"
+    let held = read(path)
+    let tag = ""
+    if held.starts_with(ETAG) { tag = held[ETAG.len()..held.find("\n") ?? held.len()].trim().clone() }
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-q","--fail","--silent","--include","--suppress-connect-headers","--proto","=https","--connect-timeout","4","--max-time","10",
+        "--max-filesize","$LIST_LIMIT"]
+    if safe_etag(tag) { cmd.args.push("--header"); cmd.args.push("If-None-Match: $tag") }
+    cmd.args.push("$SOURCE${list.path}")
+    let out = std.sys.run_bytes(cmd,LIST_LIMIT+16_384) ?? { return .Offline }
+    if out.truncated || out.timed_out { return .Bad }
+    // Curl reports a missing file as 22, and one that is too large as 63.
+    if !(out.status is .Code { code } && code == 0) {
+        return if out.status is .Code { code } && (code == 22 || code == 63) { .Bad } else { .Offline }
+    }
+    let raw = std.text.from_utf8(out.stdout) ?? { return .Bad }
+    let cut = raw.find("\r\n\r\n") ?? { return .Bad }
+    let head = raw[0..cut].lines()
+    if head.is_empty() { return .Bad }
+    if head[0].contains(" 304") { return .Same }
+    if !head[0].contains(" 200") { return .Bad }
+    let body = raw[cut+4..].clone()
+    if !plausible(body,read("$bundled/${list.name}.txt")) { return .Bad }
+    let next = ""
+    for line in head { if std.text.lower(line).starts_with("etag:") { next = line[5..].trim().clone() } }
+    // One write keeps the list and its tag together.
+    if safe_etag(next) { body = "$ETAG$next\n$body" }
+    if body == held { return .Same }
+    if save(path,body) { .New } else { .Bad }
+}
+
+@derive(Copy,std.Json)
+priv struct WordsState { next: u64 }
+// When to look for newer lists, in seconds since 1970, or 0 for never. A clock that was wrong
+// for a while must not put it off for years.
+pub fn words_due(now: u64) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let dir = cached_dir()
+    if dir.is_empty() { return 0 }
+    let state = std.json.decode<WordsState>(read("$dir/state.json")) ?? WordsState { next:now }
+    if state.next > now+8*DAY { now } else { std.num.max(1,state.next) }
+}
+// Prints "new" when a list changed. Another window sees the later time at once
+// and leaves the work to this one.
+pub fn words_worker() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let dir = cached_dir()
+    if dir.is_empty() { return 2 }
+    let now = (std.time.wall_ns()/1_000_000_000).to_u64()
+    if words_due(now) > now { return 0 }
+    make_room("$dir/state.json")
+    if !save("$dir/state.json",std.json.encode(WordsState { next:now+DAY })) { return 1 }
+    let changed = false
+    let complete = true
+    let bundled = bundled_dir()
+    for list in word_lists() {
+        match fetch_list(list,dir,bundled) {
+            .New => changed = true
+            .Same => ()
+            .Bad => complete = false
+            // The other lists would only wait for the same connection.
+            .Offline => { complete = false; break }
+        }
+    }
+    if complete { let _ = save("$dir/state.json",std.json.encode(WordsState { next:now+7*DAY })) }
+    if changed { std.sys.Stdio.write_out("new\n") ?? { return 1 } }
+    0
+}
+
+// Words that Forel keeps itself: those to ignore in one project and, where
+// the system has no dictionary to add to, everyone's own.
+@derive(std.Json)
+priv struct ProjectWords { path: str, words: Vec<str> = [] }
+@derive(std.Json)
+priv struct OwnWords { version: u64 = 1, words: Vec<str> = [], projects: Vec<ProjectWords> = [] }
+priv fn own_words(path: str) -> OwnWords needs { std.sys.Fs } {
+    if path.is_empty() { return OwnWords {} }
+    std.json.decode<OwnWords>(read(path)) ?? OwnWords {}
+}
+pub fn saved_words(project: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let own = own_words(places().dictionary)
+    let out = own.words.clone()
+    for p in own.projects { if p.path == project { for word in p.words { out.push(word.clone()) } } }
+    out
+}
+// An empty project means everywhere. Read again under the lock, since another
+// window can have added words.
+pub fn save_word(word: str,project: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let path = places().dictionary
+    if path.is_empty() { return false }
+    make_room(path)
+    let held = hold(path) ?? { return false }
+    let saved = add_word(path,word,project)
+    release(path,move held)
+    saved
+}
+priv fn add_word(path: str,word: str,project: str) -> bool needs { std.sys.Fs } {
+    // Never replace a file that this version can't read.
+    let found = load(path)
+    if found is .Failed || found is .Text { text } && !text.trim().is_empty() && (try std.json.decode<OwnWords>(text)) is .Err(_) { return false }
+    let own = own_words(path)
+    if project.is_empty() { if !own.words.contains(word) { own.words.push(word.clone()) } }
+    else {
+        let at = for i in 0..own.projects.len() { if own.projects[i].path == project { break i } } else { own.projects.len() }
+        if at == own.projects.len() { own.projects.push(ProjectWords { path:project.clone() }) }
+        if !own.projects[at].words.contains(word) { own.projects[at].words.push(word.clone()) }
+    }
+    save(path,std.json.encode(own))
+}

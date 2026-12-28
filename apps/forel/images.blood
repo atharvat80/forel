@@ -1,0 +1,542 @@
+namespace forel
+
+// Pictures are read, decoded and resized in a child process. A broken or huge
+// file can stall or crash only that child.
+@derive(std.Json)
+priv struct Decoded {
+    w: u64 = 0
+    h: u64 = 0
+    png: str = ""
+    pw: u64 = 0
+    ph: u64 = 0
+    preview: str = ""
+    issue: str = ""
+    // The frames of a GIF that can play, or why it stands still.
+    frames: Vec<Cel> = []
+    plays: u64 = 0
+    note: str = ""
+}
+// One frame of a GIF. The first has no data when it is the picture itself.
+@derive(std.Json)
+priv struct Cel { png: str = "", ms: u64 = 0 }
+priv struct Loaded { key: str, id: u32 = 0, w: u64 = 0, h: u64 = 0, issue: str = "", note: str = "" }
+pub struct Album {
+    gallery: paint.Gallery = paint.Gallery {}
+    pets: desk.PetBook = desk.PetBook { serial:1 }
+    priv bundled: Vec<BundledPet> = []
+    priv loaded: Vec<Loaded> = []
+    priv next: u32 = 0x010000
+    // How much of each may stay, and the conversations open at the last look.
+    priv room: u64 = MEMORY
+    priv preview_room: u64 = PREVIEWS
+    priv open: Vec<u64> = []
+    // Look for pictures to give up, now or when the running decode is over.
+    priv tidy: bool = false
+    priv late: bool = false
+    // Motion is allowed, so a GIF is worth decoding in full.
+    priv moving: bool = false
+    // When the next frame of a GIF on screen is due. Zero when none moves.
+    priv due: u64 = 0
+    // One picture at a time.
+    priv key: str = ""
+    priv started: u64 = 0
+    // It was handed inline data, which cannot be read a second time.
+    priv inline: bool = false
+}
+
+// How much one decode may write, and how long it may take.
+priv const DECODE_ROOM: Room = Room { all:33_554_432,tick:1_048_576 }
+priv const DECODE_LIMIT: u64 = 20_000_000_000
+priv const FILE_LIMIT: u64 = 33_554_432
+priv const MEMORY: u64 = 100_663_296
+priv const PREVIEWS: u64 = 33_554_432
+priv const NO_ROOM: str = "Not shown. Too many images are open."
+priv const PREVIEW_W: u32 = 128
+priv const PREVIEW_H: u32 = 96
+// About what one picture can take, to make room before it arrives.
+priv const LARGEST: u64 = 6_291_456
+priv const LARGEST_PREVIEW: u64 = 49_152
+
+// A GIF plays from frames the terminal keeps unpacked, four bytes a pixel.
+// Ghostty and Kitty both give up pictures past 320 MB, so all GIFs together
+// stay under 192 MB of that and one under 96 MB. A GIF past a limit shows
+// its first frame.
+priv const CLIP_W: u32 = 640
+priv const CLIP_H: u32 = 480
+priv const CLIP_FRAMES: u64 = 300
+priv const CLIP_PIXELS: u64 = 24_000_000
+priv const ALL_CLIPS: u64 = 48_000_000
+// The frames as PNG text, which is what is kept here and sent once.
+priv const CLIP_BYTES: u64 = 16_777_216
+// Of the 20 seconds that a decode may take.
+priv const CLIP_TIME: u64 = 8_000_000_000
+priv const TOO_LONG: str = "Too long to animate"
+priv const TOO_LARGE: str = "Too large to animate"
+priv const NO_CLIP_ROOM: str = "Too many GIFs to animate"
+@derive(Copy)
+priv struct ClipLimits { frames: u64 = CLIP_FRAMES, pixels: u64 = CLIP_PIXELS, bytes: u64 = CLIP_BYTES, time: u64 = CLIP_TIME }
+priv struct Reel { frames: Vec<Cel> = [], plays: u64 = 0, note: str = "" }
+
+// Every frame of a GIF as it looks on screen, in order. None when it has one
+// frame, and none with a note when it is more than a terminal should hold.
+// `w` and `h` are the size of the picture that was already made from it.
+priv fn clip_frames(bytes: [u8],w: u32,h: u32,limits: ClipLimits) -> Reel {
+    let reader = image.gif_open(bytes,image.Caps.default()) ?? { return Reel {} }
+    let began = std.perf.now_ns()
+    let out = Reel {}
+    let size = 0u64
+    let fw = 0u32
+    let fh = 0u32
+    while true {
+        // A file that breaks off plays as far as it goes, as in a browser.
+        let step = image.gif_next(bytes,mut reader) ?? { break }
+        let .Some(frame) = step else { break }
+        if out.frames.is_empty() { let (sw,sh) = shrink(reader.frame().w,reader.frame().h,CLIP_W,CLIP_H); fw = sw; fh = sh }
+        let n = out.frames.len()+1
+        if n > limits.frames || n*fw.to_u64()*fh.to_u64() > limits.pixels || std.perf.now_ns()-began > limits.time { return Reel { note:TOO_LONG } }
+        let cel = Cel { ms:frame.delay_ms.to_u64() }
+        if n > 1 || fw != w || fh != h {
+            let png = if fw == reader.frame().w && fh == reader.frame().h { image.png_encode(reader.frame()) ?? { return Reel {} } }
+                else {
+                    let sized = image.resample(reader.frame(),fw,fh,.Lanczos) ?? { return Reel {} }
+                    image.png_encode(sized) ?? { return Reel {} }
+                }
+            cel.png = std.enc.base64_str(png,.Standard)
+        }
+        size += cel.png.len()
+        if size > limits.bytes { return Reel { note:TOO_LARGE } }
+        out.frames.push(move cel)
+    }
+    if out.frames.len() < 2 { return Reel {} }
+    // Without a loop count it plays once. A count says how often it repeats.
+    out.plays = match reader.loop_count() { .Some(n) => if n == 0 { 0u64 } else { n.to_u64()+1 }, .None => 1 }
+    out
+}
+
+priv fn shrink(w: u32,h: u32,max_w: u32,max_h: u32) -> (u32,u32) {
+    let a = w.to_u64()
+    let b = h.to_u64()
+    if a > max_w.to_u64() { b = paint.max(1,b*max_w.to_u64()/a); a = max_w.to_u64() }
+    if b > max_h.to_u64() { a = paint.max(1,a*max_h.to_u64()/b); b = max_h.to_u64() }
+    (a.to_u32(),b.to_u32())
+}
+
+// The EXIF orientation of a JPEG, 1 when there is none.
+priv fn orientation(b: [u8]) -> u64 {
+    if b.len < 4 || b[0] != 0xff || b[1] != 0xd8 { return 1 }
+    let i = 2u64
+    while i+4 <= b.len && b[i] == 0xff {
+        let size = b[i+2].to_u64()*256+b[i+3].to_u64()
+        if b[i+1] == 0xda || size < 2 || i+2+size > b.len { return 1 }
+        let t = i+10
+        if b[i+1] == 0xe1 && size >= 20 && b[i+4] == 'E' && b[i+5] == 'x' && b[i+6] == 'i' && b[i+7] == 'f' {
+            let end = i+2+size
+            let little = b[t] == 'I'
+            let base = t+exif_number(b,t+4,4,little,end)
+            let count = exif_number(b,base,2,little,end)
+            for k in 0..paint.min(count,64) {
+                let at = base+2+12*k
+                if exif_number(b,at,2,little,end) == 0x0112 {
+                    let turn = exif_number(b,at+8,2,little,end)
+                    return if turn >= 1 && turn <= 8 { turn } else { 1 }
+                }
+            }
+            return 1
+        }
+        i += 2+size
+    }
+    1
+}
+priv fn exif_number(b: [u8],at: u64,size: u64,little: bool,end: u64) -> u64 {
+    if at+size > end || at+size > b.len { return 0 }
+    let n = 0u64
+    for k in 0..size { n = n*256+b[if little { at+size-1-k } else { at+k }].to_u64() }
+    n
+}
+priv fn upright(move source: image.Image,turn: u64) -> image.Image {
+    if turn <= 1 { return source }
+    let w = source.w.to_u64()
+    let h = source.h.to_u64()
+    let swap = turn >= 5
+    let nw = if swap { h } else { w }
+    let nh = if swap { w } else { h }
+    let pixels: Vec<u8> = Vec.with_capacity(nw*nh*4)
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx,sy) = match turn {
+                2 => (w-1-x,y)
+                3 => (w-1-x,h-1-y)
+                4 => (x,h-1-y)
+                5 => (y,x)
+                6 => (y,h-1-x)
+                7 => (w-1-y,h-1-x)
+                _ => (w-1-y,x)
+            }
+            let at = (sy*w+sx)*4
+            for c in 0..4 { pixels.push(source.pixels[at+c]) }
+        }
+    }
+    image.Image { w:nw.to_u32(),h:nh.to_u32(),pixels }
+}
+
+priv fn read_picture(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } {
+    let none = std.bytes.Bytes.new()
+    if path != "-" { return std.sys.Fs.read_regular_bounded(path,FILE_LIMIT) ?? none }
+    let raw = std.sys.Stdio.read_all_bytes(48_000_000) ?? { return none }
+    let data = std.enc.base64_decode_vec(raw.view_of(),.Standard) ?? { return none }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn decode_picture(path: str,max_w: u32,max_h: u32,clip: bool = false) -> Decoded needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = read_picture(path)
+    if bytes.len() == 0 { return Decoded { issue:"Image missing, empty or over 32 MB" } }
+    let raw = try image.decode(bytes.view_of(),image.Caps.default())
+    let source = match raw {
+        .Ok(found) => upright(found,orientation(bytes.view_of()))
+        .Err(e) => return Decoded { issue:if e is .PixelLimit { .. } { "Image has too many pixels" } else { "Cannot read this image" } }
+    }
+    let result = Decoded { w:source.w.to_u64(),h:source.h.to_u64() }
+    let (w,h) = shrink(source.w,source.h,max_w,max_h)
+    let sized = image.resample(source,w,h,.Lanczos) ?? { return Decoded { issue:"Cannot resize this image" } }
+    let png = image.png_encode(sized) ?? { return Decoded { issue:"Cannot show this image" } }
+    result.png = std.enc.base64_str(png,.Standard)
+    let (pw,ph) = shrink(w,h,PREVIEW_W,PREVIEW_H)
+    let small = image.resample(sized,pw,ph,.Lanczos) ?? { return result }
+    result.pw = pw.to_u64()
+    result.ph = ph.to_u64()
+    result.preview = std.enc.base64_str(small.pixels,.Standard)
+    if clip && bytes.len() > 6 && (bytes.to_str_range(0,4) ?? "") == "GIF8" {
+        let reel = clip_frames(bytes.view_of(),w,h,ClipLimits {})
+        result.frames = reel.frames.clone()
+        result.plays = reel.plays
+        result.note = reel.note.clone()
+    }
+    result
+}
+
+priv fn image_worker(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if args.len() != 4 && !(args.len() == 5 && args[4] == "clip") { return 2 }
+    let max_w = std.num.parse_u64(args[2]) ?? 0
+    let max_h = std.num.parse_u64(args[3]) ?? 0
+    if max_w == 0 || max_h == 0 || max_w > 4096 || max_h > 4096 { return 2 }
+    std.os.print(std.json.encode(decode_picture(args[1],max_w.to_u32(),max_h.to_u32(),args.len() == 5))) ?? { return 1 }
+    0
+}
+
+// ARGB pixels from the worker's RGBA bytes.
+priv fn preview_pixels(text: str) -> Vec<u32> {
+    let raw = std.enc.base64_decode_vec(text,.Standard) ?? { return [] }
+    argb_pixels(raw)
+}
+priv fn argb_pixels(raw: Vec<u8>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = 0u64
+    while i+4 <= raw.len() {
+        out.push(raw[i+3].to_u32() << 24 | raw[i].to_u32() << 16 | raw[i+1].to_u32() << 8 | raw[i+2].to_u32())
+        i += 4
+    }
+    out
+}
+
+// Stored PNG data and preview pixels, in bytes, pets included.
+priv fn held(a: Album) -> (u64,u64) {
+    let png = 0u64
+    let preview = 0u64
+    for p in a.gallery.pictures {
+        png += p.png.len()
+        preview += 4*p.preview.len()
+    }
+    (png,preview)
+}
+
+priv fn finish_picture(mut a: Album,move d: Decoded) {
+    let item = Loaded { key:std.mem.take(mut a.key),w:d.w,h:d.h,issue:d.issue.clone() }
+    if item.issue.is_empty() && d.png.is_empty() { item.issue = "Cannot show this image" }
+    let (png,preview) = held(a)
+    if item.issue.is_empty() && (png+d.png.len() > a.room || preview+4*d.pw*d.ph > a.preview_room) { item.issue = NO_ROOM }
+    if item.issue.is_empty() {
+        a.next += 1
+        item.id = a.next
+        let preview = preview_pixels(d.preview)
+        if preview.len() != d.pw*d.ph { preview.clear() }
+        a.gallery.add(paint.Picture { id:item.id,w:d.w,h:d.h,png:d.png.clone(),pw:d.pw,ph:d.ph,preview })
+        item.note = add_clip(mut a,item.id,d,png+d.png.len())
+    }
+    a.loaded.push(move item)
+    a.started = 0
+    a.inline = false
+}
+
+// The frames of a GIF become pictures of their own that follow it in the
+// gallery. Says why when they cannot stay.
+priv fn add_clip(mut a: Album,id: u32,d: Decoded,used: u64) -> str {
+    if !a.gallery.pixels || d.frames.len() < 2 { return d.note.clone() }
+    let (cw,ch) = shrink(paint.min(d.w,65_535).to_u32(),paint.min(d.h,65_535).to_u32(),CLIP_W,CLIP_H)
+    let pixels = d.frames.len()*cw.to_u64()*ch.to_u64()
+    let bytes = 0u64
+    for cel in d.frames { bytes += cel.png.len() }
+    if d.frames.len() > CLIP_FRAMES || pixels > CLIP_PIXELS { return TOO_LONG }
+    if bytes > CLIP_BYTES { return TOO_LARGE }
+    if a.gallery.moving_pixels()+pixels > ALL_CLIPS || used+bytes > a.room { return NO_CLIP_ROOM }
+    let clip = paint.Clip { id,plays:d.plays,pixels }
+    for i in 0..d.frames.len() {
+        let frame = id
+        if i > 0 || !d.frames[i].png.is_empty() {
+            if d.frames[i].png.is_empty() { return "" }
+            a.next += 1
+            frame = a.next
+        }
+        clip.frames.push(frame)
+        clip.ms.push(d.frames[i].ms)
+    }
+    for i in 0..clip.frames.len() {
+        if clip.frames[i] != id { a.gallery.add(paint.Picture { id:clip.frames[i],w:d.w,h:d.h,png:d.frames[i].png.clone() }) }
+    }
+    a.gallery.animate(move clip)
+    ""
+}
+
+// Moves the GIFs on screen on to the frame that is due, before pictures are sent.
+priv fn play_clips(mut a: Album,mut s: paint.Scene,w: desk.Workspace,now: u64) {
+    a.due = paint.play(mut a.gallery,mut s,now,desk.animated(w) && w.focused)
+}
+
+// The worker for inline data reads until its input ends, even when there is none.
+priv fn start_picture(mut a: Album,mut painter: Job,path: str,small: bool,clip: bool,move input: Option<std.bytes.Bytes>,now: u64) needs { std.sys.Process, std.os.Libc } {
+    let args: Vec<str> = ["--image-worker",path.clone(),if small { "320" } else { "1200" },if small { "200" } else { "900" }]
+    if clip { args.push("clip") }
+    start_worker(mut a,mut painter,args,move input,now)
+}
+priv fn start_worker(mut a: Album,mut painter: Job,args: Vec<str>,move input: Option<std.bytes.Bytes>,now: u64) needs { std.sys.Process, std.os.Libc } {
+    a.started = now
+    if !painter.start(worker(args),move input,DECODE_ROOM,DECODE_LIMIT,now) { arrived(mut a,"") }
+}
+priv fn arrived(mut a: Album,raw: str) {
+    if a.key.starts_with("pet:") { finish_pet(mut a,raw) }
+    else if a.key.starts_with("built:") { finish_bundled(mut a,raw) }
+    else { finish_picture(mut a,std.json.decode<Decoded>(raw) ?? Decoded { issue:"Cannot show this image" }) }
+}
+
+// Moves the running decode forward. True when a picture arrived.
+priv fn poll_picture(mut a: Album,mut painter: Job,now: u64) -> bool needs { std.sys.Process, std.os.Libc } {
+    if a.started == 0 { return false }
+    let raw = painter.tick(now).text() ?? { return false }
+    arrived(mut a,raw)
+    true
+}
+
+// Fills in pictures a conversation asked for. True when its rows must reflow.
+priv fn load_shots(mut a: Album,mut painter: Job,mut book: transcript.Images,mut blobs: session.Blobs,project: str,place: str,now: u64) -> (bool,bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let changed = false
+    let reflow = false
+    if !book.shown { return (false,false) }
+    for shot in mut book.shots {
+        if shot.id != 0 || !shot.issue.is_empty() { continue }
+        if a.started != 0 && shot.asked { continue }
+        if load_shot(mut a,mut painter,mut shot,mut blobs,project,place,now) {
+            changed = true
+            if shot.owner != "composer" { reflow = true }
+        }
+    }
+    (changed,reflow)
+}
+// True when the caption or the picture of this one changed.
+priv fn load_shot(mut a: Album,mut painter: Job,mut shot: transcript.Shot,mut blobs: session.Blobs,project: str,place: str,now: u64) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let source = shot.source.clone()
+    let blob = source.starts_with("blob:")
+    let path = if blob { "-" } else { platform.locate(source,project) }
+    let small = shot.owner == "composer"
+    // A file that changed since is another picture. Panes size theirs apart.
+    let stamp = if blob { source.clone() } else {
+        let info = std.sys.Fs.stat(path) ?? { shot.issue = "Not found"; return true }
+        "$path\n${info.len}\n${info.modified.ns}"
+    }
+    // Composer thumbnails stand still. So does everything where nothing may move.
+    let clip = a.moving && a.gallery.pixels && !small
+    let key = if blob { source.clone() } else { "$place\n$small\n$clip\n$stamp" }
+    if use_loaded(a,mut shot,key) { return true }
+    // Nothing to decode, so this need not wait for the worker.
+    let refused = if blob { blob_issue(blobs,source) } else { "" }
+    if !refused.is_empty() { shot.issue = move refused; return true }
+    if a.started != 0 { return !std.mem.replace(mut shot.asked,true) }
+    let input: Option<std.bytes.Bytes> = .None
+    if blob {
+        let taken = session.take_blob(mut blobs,source) ?? { shot.issue = "No longer available"; return true }
+        let data = std.bytes.Bytes.new()
+        data.push_str(taken.data)
+        a.inline = data.len() > 0
+        input = .Some(move data)
+    }
+    a.key = key.clone()
+    let (png,preview) = held(a)
+    if png+LARGEST+(if clip { CLIP_BYTES } else { 0u64 }) > a.room || preview+LARGEST_PREVIEW > a.preview_room { a.tidy = true }
+    shot.asked = true
+    start_picture(mut a,mut painter,path,small,clip,move input,now)
+    true
+}
+priv fn use_loaded(a: Album,mut shot: transcript.Shot,key: str) -> bool {
+    let found = false
+    for item in a.loaded {
+        if item.key != key { continue }
+        shot.id = item.id
+        shot.w = item.w
+        shot.h = item.h
+        shot.issue = item.issue.clone()
+        shot.note = item.note.clone()
+        found = true
+    }
+    found
+}
+priv fn blob_issue(blobs: session.Blobs,name: str) -> str { for b in blobs.list { if b.name == name { return b.issue.clone() } } else { "" } }
+
+priv fn set_images(mut book: transcript.Images,shown: bool,cell_w: u64,cell_h: u64) -> bool {
+    if book.shown == shown && book.cell_w == cell_w && book.cell_h == cell_h { return false }
+    book.shown = shown
+    book.cell_w = cell_w
+    book.cell_h = cell_h
+    true
+}
+
+priv fn chat_images(mut a: Album,mut painter: Job,mut chat: desk.Workspace,shown: bool,cell_w: u64,cell_h: u64,now: u64,place: str) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let changed = set_images(mut chat.diagrams.images,shown,cell_w,cell_h)
+    let (loaded,reflow) = load_shots(mut a,mut painter,mut chat.diagrams.images,mut chat.a.blobs,chat.a.project,place,now)
+    if changed || reflow {
+        chat.history.width = 0
+        chat.view.doc.width = 0
+    }
+    changed || loaded
+}
+
+// What the open conversations can still show. An inline image counts while a
+// message has it, because its data cannot be read a second time.
+priv struct Reach { ids: Vec<u32> = [], names: Vec<str> = [] }
+priv fn reach(mut r: Reach,w: desk.Workspace) {
+    reach_book(mut r,w.diagrams.images)
+    for e in w.a.entries { for name in e.images { if name.starts_with("blob:") { r.names.push(name.clone()) } } }
+    for e in w.a.info.transcript { for name in e.images { if name.starts_with("blob:") { r.names.push(name.clone()) } } }
+}
+priv fn reach_book(mut r: Reach,book: transcript.Images) { for id in transcript.uses(book) { r.ids.push(id) } }
+
+priv fn sweep(mut a: Album,w: desk.Workspace,sides: desk.Sides) -> bool {
+    let r = Reach {}
+    let reading = false
+    desk.each(w,sides) { one => { reach(mut r,one); if one.a.thread_id == sides.panes.owner { reading = true } } }
+    if reading { reach_book(mut r,sides.panes.agent.diagrams.images) }
+    let kept: Vec<Loaded> = []
+    let freed = false
+    for item in std.mem.take(mut a.loaded) {
+        if r.names.contains(item.key) || item.id != 0 && r.ids.contains(item.id) { kept.push(item.clone()); continue }
+        if item.id != 0 { a.gallery.remove(item.id); freed = true }
+    }
+    a.loaded = move kept
+    freed
+}
+// Files that found no room get another try. Inline data is gone by then.
+priv fn retry_shots(mut book: transcript.Images) -> bool {
+    let changed = false
+    for i in 0..book.shots.len() {
+        if book.shots[i].issue != NO_ROOM || book.shots[i].source.starts_with("blob:") { continue }
+        book.shots[i].issue = ""
+        book.shots[i].asked = false
+        changed = true
+    }
+    changed
+}
+priv fn retry_images(mut w: desk.Workspace) -> bool {
+    if !retry_shots(mut w.diagrams.images) { return false }
+    w.history.width = 0
+    w.view.doc.width = 0
+    true
+}
+
+// Inline data that waits, in all conversations together.
+priv fn bound_pending(mut w: desk.Workspace,mut sides: desk.Sides) {
+    let total = 0u64
+    desk.each(w,sides) { one => total += one.a.blobs.bytes }
+    if total <= session.PENDING { return }
+    // The conversations in the background go first, and this one last.
+    for other in mut sides.mains { shed(mut other.a.blobs,mut total) }
+    for other in mut sides.chats { shed(mut other.a.blobs,mut total) }
+    shed(mut w.a.blobs,mut total)
+}
+priv fn shed(mut blobs: session.Blobs,mut total: u64) {
+    let before = blobs.bytes
+    session.trim(mut blobs,paint.sub(before,paint.sub(total,session.PENDING)))
+    total -= before-blobs.bytes
+}
+
+// On a clean wake the stores are usually identical, including their order.
+priv fn update_stores(w: desk.Workspace,sides: desk.Sides,mut a: Album) -> bool {
+    if a.open.len() == 1+sides.mains.len()+sides.chats.len() && a.open[0] == w.a.blobs.store {
+        let mains = for i in 0..sides.mains.len() { if a.open[i+1] != sides.mains[i].a.blobs.store { break false } } else { true }
+        let chats = for i in 0..sides.chats.len() { if a.open[i+1+sides.mains.len()] != sides.chats[i].a.blobs.store { break false } } else { true }
+        if mains && chats { return false }
+    }
+    let open: Vec<u64> = []
+    desk.each(w,sides) { one => open.push(one.a.blobs.store) }
+    let closed = for store in a.open { if !open.contains(store) { break true } } else { false }
+    a.open = move open
+    closed
+}
+
+// Gives up what no conversation shows, after one closed or when room is short.
+priv fn reclaim(mut w: desk.Workspace,mut sides: desk.Sides,mut a: Album,arrived: bool) -> bool {
+    bound_pending(mut w,mut sides)
+    let closed = update_stores(w,sides,mut a)
+    if !closed && !a.tidy && !(a.late && arrived) { return false }
+    a.tidy = false
+    // What is being decoded may be for the conversation that closed.
+    a.late = closed && a.started != 0
+    if !sweep(mut a,w,sides) { return false }
+    let changed = desk.any_mut(mut w,mut sides) { one => retry_images(mut one) }
+    if retry_shots(mut sides.panes.agent.diagrams.images) { desk.reflow_agent(mut sides); changed = true }
+    changed
+}
+
+priv fn draws_pixels(caps: terminal.Caps) -> bool { caps.color == .Truecolor && caps.mux == .None && (caps.kind == .Ghostty || caps.kind == .Kitty) }
+
+// Keeps every open conversation's pictures current before a frame is drawn.
+priv fn pictures(mut w: desk.Workspace,mut sides: desk.Sides,mut a: Album,mut painter: Job,caps: terminal.Caps,size: terminal.Winsize,now: u64) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let color = caps.color == .Truecolor
+    a.gallery.pixels = draws_pixels(caps)
+    let cell_w = 8u64
+    let cell_h = 16u64
+    if size.ws_xpixel > 0 && size.ws_ypixel > 0 && size.ws_col > 0 && size.ws_row > 0 {
+        cell_w = paint.max(1,size.ws_xpixel.to_u64()/size.ws_col.to_u64())
+        cell_h = paint.max(1,size.ws_ypixel.to_u64()/size.ws_row.to_u64())
+    }
+    a.gallery.cell_w = cell_w
+    a.gallery.cell_h = cell_h
+    a.moving = desk.animated(w)
+    let shown = w.prefs.on(.Images) && caps.color != .Mono && caps.color != .C16 && !desk.plain(w)
+    let arrived = poll_picture(mut a,mut painter,now)
+    let dirty = arrived
+    if chat_images(mut a,mut painter,mut w,shown,cell_w,cell_h,now,"main") { dirty = true }
+    for chat in mut sides.chats { if chat_images(mut a,mut painter,mut chat,shown,cell_w,cell_h,now,"side") { dirty = true } }
+    let changed = set_images(mut sides.panes.agent.diagrams.images,shown,cell_w,cell_h)
+    if sides.panes.reader {
+        let project = w.a.project.clone()
+        let side = sides.focused && sides.current < sides.chats.len()
+        if side { changed = load_shots(mut a,mut painter,mut sides.panes.agent.diagrams.images,mut sides.chats[sides.current].a.blobs,project,"agent",now).0 || changed }
+        else { changed = load_shots(mut a,mut painter,mut sides.panes.agent.diagrams.images,mut w.a.blobs,project,"agent",now).0 || changed }
+    }
+    if changed { desk.reflow_agent(mut sides); dirty = true }
+    // After every picture that arrived has found its place above.
+    if reclaim(mut w,mut sides,mut a,arrived) { dirty = true }
+    if pets(mut w,mut a,mut painter,color,now) { dirty = true }
+    dirty
+}
+
+// The screen closed during a decode. A file loads again on the next screen,
+// but inline data was already handed over.
+priv fn stop_picture(mut a: Album) {
+    a.started = 0
+    if !a.inline { a.key = ""; return }
+    finish_picture(mut a,Decoded { issue:"Stopped loading" })
+}

@@ -1,0 +1,426 @@
+namespace desk
+
+// A started, resumable turn stays subscribed when its user switches threads.
+// Keep the complete workspace to preserve drafts, approvals, and RPC state.
+priv fn switch_open(mut w: Workspace,mut d: Sides,index: u64) {
+    let prefs = w.prefs.clone()
+    let failed = w.prefs_failed
+    w.prefs_failed = false
+    w.prefs.dirty = false
+    let focused = w.focused
+    // A recap that began on its own is for the conversation in view.
+    if w.a.recap.running && w.a.recap.auto { engine.cancel_recap(mut w.a) }
+    std.mem.swap(mut w,mut d.mains[index])
+    std.mem.swap(mut w.log,mut d.mains[index].log)
+    inherit_prefs(mut w,prefs)
+    w.prefs.dirty = prefs.dirty
+    w.prefs_failed = failed
+    w.focused = focused
+    w.passive = false
+    w.a.info.completed = false
+    w.a.info.recent_loaded = false
+    let from = d.mains[index].a
+    if from.info.recent_scope == "All" || from.project == w.a.project { session.share_recent(from.info,mut w.a.info) }
+    w.hover = paint.Hit {}
+    w.drag_track = ""
+    d.focused = false
+    d.visible = false
+}
+
+// A new thread that holds nothing yet. Notices from Codex don't count.
+priv fn blank_thread(w: Workspace) -> bool {
+    if !w.a.pages.thread.is_empty() { return false }
+    if w.a.demo || w.a.offline || !w.a.away.is_empty() || w.a.side.serial != 0 || w.a.busy || !w.a.queued.is_empty() || !w.a.info.goal.is_empty() || w.a.voice.stage != .Off { return false }
+    for e in w.a.entries { if e.role != .Notice { return false } }
+    true
+}
+// The home screen is not a conversation until something is written there.
+// Its conversation is gone, and Codex did not start another.
+priv fn stranded(w: Workspace) -> bool { w.a.vacant && w.a.ready && w.a.thread_id.is_empty() }
+priv fn listed(w: Workspace,current: bool) -> bool { !(w.home && blank_thread(w) && (current || !has_draft(w))) }
+priv fn count_open(w: Workspace,d: Sides) -> u64 {
+    let n = if listed(w,true) { 1u64 } else { 0u64 }
+    for other in d.mains { if listed(other,false) { n += 1 } }
+    n
+}
+// A conversation takes the next place once it is listed, and keeps it.
+priv fn place_threads(mut w: Workspace,mut d: Sides) {
+    for i in 0..d.mains.len() {
+        if d.mains[i].place > 0 || !listed(d.mains[i],false) { continue }
+        d.placed += 1
+        d.mains[i].place = d.placed
+    }
+    if w.place > 0 || !listed(w,true) { return }
+    d.placed += 1
+    w.place = d.placed
+}
+// The listed conversations, first opened first. The one on screen comes as the
+// number of the others.
+priv fn open_order(w: Workspace,d: Sides) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let places: Vec<u64> = []
+    for i in 0..d.mains.len()+1 {
+        let here = i == d.mains.len()
+        if !(if here { listed(w,true) } else { listed(d.mains[i],false) }) { continue }
+        let place = if here { w.place } else { d.mains[i].place }
+        let at = out.len()
+        while at > 0 && places[at-1] > place { at -= 1 }
+        out.insert(at,i) ?? ()
+        places.insert(at,place) ?? ()
+    }
+    out
+}
+
+// Whether going to `other` is the same as starting a thread from `w`, apart
+// from a draft that waits there. Work never moves to another folder by itself.
+priv fn as_new(w: Workspace,other: Workspace) -> bool {
+    let a = other.a
+    if !blank_thread(other) || a.thread_id.is_empty() || a.project != w.a.project || a.provider != w.a.provider || a.summary != w.a.summary { return false }
+    if !engine.can_restart(a,w.a.picks,w.a.reviewers.selected) { return false }
+    // A draft was written for the choices it has, so those stay as they are.
+    !has_draft(other) || !a.planning && a.reviewers.selected == w.a.reviewers.selected && engine.same_picks(a.picks,w.a.picks)
+}
+// Go to a blank thread that is already open instead of starting another.
+priv fn reuse_blank(mut w: Workspace,mut d: Sides,name: str,clean: bool) -> bool {
+    if !blank_thread(w) || clean && has_draft(w) {
+        let i = for i in 0..d.mains.len() { if as_new(w,d.mains[i]) && !(clean && has_draft(d.mains[i])) { break i } } else { d.mains.len() }
+        if i == d.mains.len() { return false }
+        let picks = w.a.picks.clone()
+        let reviewer = w.a.reviewers.selected.clone()
+        let catalog = w.a.catalog.clone()
+        switch_open(mut w,mut d,i)
+        if !has_draft(w) {
+            mode(mut w,false)
+            engine.restart(mut w.a,picks,reviewer)
+            if !engine.models_ready(w.a) { w.a.catalog = move catalog }
+        }
+    }
+    w.home = false
+    d.focused = false
+    d.visible = false
+    if !name.is_empty() {
+        if w.a.thread_id.is_empty() { w.a.next_name = name.clone() }
+        else { engine.rename(mut w.a,name) }
+    }
+    true
+}
+
+// Local swaps need no server and remain available after EOF or a forced stop.
+priv fn swap_to(mut w: Workspace,mut d: Sides,target: str,can_switch: bool) -> bool {
+    for i in 0..d.mains.len() {
+        if (d.mains[i].a.thread_id == target || !target.is_empty() && d.mains[i].a.pages.thread == target) && (w.a.offline || can_switch || !w.a.pages.thread.is_empty()) {
+            switch_open(mut w,mut d,i)
+            return true
+        }
+    }
+    false
+}
+priv fn cannot_close(w: Workspace,d: Sides,action: str) -> str {
+    if w.a.busy || session.waiting(w.a) || !w.a.queued.is_empty() || w.a.dirty || w.review_failed || w.prefs_failed || w.a.config_status == "Unsaved" || engine.awaiting(w.a) {
+        return "Finish work, questions and queued prompts first"
+    }
+    for chat in d.chats { if chat.a.side.parent == w.a.thread_id { return "Close side chats first" } }
+    if action != "archive" && action != "delete" { return "" }
+    if has_draft(w) { return "Finish or clear your draft first" }
+    let agents = session.count_agents(w.a)
+    if action == "delete" && agents.working+agents.waiting > 0 { "Wait for the agents to finish" } else { "" }
+}
+priv fn close_thread(mut w: Workspace,d: Sides,action: str) {
+    let why = cannot_close(w,d,action)
+    if !why.is_empty() { w.a.hint = why; return }
+    let id = std.json.encode(w.a.thread_id)
+    if action == "archive" || action == "delete" {
+        engine.stop_voice(mut w.a)
+        engine.cancel_naming(mut w.a)
+        if action == "delete" { engine.delete_thread(mut w.a); return }
+        // Prevent new child subscriptions or work while the archive request is pending.
+        engine.request(mut w.a,"thread/archive","{\"threadId\":$id}")
+        w.a.ready = false
+        return
+    }
+    if action == "close" && has_draft(w) {
+        w.confirm_thread = w.a.thread_id.clone()
+        simple(mut w,CLOSE_THREAD_MENU,"Keep draft|Discard draft and close")
+        return
+    }
+    // Codex let go of this one already.
+    if !w.a.away.is_empty() { w.a.closed = true; return }
+    engine.stop_voice(mut w.a)
+    engine.cancel_naming(mut w.a)
+    engine.request(mut w.a,"thread/unsubscribe","{\"threadId\":$id}","release")
+    w.a.ready = false
+    w.a.closing = true
+}
+// Room for the next conversation, with what belongs to the whole window.
+priv fn next_workspace(mut w: Workspace,mut d: Sides) -> Workspace {
+    // The active main workspace owns the single shared preferences file.
+    let next = create(w.prefs.clone(),false)
+    next.prefs_failed = w.prefs_failed
+    w.prefs_failed = false
+    w.prefs.dirty = false
+    d.serial += 1
+    next.term.mac = w.term.mac
+    next.term.cmd = w.term.cmd
+    next.term.still = w.term.still
+    next.a.keys_asked = w.a.keys_asked
+    next.term.ground = w.term.ground
+    next.term.flat = w.term.flat
+    hand_down(mut w,mut next)
+    next.focused = w.focused
+    next.a.now_ms = w.a.now_ms
+    next.a.client = d.serial
+    next.a.blobs.store = d.serial
+    next.a.launched = w.a.launched.clone()
+    next.a.began = w.a.began.clone()
+    next.new_tree = std.mem.take(mut w.new_tree)
+    next.tree_record = std.mem.take(mut w.tree_record)
+    session.share_recent(w.a.info,mut next.a.info)
+    next.a.ready = true
+    next.a.catalog = w.a.catalog.clone()
+    next.a.codex_home = w.a.codex_home.clone()
+    next
+}
+priv fn start_with_provider(w: Workspace,mut next: Workspace,target: str) {
+    // The provider brings its own model. Permissions stay as chosen.
+    let picks = session.Picks { permission:w.a.picks.permission.clone(),policy:w.a.picks.policy.clone() }
+    let selected = w.a.reviewers.selected.clone()
+    next.a.reviewers.selected = selected.clone()
+    let base = target[1..target.len()-1].clone()
+    let params = engine.thread_params(picks,selected,base)
+    next.a.picks = move picks
+    // Its model is named outside of the choices, so it is no ordinary new thread.
+    next.a.begun.changed = true
+    engine.start_in(mut next.a,params,w.a.project)
+}
+priv fn resume_in(w: Workspace,d: Sides,mut next: Workspace,target: str) {
+    // Its row and title are right from the start, not once it is here.
+    for row in w.a.info.recent { if row.value == target { next.a.tag = row.label.clone() } }
+    let wanted = wanted_session(w,"thread/resume",target)
+    each(w,d) { one => wanted.opened.push(one.a.thread_id.clone()) }
+    engine.open_session(mut next.a,move wanted)
+}
+priv fn begin_next(w: Workspace,d: Sides,mut next: Workspace,action: str,target: str) {
+    if action == "provider" { start_with_provider(w,mut next,target) }
+    else if action == "fork" {
+        next.a.next_name = target.clone()
+        next.a.picks = w.a.picks.clone()
+        next.a.reviewers.selected = w.a.reviewers.selected.clone()
+        next.a.moved_from = w.a.thread_id.clone()
+        engine.switch_thread(mut next.a,"thread/fork",engine.thread_params(w.a.picks,"",engine.copy_of(w.a)))
+    } else if action == "fork-from" {
+        engine.open_session(mut next.a,wanted_session(w,"thread/fork",target))
+    } else if action == "move" {
+        next.a.provider = w.a.provider.clone()
+        next.place = w.place
+        let folder = if target.starts_with("/") || target.starts_with("~") { target.clone() } else { "${w.a.project}/$target" }
+        engine.move_to(mut next.a,w.a,folder,blank_thread(w))
+    } else if action == "new-in" {
+        next.a.provider = w.a.provider.clone()
+        engine.start_thread(mut next.a,w.a.picks,w.a.reviewers.selected,target)
+    } else if action == "new" {
+        next.a.next_name = target.clone()
+        next.a.provider = w.a.provider.clone()
+        engine.start_thread(mut next.a,w.a.picks,w.a.reviewers.selected,w.a.project)
+    } else { resume_in(w,d,mut next,target) }
+}
+// Whether this conversation can be left for another one now.
+priv fn can_leave(w: Workspace) -> bool {
+    (w.a.ready || !w.a.away.is_empty()) && !session.recapping(w.a) && !w.a.stopping && !w.a.reviewing && (!w.a.busy || !w.a.turn_id.is_empty())
+}
+priv fn may_reuse(w: Workspace,can_switch: bool,clean: bool) -> bool {
+    (can_switch || !clean && blank_thread(w)) && w.a.away.is_empty()
+}
+priv fn refuse_change(mut w: Workspace,target: str,why: str) {
+    if !w.new_tree.is_empty() { tree_waits(mut w,target) }
+    w.a.hint = why.clone()
+}
+priv fn change_thread(mut w: Workspace,mut d: Sides) {
+    let action = w.navigation.clone()
+    let target = w.destination.clone()
+    w.navigation = ""
+    w.destination = ""
+    let can_switch = can_leave(w)
+    if action == "switch" || action == "resume" {
+        if target == w.a.thread_id || swap_to(mut w,mut d,target,can_switch) { return }
+    }
+    if w.a.offline { w.a.hint = session.recovery(); return }
+    // A new thread would start with the access that is just being replaced.
+    if (takes_choices(action) || action == "new-in") && engine.undecided(w.a) { refuse_change(mut w,target,engine.SETTLING); return }
+    if (action == "new" || action == "clear") && stranded(w) { w.a.next_name = target.clone(); engine.replace_thread(mut w.a); return }
+    // Clear leaves every draft where it is.
+    let clean = action == "clear"
+    if clean { action = "new" }
+    if action == "new" && may_reuse(w,can_switch,clean) && reuse_blank(mut w,mut d,target,clean) { return }
+    if action == "drop-tree" { drop_tree(mut w,d); return }
+    if !can_switch { refuse_change(mut w,target,"Wait for Codex before switching"); return }
+    if action == "close" || action == "discard" || action == "archive" || action == "delete" { close_thread(mut w,d,action); return }
+    if action == "switch" || !may_begin(mut w,d,action,target) { return }
+    let next = next_workspace(mut w,mut d)
+    begin_next(w,d,mut next,action,target)
+    if action == "resume" || action == "fork-from" { open_chosen(mut w,mut next) }
+    if action == "new" && !clean && !w.a.away.is_empty() { take_draft(mut w,mut next) }
+    std.mem.swap(mut w,mut next)
+    d.mains.push(move next)
+    d.visible = false
+    d.focused = false
+}
+// The last reasons not to open another conversation.
+priv fn may_begin(mut w: Workspace,d: Sides,action: str,target: str) -> bool {
+    if action == "resume" {
+        for chat in d.chats { if chat.a.thread_id == target { w.a.hint = "Use the side chat selector"; return false } }
+    }
+    if action == "move" {
+        let why = cannot_move(w,d)
+        if !why.is_empty() {
+            w.a.hint = why.clone()
+            if !w.new_tree.is_empty() { tree_waits(mut w,target) }
+            return false
+        }
+        engine.stop_voice(mut w.a)
+    }
+    if action == "fork" && engine.settling(w.a) { w.a.hint = engine.SETTLING; return false }
+    true
+}
+// Nothing can be sent where it was written.
+priv fn take_draft(mut w: Workspace,mut next: Workspace) {
+    std.mem.swap(mut next.prompt,mut w.prompt)
+    next.removed_skills = std.mem.take(mut w.removed_skills)
+    next.a.attachments = std.mem.take(mut w.a.attachments)
+    next.a.mentioned = std.mem.take(mut w.a.mentioned)
+    clear_prompt(mut w)
+    next.dismissed = true
+}
+
+// Codex cannot change the folder of a thread. It continues in a copy there,
+// and the thread before it is closed, so nothing may still depend on that one.
+priv fn cannot_move(w: Workspace,d: Sides) -> str {
+    if w.a.ephemeral { return "Temporary conversations stay in their folder" }
+    if w.a.busy || session.waiting(w.a) || !w.a.queued.is_empty() || w.a.dirty || engine.settling(w.a) { return "Finish work, questions and queued prompts first" }
+    if has_draft(w) { return "Finish or clear your draft first" }
+    for chat in d.chats { if chat.a.side.parent == w.a.thread_id { return "Close side chats first" } }
+    let agents = session.count_agents(w.a)
+    if agents.working+agents.waiting > 0 { return "Wait for the agents to finish" }
+    let profile = session.access_profile(w.a.guard)
+    if !blank_thread(w) && !profile.is_empty() && !profile.starts_with(":") { return "The permission profile $profile belongs to this folder" }
+    ""
+}
+// A draft typed during connection belongs to the failed target.
+// Require an explicit edit before it can go to another thread.
+priv fn keep_draft(mut w: Workspace,failed: Workspace,why: str) -> bool {
+    if draft_free(failed) { return false }
+    let text = failed.prompt.full()
+    w.a.queued.push(session.Queued { text:text.clone(),editable:move text,kind:composer_kind(failed),
+        images:failed.a.attachments.clone(),skills:failed.a.mentioned.clone(),recover_only:true })
+    session.pause_queue(mut w.a,why)
+    true
+}
+priv fn finish_move(mut w: Workspace,mut d: Sides) {
+    if w.a.moved_from.is_empty() || !w.a.ready || w.a.thread_id.is_empty() { return }
+    let from = std.mem.take(mut w.a.moved_from)
+    for i in 0..d.mains.len() {
+        if d.mains[i].a.thread_id != from { continue }
+        // A branch names no folder, and leaves its original open.
+        let branch = w.a.moved_to.is_empty()
+        let why = if branch { engine.branch_issue(w.a,d.mains[i].a) } else { engine.move_issue(w.a,d.mains[i].a) }
+        if why.is_empty() && branch { return }
+        if !why.is_empty() {
+            switch_open(mut w,mut d,i)
+            let copy = d.mains.remove(i) ?? { return }
+            engine.not_moved(mut w.a,copy.a)
+            w.a.hint = "${if branch { "Not forked" } else { "Stayed in this folder" }}. $why"
+            session.notice(mut w.a,"${if branch { "The conversation was not forked" } else { "The folder was not changed" }}. $why.")
+            if !copy.new_tree.is_empty() { tree_waits(mut w,copy.a.moved_to) }
+            keep_draft(mut w,copy,if branch { "Not forked" } else { "Folder not changed" })
+            return
+        }
+        let old = d.mains.remove(i) ?? { return }
+        engine.moved(mut w.a,old.a)
+        return
+    }
+}
+
+priv fn wanted_session(w: Workspace,method: str,target: str) -> session.Seek {
+    session.Seek { method:method.clone(),target:target.clone(),here:w.a.project.clone(),folder:if w.opening.here { "Current" } else { w.prefs.value(.ResumeFolder) } }
+}
+
+// A thread that is closing can still be read. A draft begun now would have no
+// place left once Codex answers, so keys and pastes are refused instead of lost.
+priv fn closing_event(mut w: Workspace,s: paint.Scene,ev: terminal.Event) {
+    if ev is .Key { code,mods,kind,.. } {
+        if kind == terminal.KEY_RELEASE { return }
+        let page = code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN
+        let quit = (mods & terminal.MOD_CTRL) != 0 && (code == 'q' || code == 'c')
+        if page || quit && kind == terminal.KEY_PRESS {
+            if quit { w.a.quit = true } else { scroll(mut w,code == terminal.KEY_PAGE_UP,paint.max(1,paint.sub(w.chat_height,1))) }
+            return
+        }
+        w.a.hint = CLOSING
+    } else if ev is .Paste { .. } { w.a.hint = CLOSING }
+    else if ev is .Mouse { kind,button,col,row,.. } {
+        let (x,y) = (col.to_u64(),row.to_u64())
+        let _ = scroll_pointer(mut w,s,s.at(x,y),kind,button,y)
+    }
+}
+priv const CLOSING: str = "This conversation is closing. Nothing can be typed here."
+
+// Goes back when another conversation did not open. Whether that was all.
+priv fn undo_switch(mut w: Workspace,mut d: Sides) -> bool {
+    let why = w.a.hint.clone()
+    let last = d.mains.len()-1
+    switch_open(mut w,mut d,last)
+    let failed = d.mains.remove(last) ?? { return true }
+    if !failed.a.seek.elsewhere.is_empty() && draft_free(failed) {
+        // Its name led to a conversation that is open already.
+        w.a.hint = ""
+        for i in 0..d.mains.len() { if d.mains[i].a.thread_id == failed.a.seek.elsewhere { switch_open(mut w,mut d,i); break } }
+        return true
+    }
+    if !failed.new_tree.is_empty() { tree_waits(mut w,failed.new_tree) }
+    w.a.hint = if failed.a.vacant { why.clone() } else { "Could not switch   $why" }
+    if keep_draft(mut w,failed,"Thread switch failed") { w.a.hint = "${if failed.a.vacant { "No new conversation" } else { "Could not switch" }}   Edit the recovered draft in /queue" }
+    false
+}
+// An empty place is of no use once there is a conversation again.
+priv fn drop_empty(mut d: Sides) {
+    let i = d.mains.len()
+    while i > 0 {
+        i -= 1
+        if stranded(d.mains[i]) && !has_draft(d.mains[i]) { let _ = d.mains.remove(i) ?? { return } }
+    }
+}
+priv fn sync_background(mut w: Workspace,mut d: Sides) {
+    let running = 0u64
+    let waiting = false
+    for other in mut d.mains {
+        if w.a.offline && !other.a.offline { session.disconnected(mut other.a) }
+        other.focused = false
+        sync(mut other,false)
+        if other.a.busy { running += 1 }
+        if session.waiting(other.a) { waiting = true }
+        for chat in d.chats {
+            if chat.a.side.parent == other.a.thread_id && session.waiting(chat.a) { waiting = true }
+        }
+    }
+    let open = count_open(w,d)-(if listed(w,true) { 1u64 } else { 0u64 })
+    if open == 0 && !waiting { return }
+    let label = if waiting { "Needs input" } else if running > 0 { "$running running" } else { "$open open" }
+    w.background = " $label   Ctrl-X b Sessions "
+}
+priv fn sync_threads(mut w: Workspace,mut d: Sides) {
+    finish_move(mut w,mut d)
+    // A question that is open now, such as the one about quitting, is answered first.
+    if w.a.closed && w.menu.is_empty() {
+        if d.mains.is_empty() { w.a.quit = true; return }
+        let last = d.mains.len()-1
+        switch_open(mut w,mut d,last)
+        let _ = d.mains.remove(last) ?? { return }
+    }
+    if w.opening.send && stranded(w) && w.menu.is_empty() && w.navigation.is_empty() && !w.resume_on_ready {
+        // Nobody chose a conversation for it, so it stays in the composer.
+        w.opening = Opening {}
+    }
+    if !w.a.thread_id.is_empty() && w.a.ready { drop_empty(mut d) }
+    if !d.mains.is_empty() && (w.a.client > 0 || w.a.vacant) && w.a.thread_id.is_empty() && w.a.ready && undo_switch(mut w,mut d) { return }
+    w.background = ""
+    if !d.mains.is_empty() { sync_background(mut w,mut d) }
+}

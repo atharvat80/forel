@@ -1,0 +1,219 @@
+namespace desk
+
+// Pets are pictures. The workspace picks a frame and its picture ID.
+// The runtime draws that frame the first time it is on screen.
+pub const PET_IDS: u32 = 0x800000
+const SECOND: u64 = 1_000_000_000
+
+// Which sprites play for one mood, and how long each stays up in milliseconds.
+pub struct Track { frames: Vec<u64> = [], ms: Vec<u64> = [], loops: bool = true }
+// A pet from the Codex home folder, in the stock sprite sheet format.
+// Tracks follow the order of critters.Mood, up to Love.
+pub struct CustomPet {
+    id: str, name: str, about: str = "", sheet: str = ""
+    columns: u64 = 8, rows: u64 = 9, w: u64 = 192, h: u64 = 208
+    tracks: Vec<Track> = []
+    ready: bool = false
+    issue: str = ""
+}
+pub struct PetBook {
+    // The terminal draws real pixels beside the composer.
+    pixels: bool = false
+    // Large pets can at least use colored blocks.
+    color: bool = false
+    // The runtime keeps the actual images out of workspace copies.
+    bundled: Vec<str> = []
+    // Bundled sheets that could not be read.
+    missing: Vec<str> = []
+    custom: Vec<CustomPet> = []
+    serial: u64 = 0
+}
+
+// What the pet is busy with.
+priv fn work_mood(w: Workspace) -> critters.Mood {
+    match session.work_kind(w.a) {
+        "think" => .Think, "read" => .Read, "explore" => .Explore, _ => .Work
+    }
+}
+
+priv fn custom_pet(w: Workspace,name: str) -> Option<u64> {
+    for i in 0..w.pets.custom.len() { if name == "custom:${w.pets.custom[i].id}" { return .Some(i) } }
+    .None
+}
+
+// Codex's default sheet layout. Imported manifests may replace these tracks
+// or supply fewer frames. Durations are milliseconds, including the last hold.
+pub fn sheet_track(name: str,limit: u64 = 72) -> Track {
+    let (row,count,ms,last): (u64,u64,u64,u64) = match name {
+        "running-left" => (2u64,8u64,120u64,220u64)
+        "waving" => (3,4,140,280)
+        "jumping" => (4,5,140,280)
+        "failed" => (5,8,140,240)
+        "waiting" => (6,6,150,260)
+        "running" => (7,6,120,220)
+        _ => (0,6,660,1920)
+    }
+    let out = Track {}
+    for i in 0..count {
+        if row*8+i >= limit { break }
+        out.frames.push(row*8+i)
+        out.ms.push(if i+1 == count { last } else { ms })
+    }
+    if out.frames.is_empty() { return Track { frames:[0],ms:[1000] } }
+    if row == 0 && out.frames.len() == 6 { out.ms = [1680,660,660,840,840,1920] }
+    out
+}
+
+priv fn track(w: Workspace,name: str,mood: critters.Mood) -> Track {
+    if custom_pet(w,name) is .Some(i) {
+        let at = match mood { .Idle => 0u64, .Waiting => 2, .Happy => 3, .Sad => 4, .Sleep => 5, .Love | .Talk => 6, .Listen => 0, _ => 1 }
+        return if at < w.pets.custom[i].tracks.len() { w.pets.custom[i].tracks[at].clone() } else { Track { frames:[0],ms:[1000] } }
+    }
+    bundled_track(mood)
+}
+
+// The local sheets share one layout. Use holds for still poses so an
+// idle pet only wakes for a blink. The worker decodes these same frame IDs.
+pub fn bundled_track(mood: critters.Mood) -> Track {
+    match mood {
+        .Idle => Track { frames:[0,1],ms:[1680,130] }
+        .Sleep => Track { frames:[0],ms:[1000] }
+        .Think => Track { frames:[6,7,4,5],ms:[350,350,350,750] }
+        .Love | .Talk => Track { frames:[24,25,26,25,24],ms:[120,220,220,240,600] }
+        .Explore => Track { frames:[28,29,30,31,30,29,28],ms:[300,140,140,430,140,140,510] }
+        .Happy => Track { frames:[32,33,34,35,36],ms:[120,130,230,130,390] }
+        .Sad => Track { frames:[40,41,42,43],ms:[120,150,140,600],loops:false }
+        .Waiting => Track { frames:[48,49,50,51,50,49],ms:[950,170,170,570,170,170] }
+        .Read | .Listen => Track { frames:[64,65,66,67,68],ms:[1420,110,120,120,230] }
+        // Each group starts on the keys, lifts one paw, then taps back down.
+        // Shorter reaches use the spare row. Pause between bursts and blink.
+        .Work => Track {
+            frames:[56,57,58,59, 56,61,62,63, 56,57,10,59, 56,61,14,63,
+                    56,57,58,59, 56,61,14,63, 56,57,10,59, 56,61,62,63, 56,12],
+            ms:[60,60,70,40, 60,50,60,40, 50,50,60,40, 60,50,60,40,
+                150,60,80,40, 60,50,60,40, 50,50,60,40, 50,50,60,40, 30,130]
+        }
+    }
+}
+// The frame showing after a while, and the time until the next one.
+priv fn playhead(t: Track,elapsed: u64) -> (u64,u64) {
+    let total = 0u64
+    for ms in t.ms { total += ms*1_000_000 }
+    if t.ms.len() < 2 || total == 0 { return (0,0) }
+    if !t.loops && elapsed >= total { return (t.ms.len()-1,0) }
+    let left = elapsed%total
+    for i in 0..t.ms.len() {
+        let size = t.ms[i]*1_000_000
+        if left < size { return (i,size-left) }
+        left -= size
+    }
+    (0,0)
+}
+// The picker shows off a few moods in turn.
+priv fn showcase(elapsed: u64,bundled: bool) -> (critters.Mood,u64) {
+    let left = elapsed%((if bundled { 14u64 } else { 10u64 })*SECOND)
+    for (mood,ms) in [(critters.Mood.Idle,2500u64),(critters.Mood.Read,2000),(critters.Mood.Explore,1800),
+        (critters.Mood.Work,1950),(critters.Mood.Think,2000),(critters.Mood.Waiting,2200),(critters.Mood.Happy,1550),
+        (critters.Mood.Sleep,1800)] {
+        if bundled && mood == .Sleep || !bundled && (mood == .Read || mood == .Explore || mood == .Think) { continue }
+        let size = ms*1_000_000
+        if left < size { return (mood,size-left) }
+        left -= size
+    }
+    (.Idle,SECOND)
+}
+
+// The sheet worker and the scene must agree on the first slot after the built-ins.
+pub fn custom_pet_id(index: u64,frame: u64) -> u32 {
+    (PET_IDS.to_u64()+(critters.names().len()+index)*4096+frame).to_u32()
+}
+
+// The picture to show now, or zero while its art is not loaded.
+priv fn pet_frame(w: Workspace,name: str,big: bool) -> u32 {
+    if !pet_ready(w,name) { return 0 }
+    let t = track(w,name,w.pet.mood)
+    let step = w.pet.step
+    if custom_pet(w,name) is .Some(i) {
+        if t.frames.is_empty() { return 0 }
+        return custom_pet_id(i,t.frames[paint.min(step,t.frames.len()-1)])
+    }
+    if !big && w.motion.walk_ms > 0 && w.menu != PETS_MENU {
+        t = sheet_track("running-left")
+        step = playhead(t,(w.motion.walk_ms-1)*1_000_000).0
+    }
+    let names = critters.names()
+    for i in 0..names.len() {
+        if names[i] != name { continue }
+        return (PET_IDS.to_u64()+i*4096+(if big { 128u64 } else { 0 })+t.frames[paint.min(step,t.frames.len()-1)]).to_u32()
+    }
+    0
+}
+
+// Cells for the large picture, or none when it would not fit.
+priv fn preview_size(w: Workspace,rows: u64) -> (u64,u64) {
+    if w.pets.pixels { if rows >= 34 { (20,8) } else if rows >= 25 { (16,6) } else { (0,0) } }
+    else if w.pets.color && rows >= 34 { (24,10) }
+    else { (0,0) }
+}
+
+// The screen being drawn has a place for this pet. Only these are loaded, so
+// one that nobody can see costs no decode.
+priv fn place_pet(mut w: Workspace,name: str) { if !w.pet.placed.contains(name) { w.pet.placed.push(name.clone()) } }
+
+// A built-in pet whose sheet is needed now, or nothing.
+pub fn wanted_bundled(w: Workspace) -> str {
+    if !w.pets.color { return "" }
+    for name in w.pet.placed {
+        if critters.names().contains(name) && !w.pets.bundled.contains(name) && !w.pets.missing.contains(name) { return name.clone() }
+    }
+    ""
+}
+
+// Custom pets whose sprites are needed now.
+pub fn wanted_pets(w: Workspace) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if w.pets.custom.is_empty() || !w.pets.color { return out }
+    for name in w.pet.placed { if custom_pet(w,name) is .Some(i) { out.push(i) } }
+    out
+}
+
+// The mood to show now. Sets when that can change on its own.
+priv fn next_mood(mut w: Workspace,name: str,now: u64,picking: bool,loving: bool,moving: bool) -> critters.Mood {
+    let mood = w.pet.pose
+    if mood == .Work && custom_pet(w,name) is .None { mood = work_mood(w) }
+    if picking {
+        mood = .Idle
+        if w.pet.shown != name { w.pet.shown = name.clone(); w.pet.opened = now }
+    } else { w.pet.shown = "" }
+    if loving {
+        mood = .Love
+        w.pet.wake = w.pet.love
+        if !picking { w.pet.pose = .Love }
+    } else if picking && moving {
+        let (next,edge) = showcase(now-w.pet.opened,custom_pet(w,name) is .None)
+        mood = next
+        w.pet.wake = now+edge
+    }
+    mood
+}
+
+priv fn animate_pet(mut w: Workspace,now: u64,visible: bool) {
+    w.pet.wake = 0
+    let live = animated(w) && now != 0
+    if w.pet.greet {
+        w.pet.greet = false
+        if live { w.pet.love = now+1_400_000_000 }
+    }
+    let picking = w.menu == PETS_MENU && w.selected < w.order.len()
+    let current = w.prefs.value(.Pet)
+    let name = if picking { w.items[w.order[w.selected]].value.clone() } else { current.clone() }
+    let loving = live && w.pet.love > now && name == current && name != "Off" && (picking || visible)
+    let moving = live && w.focused && name != "Off" && (if picking { w.pets.color } else { visible && w.pets.pixels }) && pet_ready(w,name)
+    let mood = next_mood(mut w,name,now,picking,loving,moving)
+    if mood != w.pet.mood || w.pet.since == 0 { w.pet.mood = mood; w.pet.since = now }
+    w.pet.step = 0
+    if !moving || now < w.pet.since { return }
+    let (step,left) = playhead(track(w,name,mood),now-w.pet.since)
+    w.pet.step = step
+    if left > 0 && (w.pet.wake == 0 || now+left < w.pet.wake) { w.pet.wake = now+left }
+}

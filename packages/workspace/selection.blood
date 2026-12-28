@@ -1,0 +1,274 @@
+namespace desk
+
+// Text marked with the pointer in the conversation, and the drag that marks
+// it. One drag at a time: `selecting_doc` says it is in the open document.
+@derive(Copy)
+pub struct Select {
+    selecting_doc: bool = false
+    selecting: bool = false
+    selection: bool = false
+    start_row: u64 = 0
+    start_col: u64 = 0
+    end_row: u64 = 0
+    end_col: u64 = 0
+}
+// Text marked in the open document.
+@derive(Copy)
+pub struct DocSelect {
+    selected: bool = false
+    start_row: u64 = 0
+    start_col: u64 = 0
+    end_row: u64 = 0
+    end_col: u64 = 0
+}
+
+priv fn cell_start(text: str, col: u64) -> u64 {
+    let n = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let next = std.text.next_grapheme(text,at)
+        n += paint.width(text[at..next])
+        if n > col { break }
+        at = next
+    }
+    at
+}
+
+priv fn selected(w: Workspace, i: u64,doc: bool) -> (str,u64) {
+    if doc {
+        if review.side(w.view.doc,i,w.view.mark_left ?? w.view.left) is .Some(side) {
+            // Only the source of one side, never its numbers or its neighbour.
+            let (from,to) = diff_range(w,i,side) ?? { return ("",0) }
+            let lo = paint.max(from,w.view.pan)
+            let edge = w.view.pan+side.room
+            let end = paint.min(to ?? edge,edge)
+            if end <= lo { return ("",0) }
+            return range_text(w.view.doc.rows,i,i,i,side.x+lo-w.view.pan,side.x+end-w.view.pan-1)
+        }
+        return range_text(w.view.doc.rows,i,w.doc_select.start_row,w.doc_select.end_row,w.doc_select.start_col,w.doc_select.end_col)
+    }
+    range_text(w.history.rows,i,w.select.start_row,w.select.end_row,w.select.start_col,w.select.end_col)
+}
+// Selected source columns, with an exclusive end. A missing end takes the
+// entire remainder of the line, even when it runs past the window.
+priv fn diff_range(w: Workspace,i: u64,side: review.Side) -> Option<(u64,Option<u64>)> {
+    let a = w.view.mark_start_pan
+    let b = w.view.mark_end_pan
+    let reverse = w.doc_select.start_row > w.doc_select.end_row || w.doc_select.start_row == w.doc_select.end_row && w.doc_select.start_col+a > w.doc_select.end_col+b
+    let (first,from,last,to) = if reverse { (w.doc_select.end_row,w.doc_select.end_col,w.doc_select.start_row,w.doc_select.start_col) }
+        else { (w.doc_select.start_row,w.doc_select.start_col,w.doc_select.end_row,w.doc_select.end_col) }
+    if side.room == 0 || i < first || i > last || i == last && to < side.x { return .None }
+    let start = if i != first || from <= side.x && first != last { 0u64 }
+        else { paint.sub(from,side.x)+(if reverse { b } else { a }) }
+    let end: Option<u64> = if i != last || to+1 >= side.x+side.room { .None }
+        else { .Some(to-side.x+1+(if reverse { a } else { b })) }
+    .Some((start,end))
+}
+// What copying takes from a row. Source comes whole, also where the row is cut.
+priv fn doc_part(w: Workspace,i: u64) -> Option<str> {
+    let side = review.side(w.view.doc,i,w.view.mark_left ?? w.view.left) ?? { let (text,_) = selected(w,i,true); return .Some(text) }
+    let (from,to) = diff_range(w,i,side) ?? { return .None }
+    let text = side.text
+    let a = cell_start(text,from)
+    let b = text.len()
+    if to is .Some(end) {
+        b = cell_start(text,end-1)
+        if b < text.len() { b = std.text.next_grapheme(text,b) }
+    }
+    .Some(text[paint.min(a,b)..b].clone())
+}
+priv fn range_text(rows: Vec<paint.Row>,i: u64,start_row: u64,end_row: u64,start_col: u64,end_col: u64) -> (str,u64) {
+    if i >= rows.len() { return ("",0) }
+    let reverse = start_row > end_row || (start_row == end_row && start_col > end_col)
+    let first = paint.min(start_row,end_row)
+    let last = paint.max(start_row,end_row)
+    if i < first || i > last { return ("",0) }
+    let text = paint.row_text(rows[i])
+    let left = if reverse { end_col } else { start_col }
+    let right = if reverse { start_col } else { end_col }
+    let indent = rows[i].indent
+    let a = if i == first { cell_start(text,paint.sub(left,indent)) } else { 0u64 }
+    // Mouse endpoints are inclusive. Either half of a wide glyph selects it.
+    let b = if i == last { cell_start(text,paint.sub(right,indent)) } else { text.len() }
+    if i == last && right >= indent && b < text.len() { b = std.text.next_grapheme(text,b) }
+    (text[a..b].clone(),indent+paint.width(text[0..a]))
+}
+
+priv fn draw_selection(mut s: paint.Scene, w: Workspace, width: u64) {
+    for j in 0..w.chat_height {
+        let (text,x) = selected(w,w.a.scroll+j,false)
+        s.put(x+2,j+w.chat_top,paint.sub(width,x+4),text,.Bright,.Select)
+    }
+}
+
+priv fn draw_doc_selection(mut s: paint.Scene,w: Workspace,width: u64) {
+    let j = 0u64
+    let i = w.view.top
+    while j < w.view.height && i < w.view.doc.rows.len() {
+        let (text,x) = selected(w,i,true)
+        s.put(x+4+w.view.margin,j+2,paint.sub(width,x),text,.Bright,.Select)
+        j += cost(w,i)
+        i += 1
+    }
+}
+// Puts wrapped lines back together, and keeps blocks apart as on screen.
+priv fn copied(w: Workspace,rows: Vec<paint.Row>,first: u64,last: u64,doc: bool) -> (str,bool) {
+    let text = ""
+    let any = false
+    let gap = false
+    for i in first..paint.min(last+1,rows.len()) {
+        let r = rows[i]
+        if r.spacer { if r.parts.is_empty() && r.tile.id == 0 { gap = true }; continue }
+        if r.label { continue }
+        let part = if doc { doc_part(w,i) ?? { continue } } else { let (shown,_) = selected(w,i,false); shown }
+        if any { text.push(if gap { "\n\n" } else if r.wrapped { r.lead } else { "\n" }) }
+        text.push(part)
+        any = true
+        gap = false
+    }
+    (text,any)
+}
+priv fn copy(mut w: Workspace) {
+    if w.a.focus != .Chat {
+        if !w.doc_select.selected { w.a.hint = "Select text to copy"; return }
+        let first = paint.min(w.doc_select.start_row,w.doc_select.end_row)
+        let last = paint.max(w.doc_select.start_row,w.doc_select.end_row)
+        let (text,any) = copied(w,w.view.doc.rows,first,last,true)
+        if !any { w.a.hint = "Select text to copy"; return }
+        w.ask(.Copy(move text))
+        if w.prefs.on(.Deselect) { w.transfer = Transfer { field:"document" } }
+    } else if w.select.selection {
+        let first = paint.min(w.select.start_row,w.select.end_row)
+        let last = paint.max(w.select.start_row,w.select.end_row)
+        let (text,_) = copied(w,w.history.rows,first,last,false)
+        w.ask(.Copy(move text))
+        if w.prefs.on(.Deselect) { w.transfer = Transfer { field:"transcript" } }
+    } else {
+        let i = w.a.entries.len()
+        while i > 0 {
+            i -= 1
+            if w.a.entries[i].role != .Assistant { continue }
+            // A reply that is one part has nothing to choose between.
+            let parts = transcript.copy_targets(w.a.entries[i].text)
+            if parts.len() == 1 { w.ask(.Copy(w.a.entries[i].text.clone())) } else { open(mut w,COPY_MENU,move parts) }
+            return
+        }
+        w.a.hint = "Select some text to copy"
+    }
+}
+
+priv fn reader_left(w: Workspace,doc: bool) -> u64 { if doc { w.doc_left+4 } else { w.chat_left+2 } }
+
+// Selection in a reader uses screen cells. Reuse the editor's word rules
+// on the rendered row and convert byte boundaries back to terminal columns.
+priv fn reader_press(mut w: Workspace,doc: bool,x: u64,y: u64) {
+    let row = w.a.scroll
+    let index = if doc { doc_row_at(w,paint.sub(y,2)) } else { row+paint.sub(y,w.chat_top) }
+    let col = paint.sub(x,reader_left(w,doc))
+    if index >= (if doc { w.view.doc.rows.len() } else { w.history.rows.len() }) { return }
+    if doc { review.expose(mut w.view.doc,index) }
+    let r = if doc { w.view.doc.rows[index] } else { w.history.rows[index] }
+    let same = w.gesture.field == "reader" && w.gesture.last > 0 && w.select.selecting_doc == doc && w.gesture.x == x && w.gesture.y == y &&
+        w.pointer_time >= w.gesture.last && w.pointer_time-w.gesture.last <= 400_000_000
+    let clicks = if same { w.gesture.clicks%3+1 } else { 1u64 }
+    w.gesture = composer.Gesture { field:"reader",x,y,clicks,last:w.pointer_time,down:true }
+    w.select.selecting = true
+    w.select.selecting_doc = doc
+    w.a.hint = ""
+    let start = col
+    let end = col
+    if clicks > 1 {
+        let e = composer.Editor { height:1 }
+        e.set_text(paint.row_text(r))
+        e.width = paint.width(e.text())+2
+        let local = paint.sub(col,r.indent)
+        let g = composer.Gesture { clicks:clicks-1,x:local,last:w.pointer_time,revision:e.revision }
+        e.pointer(mut g,terminal.MOUSE_PRESS,local,0,w.pointer_time)
+        let (a,b) = e.bounds()
+        let text = e.text()
+        start = r.indent+paint.width(text[0..a])
+        end = paint.sub(r.indent+paint.width(text[0..b]),1)
+    }
+    if doc {
+        w.doc_select.start_row = index
+        w.doc_select.start_col = start
+        w.doc_select.end_row = index
+        w.doc_select.end_col = end
+        w.doc_select.selected = clicks > 1
+        w.view.cursor = index
+        w.view.missing = false
+        w.view.left = w.view.doc.split && x < reader_left(w,true)+w.view.width/2
+        w.view.mark_left = .Some(w.view.left)
+        w.view.mark_start_pan = w.view.pan
+        w.view.mark_end_pan = w.view.pan
+    } else {
+        w.prompt.unmark()
+        w.select.start_row = index
+        w.select.start_col = start
+        w.select.end_row = index
+        w.select.end_col = end
+        w.select.selection = clicks > 1
+    }
+}
+
+priv fn reader_drag(mut w: Workspace,x: u64,y: u64) {
+    let doc = w.select.selecting_doc
+    let (origin,height,total,top,last) = if doc { (2u64,w.view.height,w.view.doc.rows.len(),w.view.top,doc_end(w)) }
+        else { (w.chat_top,w.chat_height,w.history.rows.len(),w.a.scroll,paint.sub(w.history.rows.len(),w.chat_height)) }
+    let up = y < origin
+    let down = y >= height+origin
+    w.gesture.x = x
+    w.gesture.y = y
+    w.gesture.last = 0
+    w.gesture.due = 0
+    if up && top > 0 || down && top < last {
+        top = if up { top-1 } else { top+1 }
+        if doc {
+            show_doc(mut w,top)
+        } else { scroll(mut w,up,1) }
+        if up && top > 0 || down && top < last { w.gesture.due = w.pointer_time+55_000_000 }
+    }
+    let line = paint.min(paint.sub(y,origin),paint.sub(height,1))
+    let row = if doc { doc_row_at(w,line) } else { paint.min(paint.sub(total,1),top+line) }
+    let col = if up && top == 0 { 0u64 } else if down && top >= last { w.a.cols }
+        else { paint.sub(x,reader_left(w,doc)) }
+    if doc {
+        w.doc_select.end_col = col
+        w.doc_select.end_row = row
+        w.view.mark_end_pan = w.view.pan
+        w.doc_select.selected = true
+    } else {
+        w.select.end_col = col
+        w.select.end_row = row
+        w.select.selection = true
+    }
+}
+
+priv fn extend_reader(mut w: Workspace,c: u32) {
+    if w.view.cursor >= w.view.doc.rows.len() { return }
+    if !w.doc_select.selected {
+        w.view.mark_left = .Some(w.view.left)
+        w.view.mark_start_pan = w.view.pan
+        w.view.mark_end_pan = w.view.pan
+        if w.doc_select.start_row != w.view.cursor { w.doc_select.start_col = 0 }
+        w.doc_select.start_row = w.view.cursor
+        w.doc_select.end_row = w.view.cursor
+        w.doc_select.end_col = w.doc_select.start_col
+    }
+    let row = w.doc_select.end_row
+    if row >= w.view.doc.rows.len() { return }
+    // Keyboard movement is relative to the endpoint, even off-screen.
+    let text = review.row_text_at(w.view.doc,row,w.view.mark_end_pan)
+    let col = w.doc_select.end_col
+    let pos = cell_start(text,col)
+    if c == terminal.KEY_UP { row = paint.sub(row,1) }
+    else if c == terminal.KEY_DOWN { row = paint.min(row+1,w.view.doc.rows.len()-1) }
+    else if c == terminal.KEY_HOME { col = 0 }
+    else if c == terminal.KEY_END { col = paint.sub(paint.width(text),1) }
+    else if c == terminal.KEY_LEFT && pos > 0 { col = paint.width(text[0..std.text.prev_grapheme(text,pos)]) }
+    else if c == terminal.KEY_RIGHT && pos < text.len() { col = paint.width(text[0..std.text.next_grapheme(text,pos)]) }
+    w.doc_select.selected = true
+    w.doc_select.end_row = row
+    w.doc_select.end_col = col
+    w.view.cursor = row
+}

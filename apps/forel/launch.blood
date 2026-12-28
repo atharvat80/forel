@@ -1,0 +1,145 @@
+namespace forel
+
+// How the session to open is found. Only one of these can be asked for.
+@derive(Copy, std.Eq)
+priv enum Which { List, Named, Latest }
+
+// What to do with `forel …`, in the words Codex uses for the same things.
+priv struct Launch {
+    // "", "resume" or "fork"
+    open: str = ""
+    which: Which = .List
+    // The ID or name of a named one.
+    target: str = ""
+    // Sessions of every folder, in the list or for the latest.
+    anywhere: bool = false
+    prompt: str = ""
+    model: str = ""
+    folder: str = ""
+    // As given: a file, or several with commas between them.
+    images: Vec<str> = []
+    help: bool = false
+    issue: str = ""
+}
+
+const USAGE: str = "Usage: forel [OPTIONS] [PROMPT]
+       forel [OPTIONS] resume | fork [--all] [ID | NAME | --last] [PROMPT]
+       forel exec … | login | logout | mcp … | review …
+       forel --demo | --snapshot COLS ROWS
+
+  -m, --model MODEL     Use this model in the first conversation
+  -C, --cd FOLDER       Work in this folder
+  -i, --image FILE …    Attach images to the prompt. Put -- before the prompt
+  -h, --help            Show this help
+"
+// Codex runs these itself, with everything after them.
+const HANDED_OVER: [str; 5] = ["exec","login","logout","mcp","review"]
+// As a prompt, each of these would be a mistake that costs a model call.
+const REFUSED: [str; 25] = ["agents","e","plugin","app-server","remote-control","app","completion","update","doctor","sandbox","debug","execpolicy","queue",
+    "archive","delete","migrate-rollouts","migrate-nfs-db","unarchive","responses-api-proxy","exec-server","features","cloud","apply","a","help"]
+priv fn handed_over(word: str) -> bool { for one in HANDED_OVER { if one == word { return true } } else { false } }
+priv fn codex_only(word: str) -> bool { for one in REFUSED { if one == word { return true } } else { handed_over(word) } }
+
+priv fn read_launch(args: Vec<str>) -> Launch {
+    let out = Launch {}
+    let rest: Vec<str> = []
+    let i = 0u64
+    let plain = false
+    while i < args.len() && out.issue.is_empty() {
+        let arg = args[i].clone()
+        i += 1
+        if plain { rest.push(move arg) }
+        else if !arg.starts_with("-") || arg == "-" { read_word(mut out,mut rest,arg) }
+        else if arg == "--" { plain = true }
+        else if arg == "-h" || arg == "--help" { out.help = true; return out }
+        else if arg == "--last" && !out.open.is_empty() { out.which = .Latest }
+        else if arg == "--all" && !out.open.is_empty() { out.anywhere = true }
+        else { read_option(mut out,args,mut i,arg) }
+    }
+    if out.issue.is_empty() { place_words(mut out,rest) }
+    out
+}
+// The first word can be a command. Any other is for place_words.
+priv fn read_word(mut out: Launch,mut rest: Vec<str>,word: str) {
+    if rest.is_empty() && out.open.is_empty() {
+        if word == "resume" || word == "fork" { out.open = word.clone(); return }
+        if codex_only(word) { out.issue = "Forel cannot run “$word” like this. Use: codex $word"; return }
+    }
+    rest.push(word.clone())
+}
+// --model=X, -mX and -m=X are all the same as -m X.
+priv fn split_option(arg: str) -> (str,Option<str>) {
+    if arg.starts_with("--") {
+        let cut = arg.find("=") ?? { return (arg.clone(),.None) }
+        return (arg[..cut].clone(),.Some(arg[cut+1..].clone()))
+    }
+    if arg.len() > 2 && (arg.starts_with("-m") || arg.starts_with("-C") || arg.starts_with("-i")) {
+        return (arg[..2].clone(),.Some(if arg[2..].starts_with("=") { arg[3..].clone() } else { arg[2..].clone() }))
+    }
+    (arg.clone(),.None)
+}
+priv fn read_option(mut out: Launch,args: Vec<str>,mut i: u64,arg: str) {
+    let (name,value) = split_option(arg)
+    let known = name == "-m" || name == "--model" || name == "-C" || name == "--cd" || name == "-i" || name == "--image"
+    if !known { out.issue = "Forel has no option $name. See forel --help, or use codex."; return }
+    if value is .None && i < args.len() && !args[i].starts_with("-") { value = .Some(args[i].clone()); i += 1 }
+    let given = value ?? ""
+    if given.is_empty() { out.issue = "$name needs a value"; return }
+    if name == "-m" || name == "--model" {
+        if !out.model.is_empty() { out.issue = "$name is there twice"; return }
+        out.model = move given
+    } else if name == "-C" || name == "--cd" {
+        if !out.folder.is_empty() { out.issue = "$name is there twice"; return }
+        out.folder = move given
+    } else {
+        out.images.push(move given)
+        // Every word after it is a file too, up to the next option.
+        if arg.contains("=") || arg != name { return }
+        while i < args.len() && !args[i].starts_with("-") {
+            if !args[i].is_empty() { out.images.push(args[i].clone()) }
+            i += 1
+        }
+    }
+}
+// What the words that belong to no option are: a session, then the prompt.
+priv fn place_words(mut out: Launch,rest: Vec<str>) {
+    let at = 0u64
+    if out.which == .Latest {
+        // The session is known, so the only text there can be is the prompt.
+        if rest.len() > 1 || !rest.is_empty() && engine.is_uuid(rest[0]) {
+            out.issue = "Use either --last or “${rest[0]}”, not both. After --last, put the prompt in quotes."
+            return
+        }
+    } else if !out.open.is_empty() && !rest.is_empty() { out.which = .Named; out.target = rest[0].clone(); at = 1 }
+    if at < rest.len() { out.prompt = rest[at].replace("\r\n","\n").replace("\r","\n"); at += 1 }
+    if at < rest.len() { out.issue = "Unexpected “${rest[at]}”. Put the prompt in quotes." }
+}
+
+@target(os: "linux", os: "macos")
+priv extern service FolderSys { fn chdir(path: std.ffi.CStr) -> i32 = "chdir"; }
+
+// Check everything before the screen changes, while a message can still be read.
+priv fn prepare_launch(mut l: Launch) needs { std.sys.FsSys, std.sys.Fs, std.sys.Env, FolderSys } {
+    let here = std.sys.cwd() ?? ""
+    for given in std.mem.take(mut l.images) {
+        // Named from the folder you are in, not from the one after -C. A comma
+        // can be part of a name, so a file called exactly this comes first.
+        let files: Vec<str> = []
+        if platform.is_file(platform.locate(given,here)) { files.push(given.clone()) }
+        else { for part in given.split(",") { files.push(part.clone()) } }
+        for file in files {
+            if file.is_empty() { continue }
+            let path = platform.locate(file,here)
+            let issue = image_issue(path)
+            if !issue.is_empty() { l.issue = "$file: $issue"; return }
+            l.images.push(move path)
+        }
+    }
+    if l.folder.is_empty() { return }
+    let folder = platform.locate(l.folder,here)
+    let code = provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(folder) ?? { l.issue = "Cannot open the folder ${l.folder}"; return }
+        FolderSys.chdir(path)
+    }
+    if code != 0 { l.issue = "Cannot open the folder ${l.folder}" }
+}

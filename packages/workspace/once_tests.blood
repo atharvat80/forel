@@ -1,0 +1,86 @@
+namespace desk
+
+// How many rows of the window have this text.
+priv fn times(s: paint.Scene,text: str) -> u64 {
+    let n = 0u64
+    for y in 0..s.rows {
+        let row = ""
+        for r in s.runs { if r.y == y { row.push(r.text) } }
+        n += row.split(text).len()-1
+    }
+    n
+}
+priv fn working(cols: u64,rows: u64) -> Bench {
+    let b = quiet_bench(cols,rows)
+    b.w.a.busy = true
+    b.w.a.turn_id = "u"
+    b.w.a.entries.push(session.Entry { role:.User,text:"Go",turn:"u" })
+    b.w.a.entries.push(session.Entry { role:.Agents,agents:["one"],turn:"u" })
+    b.w.a.entries.push(session.Entry { role:.Progress,text:"steps",turn:"u",steps:[session.ProgressStep { step:"Look around",status:"completed" },session.ProgressStep { step:"Fix the parser",status:"inProgress" }] })
+    b.w.a.entries.push(session.Entry { role:.Tool,title:"make test",kind:.CommandExecution,running:true,turn:"u" })
+    b.w.a.info.agents.push(session.Agent { id:"one",name:"Scout",parent:"t",state:.Running,action:"Reading panes" })
+    b.w.a.version += 1
+    let _ = b.draw()
+    b
+}
+
+test "what Codex does now stands above the composer and nowhere else" {
+    let b = working(160,48)
+    assert b.d.panes.dock_left > 0 && b.d.panes.dock_right > 0
+    let s = b.draw()
+    assert times(s,"Running make test") == 1 && times(s,"Reading panes") == 1
+    // A row in Sessions is one line, whatever its conversation does.
+    let at = pane_row(b.d.panes.left,"thread")
+    assert !b.d.panes.left.lines[at+1].continuation
+}
+
+test "steps stay in the conversation when the Inspector has them below its first screen" {
+    let b = working(160,48)
+    assert b.w.steps_visible
+    for i in 0..40 { b.w.a.info.agents.push(session.Agent { id:"more-$i",name:"Helper $i",parent:"t",state:.Running }) }
+    assert times(b.draw(),"Fix the parser") == 1 && !b.w.steps_visible
+    // Scrolling the pane down to them changes nothing in the conversation.
+    let rows = b.w.history.rows.len()
+    b.d.panes.right.pinned = true
+    b.d.panes.right.top = pane_row(b.d.panes.right,"section","progress")
+    b.d.panes.right.cursor = b.d.panes.right.top
+    let _ = b.draw()
+    assert !b.w.steps_visible && b.w.history.rows.len() == rows
+}
+
+test "steps show in the conversation or in the Inspector, and can always be opened" {
+    let b = working(160,48)
+    assert times(b.draw(),"Steps") == 1 && times(b.draw(),"Fix the parser") == 1
+    // Choosing one there opens them here.
+    let i = session.latest(b.w.a,.Progress)
+    inspector_action(mut b.w,mut b.d.panes,PaneRow { label:"",action:"jump",value:"$i" })
+    assert times(b.draw(),"Fix the parser") == 2
+    b.w.a.entries[i].fold = 2
+    invalidate_activity(mut b.w)
+    assert times(b.draw(),"Steps") == 1
+    b.w.prefs.set(.Panes,"Chat only")
+    let alone = b.draw()
+    assert b.d.panes.dock_right == 0 && times(alone,"Steps") == 1 && times(alone,"Fix the parser") == 1
+    // Those of an earlier turn are not in the Inspector.
+    b.w.prefs.set(.Panes,"Auto")
+    b.w.a.entries.push(session.Entry { role:.Progress,text:"more",turn:"u",steps:[session.ProgressStep { step:"Ship it",status:"inProgress" }] })
+    b.w.a.version += 1
+    let later = b.draw()
+    assert times(later,"Fix the parser") == 1 && times(later,"Ship it") == 1
+}
+
+test "the footer and the Inspector share the model and the context between them" {
+    let b = quiet_bench(160,48)
+    b.w.a.model = "some-model"
+    b.w.a.usage = session.Usage { context:.Some(5000),capacity:.Some(20000),total:.Some(5000) }
+    let s = b.draw()
+    assert times(s,"some-model") == 1 && times(s,"25%") == 1
+    // Without the footer the Inspector names the model, without the Inspector
+    // the footer has the context.
+    b.w.prefs.set(.Status,"Hidden")
+    assert times(b.draw(),"some-model") == 1
+    b.w.prefs.set(.Status,"Full")
+    b.w.prefs.set(.Panes,"Chat only")
+    let alone = b.draw()
+    assert times(alone,"some-model") == 1 && times(alone,"25% context") == 1
+}

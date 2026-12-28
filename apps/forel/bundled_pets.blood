@@ -1,0 +1,87 @@
+namespace forel
+
+// The bundled sheets live next to the executable, including in demo sessions.
+priv const PACK_LIMIT: u64 = 4_194_304
+priv const FRAME_W: u64 = 192
+priv const FRAME_H: u64 = 208
+
+priv fn bundled_sheet(name: str) -> Option<image.Image> needs { std.sys.Fs, std.os.Libc } {
+    if !critters.names().contains(name) { return .None }
+    let exe = std.os.self_path() ?? { return .None }
+    let slash = exe.rfind("/") ?? { return .None }
+    let slug = std.text.lower(name).replace(" ","-")
+    let bytes = std.sys.Fs.read_regular_bounded("${exe[0..slash]}/forel-pets/$slug.webp",PACK_LIMIT) ?? { return .None }
+    let caps = image.Caps { max_pixels:1536*1872 }
+    let header = image.probe(bytes.view_of(),caps) ?? { return .None }
+    if header.format != .Webp || header.w != 1536 || header.h != 1872 { return .None }
+    let sheet = image.decode(bytes.view_of(),caps) ?? { return .None }
+    .Some(move sheet)
+}
+
+// Keep compressed frames so browsing the catalog doesn't retain a full
+// 11 MiB RGBA sheet per pet. Only visible frames need a specific cell size.
+priv struct BundledPet { name: str, frames: Vec<str> }
+
+priv fn bundled_worker(args: Vec<str>) -> u8 needs { std.sys.Fs, std.os.Libc } {
+    if args.len() != 2 { return 2 }
+    let sheet = bundled_sheet(args[1]) ?? { return 1 }
+    let frames: Vec<str> = []
+    for _ in 0..72 { frames.push("") }
+    let tracks: Vec<desk.Track> = [desk.sheet_track("running-left")]
+    for mood in [critters.Mood.Idle,.Think,.Love,.Explore,.Happy,.Sad,.Waiting,.Work,.Read] {
+        tracks.push(desk.bundled_track(mood))
+    }
+    for track in tracks {
+        for at in track.frames {
+            if !frames[at].is_empty() { continue }
+            let frame = sprite_at(sheet,at,8,FRAME_W,FRAME_H)
+            let png = image.png_encode(frame) ?? { return 1 }
+            frames[at] = std.enc.base64_str(png,.Standard)
+        }
+    }
+    std.os.print(std.json.encode(frames)) ?? { return 1 }
+    0
+}
+
+priv fn finish_bundled(mut a: Album,raw: str) {
+    let name = a.key[6..].clone()
+    a.key = ""
+    a.started = 0
+    let frames = std.json.decode<Vec<str>>(raw) ?? []
+    if frames.len() == 72 { a.pets.bundled.push(name.clone()) } else { a.pets.missing.push(name.clone()) }
+    a.pets.serial += 1
+    // Remember failures too so a redraw cannot restart a failed decode.
+    a.bundled.push(BundledPet { name,frames })
+}
+
+priv fn request_bundled(mut a: Album,mut painter: Job,name: str,now: u64) needs { std.sys.Process, std.os.Libc } {
+    if a.started != 0 { return }
+    for pet in a.bundled { if pet.name == name { return } }
+    a.key = "built:$name"
+    start_worker(mut a,mut painter,["--bundled-pet-worker",name.clone()],.None,now)
+}
+
+// Kitty stretches a placement to its cell rectangle. Pad the actual PNG so
+// the whole frame, including the movement space around it, scales uniformly.
+priv fn bundled_pixels(a: Album,name: str,at: u64,w: u64,h: u64) -> Vec<u8> {
+    let index = for i in 0..a.bundled.len() { if a.bundled[i].name == name { break i } } else { return [] }
+    if at >= a.bundled[index].frames.len() { return [] }
+    let bytes = std.enc.base64_decode_vec(a.bundled[index].frames[at],.Standard) ?? { return [] }
+    let frame = image.decode(bytes.view_of(),image.Caps { max_pixels:FRAME_W*FRAME_H }) ?? { return [] }
+    let (dw,dh) = critters.extent(w,h,FRAME_W,FRAME_H)
+    let scaled = image.resample(frame,dw.to_u32(),dh.to_u32(),if dw < FRAME_W { .Lanczos } else { .Nearest }) ?? { return [] }
+    let out: Vec<u8> = Vec.with_capacity(w*h*4)
+    let left = (w-dw)/2
+    let top = (h-dh)/2
+    for y in 0..h {
+        for x in 0..w {
+            if x < left || x >= left+dw || y < top || y >= top+dh {
+                for _ in 0..4 { out.push(0) }
+            } else {
+                let src = ((y-top)*dw+x-left)*4
+                for c in 0..4 { out.push(scaled.pixels[src+c]) }
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,626 @@
+namespace transcript
+
+priv fn styled(mut out: Vec<paint.Row>, row: paint.Row, w: u64, hang: u64 = 0,stop: u64 = 0) {
+    let full = paint.row_text(row)
+    let at = 0u64
+    let first = 0u64
+    let pos = 0u64
+    let last = 0u64
+    let scan = paint.Scan {}
+    while at <= full.len() && (stop == 0 || out.len() < stop) {
+        let next = at > 0
+        let indent = if next { paint.min(hang,w/2) } else { 0u64 }
+        let l = paint.wrapped_line(full, w-indent, mut at, mut scan)
+        let r = paint.Row { surface: row.surface, indent:row.indent+indent, inset:row.inset+indent, wrapped:next }
+        if next { r.lead = full[paint.min(last,l.start)..l.start].clone() }
+        last = l.end
+        while first < row.parts.len() {
+            let part = row.parts[first]
+            let end = pos + part.text.len()
+            if end > l.start && pos < l.end {
+                let a = paint.sub(l.start, pos)
+                let b = paint.min(end, l.end)-pos
+                r.add(part.text[a..b].clone(), part.fg, part.bold, part.decoration, part.link, part.on)
+            }
+            if end > l.end { break }
+            first += 1
+            pos = end
+        }
+        out.push(move r)
+    }
+}
+
+// A local image in the text. Remote ones stay links and are never fetched.
+priv struct Embed { path: str, label: str }
+
+// How words look before any inline Markdown changes them.
+@derive(Copy)
+priv struct Look {
+    ink: paint.Ink = .Text
+    bold: bool = false
+    mark: paint.Decoration = .Plain
+    // A table cell, where \| stands for a plain |.
+    cell: bool = false
+}
+// Color, weight and slant tell the levels apart, so some of it is left
+// without colors.
+priv fn level_look(level: u64) -> Look {
+    match level {
+        1 => Look { ink:.Heading,bold:true,mark:.Underline }
+        2 => Look { ink:.Heading,bold:true }
+        3 => Look { ink:.Bright,bold:true }
+        _ => Look { ink:.Text,bold:true,mark:.Italic }
+    }
+}
+
+priv fn parse(mut parser: md.Inlines, text: [u8], cell: bool, emit: md.Inline -> ()) {
+    if cell { parser.parse_cell(text,emit) } else { parser.parse(text,emit) }
+}
+
+// The look of words inside the marks that are open around them.
+priv fn Look.within(look: Look,strong: bool,soft: bool,struck: bool,linked: bool) -> Look {
+    Look { ink:if struck { .Muted } else if linked { .Accent } else if strong && look.ink == .Text { .Bright } else { look.ink },
+        bold:look.bold || strong,
+        mark:if struck { .Strike } else if linked { .Underline } else if soft { .Italic } else { look.mark } }
+}
+
+priv fn inline(mut parser: md.Inlines, text: [u8], look: Look, mut embeds: Vec<Embed>) -> paint.Row {
+    let row = paint.Row {}
+    let strong = 0u64
+    let soft = 0u64
+    let struck = 0u64
+    let link = ""
+    let linked = false
+    let image = ""
+    let alt = ""
+    parse(mut parser, text, look.cell, |ev| {
+        match ev {
+            .Open { tag } => { if tag is .Em { soft += 1 } else if tag is .Del { struck += 1 } else { strong += 1 } }
+            .Close { tag } => { if tag is .Em { soft = paint.sub(soft,1) } else if tag is .Del { struck = paint.sub(struck,1) } else { strong = paint.sub(strong,1) } }
+            .Link { dest, .. } => { link = paint.destination(std.bytes.to_str(dest) ?? ""); linked = !link.is_empty() }
+            .EndLink => { link = ""; linked = false }
+            .Image { dest, .. } => {
+                let target = paint.destination(std.bytes.to_str(dest) ?? "")
+                if paint.is_file_link(target) { image = paint.target(target).path; alt = "" }
+                else { link = target; linked = !link.is_empty() }
+            }
+            .EndImage => {
+                if !image.is_empty() { embeds.push(Embed { path:image.clone(),label:alt.clone() }); image = "" }
+                else { link = ""; linked = false }
+            }
+            .Text { text: t } => {
+                let words = std.bytes.to_str(t) ?? ""
+                let own = look.within(strong > 0,soft > 0,struck > 0,linked)
+                if image.is_empty() { row.add(words, own.ink, own.bold, own.mark, link) } else { alt.push(words) }
+            }
+            .Html { text: t } => row.add(std.bytes.to_str(t) ?? "", .Muted)
+            .Code { text: t } => row.add(std.bytes.to_str(t) ?? "", .Blue, look.bold, .Plain, link, .Chip)
+            .Autolink { kind, text: t, .. } => {
+                let shown = std.bytes.to_str(t) ?? ""
+                row.add(shown, .Accent, false, .Underline, if kind is .Email { "mailto:$shown" } else { paint.destination(shown) })
+            }
+            .Break { .. } => row.add("\n")
+        }
+    })
+    paint.autolink(mut row)
+    row
+}
+
+priv fn paragraph(mut out: Vec<paint.Row>, mut parser: md.Inlines, text: [u8], w: u64, look: Look, prefix: str, marker: paint.Ink, mut book: Images, owner: str,end: u64) {
+    let embeds: Vec<Embed> = []
+    let words = inline(mut parser,text,look,mut embeds)
+    if !words.parts.is_empty() && (embeds.is_empty() || !paint.row_text(words).trim().is_empty()) || embeds.is_empty() {
+        let row = paint.Row {}
+        row.add(prefix, marker)
+        row.parts.append_move(std.mem.take(mut words.parts))
+        styled(mut out,row,w,paint.width(prefix),end)
+    }
+    for e in embeds {
+        if end > 0 && out.len() >= end { break }
+        picture(mut out,e.path,e.label,owner,w,mut book)
+    }
+}
+
+priv fn tone(t: syntax.Tone) -> paint.Ink {
+    match t {
+        .Keyword => .Mauve
+        .Operator => .Muted
+        .Deletion => .Error
+        .StringLit => .Gold
+        .Property => .Text
+        .Function => .Green
+        .Addition => .Green
+        .Type => .Blue
+        .Info => .Blue
+        .Parameter => .Text
+        .Constant => .Number
+        .Number => .Number
+        .Comment => .Muted
+        _ => .Text
+    }
+}
+
+// Source in its own colors, wrapped but never shortened.
+pub fn source(mut rows: Vec<paint.Row>,text: str,lang: str,w: u64,surface: paint.Ink) {
+    let lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    for line in text.split("\n") {
+        let r = paint.Row { surface }
+        spans.clear()
+        syntax.lex_line(mut lexer,line,mut spans)
+        for span in spans { r.add(line[span.start..span.end].clone(),if span.tone == .Comment { .Text } else { tone(span.tone) },span.start == 0) }
+        styled(mut rows,r,w)
+    }
+}
+
+priv fn code(mut rows: Vec<paint.Row>, source: str, lang: str, w: u64,end: u64 = 0) {
+    let lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    // Highlighted code keeps its colors. Logs and unlabelled output link paths.
+    let plain = lang.is_empty() || lang == "text" || lang == "txt" || lang == "console" || lang == "log"
+    // The margin is not part of the source, so copying leaves it out.
+    let margin = 2u64
+    if !lang.is_empty() {
+        let r = paint.Row { surface:.Panel,indent:margin,inset:margin,label:true }
+        r.add(lang,.Muted)
+        rows.push(move r)
+    }
+    let body = source.trim_end()
+    let at = 0u64
+    while at <= body.len() && (end == 0 || rows.len() < end) {
+        let stop = std.bytes.find_byte(body,at,body.len(),'\n')
+        let line = body[at..stop]
+        at = stop+1
+        let r = paint.Row { surface:.Panel,indent:margin,inset:margin }
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        for span in spans { r.add(line[span.start..span.end].clone(), tone(span.tone)) }
+        if plain { paint.autolink(mut r) }
+        styled(mut rows,r,paint.max(1,paint.sub(w,margin)),0,end)
+    }
+}
+
+// Short columns get what they need. The rest is shared by the long ones, and
+// no column gets less than `least`, which must fit the budget together.
+priv fn share(natural: Vec<u64>,least: Vec<u64>,budget: u64) -> Vec<u64> {
+    let n = natural.len()
+    let out = Vec.filled(n,0u64)
+    let left = budget
+    let open = n
+    while open > 0 {
+        let each = left/open
+        // Serve those that need more than their share first, while there is
+        // still enough for them.
+        let pick = for c in 0..n { if out[c] == 0 && least[c] > each { break c } }
+            else { for c in 0..n { if out[c] == 0 && natural[c] <= each { break c } } else { n } }
+        if pick == n { break }
+        out[pick] = if least[pick] > each { least[pick] } else { natural[pick] }
+        left = paint.sub(left,out[pick])
+        open -= 1
+    }
+    for c in 0..n {
+        if out[c] > 0 { continue }
+        out[c] = paint.max(1,left/open)
+        left = paint.sub(left,out[c])
+        open -= 1
+    }
+    out
+}
+
+// A longer word may break, so one path doesn't cost a table its columns.
+priv const LONG_WORD: u64 = 10
+
+// A cell of more lines than this in a column narrower than that is hard to read.
+priv const MOST_LINES: u64 = 5
+priv const SLIM: u64 = 16
+priv fn cramped(widths: Vec<u64>,natural: Vec<u64>) -> bool {
+    for c in 0..widths.len() { if widths[c] < SLIM && natural[c] > MOST_LINES*widths[c] { return true } }
+    false
+}
+
+// Lines in a table are no part of its text. Copying, Find and the reading
+// position pass over them.
+priv fn table_rule(width: u64,glyph: str) -> paint.Row {
+    let r = paint.Row { spacer:true }
+    r.add(paint.repeat(glyph,width),.Edge)
+    r
+}
+priv const HEAD_RULE: str = "─"
+priv const ROW_RULE: str = "╌"
+
+// The header, then the body. A row may still lack cells while it arrives,
+// and cells beyond the last column are dropped.
+priv fn table_cells(mut parser: md.Inlines,text: str,count: u64) -> Vec<Vec<paint.Row>> {
+    let spans: Vec<md.Span> = []
+    let lines = text.trim_end().split("\n")
+    let cells: Vec<Vec<paint.Row>> = []
+    for i in 0..lines.len() {
+        if i == 1 { continue }
+        let line: Vec<paint.Row> = []
+        md.split_table_row(lines[i],mut spans)
+        for c in 0..paint.min(spans.len(),count) {
+            let raw = lines[i][spans[c].start..spans[c].end].trim().clone()
+            let embeds: Vec<Embed> = []
+            let shown = inline(mut parser,raw,if i == 0 { Look { ink:.Heading,bold:true,cell:true } } else { Look { cell:true } },mut embeds)
+            for e in embeds { shown.add(if e.label.is_empty() { file_name(e.path) } else { e.label.clone() },.Accent,false,.Plain,paint.file_link(e.path)) }
+            line.push(move shown)
+        }
+        cells.push(move line)
+    }
+    cells
+}
+// How wide each column would like to be, and the widest word in it.
+priv fn column_needs(cells: Vec<Vec<paint.Row>>,count: u64) -> (Vec<u64>,Vec<u64>) {
+    let natural = Vec.filled(count,1u64)
+    let least = Vec.filled(count,1u64)
+    for line in cells {
+        for c in 0..line.len() {
+            let words = paint.row_text(line[c])
+            natural[c] = paint.max(natural[c],paint.width(words))
+            for part in words.split(" ") { least[c] = paint.max(least[c],paint.width(part)) }
+        }
+    }
+    (natural,least)
+}
+// One row of a table. Tall cells wrap independently, keeping each column aligned.
+priv fn table_row(line: Vec<paint.Row>,columns: [md.TableColumn],widths: Vec<u64>,gap: u64,limit: u64) -> Vec<paint.Row> {
+    let block: Vec<paint.Row> = [paint.Row {}]
+    let used: Vec<u64> = [0]
+    let start = 0u64
+    for c in 0..line.len() {
+        let parts: Vec<paint.Row> = []
+        styled(mut parts,line[c],widths[c],0,limit)
+        for y in 0..parts.len() {
+            if y == block.len() { block.push(paint.Row {}); used.push(0) }
+            let n = paint.width(paint.row_text(parts[y]))
+            if n == 0 { continue }
+            let spare = paint.sub(widths[c],n)
+            let at = start+match columns[c].align { .Right => spare, .Center => spare/2, _ => 0u64 }
+            block[y].add(paint.repeat(" ",paint.sub(at,used[y])))
+            block[y].parts.append_move(std.mem.take(mut parts[y].parts))
+            used[y] = at+n
+        }
+        start += widths[c]+gap
+    }
+    block
+}
+
+priv fn table(mut rows: Vec<paint.Row>, mut parser: md.Inlines, text: str, columns: [md.TableColumn], w: u64,end: u64) {
+    let count = columns.len
+    if count == 0 { paint.block(mut rows, text, w); return }
+    let cells = table_cells(mut parser,text,count)
+    // Measure what is shown, not the Markdown that produced it.
+    let (natural,least) = column_needs(cells,count)
+    let between = count-1
+    let total = 0u64
+    let words = 0u64
+    let short = 0u64
+    for c in 0..count {
+        total += natural[c]
+        words += least[c]
+        short += paint.min(least[c],LONG_WORD)
+    }
+    // One column has nothing to line up with, so it wraps at any width.
+    if count > 1 && short+2*between > w { records(mut rows,cells,paint.min(w,paint.MEASURE),end); return }
+    // A table that fits keeps its natural widths instead of spreading out.
+    let gap = if total+3*between <= w { 3u64 } else { 2u64 }
+    let budget = w-gap*between
+    if words > budget { for c in 0..count { least[c] = paint.min(least[c],paint.min(LONG_WORD,w)) } }
+    let widths = if total <= budget { natural.clone() } else { share(natural,least,budget) }
+    if count > 1 && cramped(widths,natural) { records(mut rows,cells,paint.min(w,paint.MEASURE),end); return }
+    let size = gap*between
+    for n in widths { size += n }
+    let blocks: Vec<Vec<paint.Row>> = []
+    let tall = false
+    let used = rows.len()
+    for line in cells {
+        if end > 0 && used >= end { break }
+        let block = table_row(line,columns,widths,gap,paint.sub(end,used))
+        used += block.len()
+        if !blocks.is_empty() && block.len() > 1 { tall = true }
+        blocks.push(move block)
+    }
+    for i in 0..blocks.len() {
+        if i == 1 { rows.push(table_rule(size,HEAD_RULE)) }
+        // Without a line, tall rows run into each other.
+        else if i > 1 && tall { rows.push(table_rule(size,ROW_RULE)) }
+        rows.append_move(std.mem.take(mut blocks[i]))
+    }
+    if blocks.len() == 1 { rows.push(table_rule(size,HEAD_RULE)) }
+}
+
+// One row as a list of its cells by name.
+priv fn record(names: Vec<paint.Row>,cells: Vec<paint.Row>,w: u64,limit: u64) -> Vec<paint.Row> {
+    let block: Vec<paint.Row> = []
+    for c in 0..cells.len() {
+        let r = if c < names.len() { names[c].clone() } else { paint.Row {} }
+        // An empty cell still shows its name.
+        if !r.parts.is_empty() { r.add(if cells[c].parts.is_empty() { ":" } else { ": " },.Heading) }
+        r.parts.append_move(cells[c].parts.clone())
+        if !r.parts.is_empty() { styled(mut block,r,w,2,limit) }
+    }
+    block
+}
+// Too narrow for columns: each row becomes a list of its cells by name.
+priv fn records(mut rows: Vec<paint.Row>,cells: Vec<Vec<paint.Row>>,w: u64,end: u64) {
+    let names: Vec<paint.Row> = []
+    for cell in cells[0] {
+        let name = cell.clone()
+        for part in mut name.parts { part.bold = false }
+        names.push(move name)
+    }
+    if cells.len() == 1 {
+        // No row has arrived yet.
+        let r = paint.Row {}
+        for name in names {
+            if !r.parts.is_empty() { r.add(" · ",.Muted) }
+            r.parts.append_move(name.parts.clone())
+        }
+        styled(mut rows,r,w,2)
+        return
+    }
+    let blocks: Vec<Vec<paint.Row>> = []
+    let size = 0u64
+    let used = rows.len()
+    for i in 1..cells.len() {
+        if end > 0 && used >= end { break }
+        let block = record(names,cells[i],w,paint.sub(end,used))
+        used += block.len()
+        if block.is_empty() { continue }
+        for r in block { size = paint.max(size,r.indent+paint.width(paint.row_text(r))) }
+        blocks.push(move block)
+    }
+    for i in 0..blocks.len() {
+        if i > 0 { rows.push(table_rule(size,ROW_RULE)) }
+        rows.append_move(std.mem.take(mut blocks[i]))
+    }
+}
+
+pub fn markdown(mut out: Vec<paint.Row>, text: str, w: u64) {
+    let book = Diagrams {}
+    document(mut out,text,w,1,mut book)
+}
+
+// The lists open at one point in the text. The next words take the marker.
+priv struct Lists {
+    depth: u64 = 0
+    counters: Vec<u64> = []
+    hangs: Vec<u64> = []
+    marker: str = ""
+    ink: paint.Ink = .Muted
+}
+priv fn Lists.item(mut l: Lists,kind: md.ListKind,position: md.ItemPosition,task: md.TaskState) {
+    if position is .First { .. } || l.depth == 0 {
+        l.depth += 1
+        l.counters.push(if kind is .Ordered { start } { start } else { 1u64 })
+        l.hangs.push(3)
+    }
+    l.marker = match task { .Checked => "${paint.DONE} ", .Unchecked => "□ ", .None => "${paint.BULLET} " }
+    l.ink = match task { .Checked => .Green, .Unchecked => .Muted, .None => .Muted }
+    if kind is .Ordered { .. } {
+        l.marker = "${l.counters[l.depth-1]}. "
+        l.counters[l.depth-1] += 1
+    }
+    l.hangs[l.depth-1] = paint.width(l.marker)
+}
+priv fn Lists.close(mut l: Lists,count: u64) {
+    l.depth = paint.sub(l.depth,count)
+    l.counters.truncate(l.depth)
+    l.hangs.truncate(l.depth)
+    l.marker = ""
+}
+
+priv fn has_content(block: md.Block) -> bool {
+    block is .Para { .. } || block is .Heading { .. } || block is .Code { .. } || block is .Raw { .. } || block is .Rule || block is .Table { .. }
+}
+// Moves the rows of one block under its quotes and lists, and ties them to the
+// Markdown they came from.
+priv fn place(mut out: Vec<paint.Row>,from: u64,quote: u64,inset: u64,origin: md.Span) {
+    for j in from..out.len() {
+        out[j].quote = quote
+        out[j].inset += inset
+        out[j].indent += inset+2*quote
+        // The lines in a table belong to it. Other gaps have no source.
+        if out[j].spacer && out[j].parts.is_empty() { continue }
+        out[j].start = origin.start
+        out[j].end = origin.end
+    }
+}
+
+// An item can open with code. Its marker still shows, on a row of its own.
+// Returns where the code itself starts.
+priv fn code_block(mut out: Vec<paint.Row>,mut lists: Lists,prefix: str,source: str,lang: str,chart: bool,w: u64,mut book: Diagrams,owner: str,offset: u64,end: u64) -> u64 {
+    let side = 0u64
+    if !lists.marker.is_empty() {
+        out.push(paint.line(prefix,lists.ink))
+        side = paint.width(prefix)
+        lists.marker = ""
+    }
+    let first = out.len()
+    let size = paint.max(8,paint.sub(w,side))
+    if chart { diagram(mut out,source,size,mut book,owner,offset,end) }
+    else { code(mut out,source,lang,size,end) }
+    for j in first..out.len() { out[j].indent += side; out[j].inset += side }
+    first
+}
+
+// The last place in a text from which it can be laid out on its own, whatever
+// is added at its end: the start of a block of its own, and the rows before it.
+@derive(Copy)
+priv struct Split {
+    at: u64 = 0
+    rows: u64 = 0
+    // A picture or a chart came before. What they show also depends on the
+    // book, so nothing after them is kept.
+    held: bool = false
+}
+// The start of the line a block begins on, if nothing that comes later can
+// reach back over it: an empty line stands before it and its own first line
+// is complete. `at` is where the parser says the block starts.
+priv fn stands_alone(text: str,at: u64) -> Option<u64> {
+    if at > text.len() { return .None }
+    let line = at
+    // Only what opens a heading or a block of code may stand before it.
+    while line > 0 && text.byte(line-1) != '\n' {
+        let c = text.byte(line-1)
+        if c != ' ' && c != '#' && c != '\x60' && c != '~' { return .None }
+        line -= 1
+    }
+    if line < 2 { return .None }
+    let before = line-1
+    while before > 0 && (text.byte(before-1) == ' ' || text.byte(before-1) == '\t' || text.byte(before-1) == '\r') { before -= 1 }
+    if before == 0 || text.byte(before-1) != '\n' { return .None }
+    if std.bytes.find_byte(text,line,text.len(),'\n') == text.len() { return .None }
+    // At the start of a text this would be a byte order mark.
+    if text[line..].starts_with("\u{feff}") { return .None }
+    .Some(line)
+}
+// A link can be defined after the words that use it, and then they change.
+priv fn may_define(text: str) -> bool { text.contains("]:") }
+
+pub fn document(mut out: Vec<paint.Row>, text: str, w: u64, gap: u64, mut book: Diagrams, limit: u64 = 0,owner: str = "document") {
+    let split = Split {}
+    document_from(mut out,text,w,gap,mut book,limit,owner,0,mut split)
+}
+// `text` is what follows the first `base` bytes of the whole. `split` is only
+// set where a later call can start, in bytes of the whole and rows of `out`.
+priv fn document_from(mut out: Vec<paint.Row>, text: str, w: u64, gap: u64, mut book: Diagrams, limit: u64,owner: str,base: u64,mut split: Split) {
+    let first = out.len()
+    let end = if limit == 0 { 0u64 } else { first+limit }
+    let list = false
+    let lists = Lists {}
+    let quote = 0u64
+    let last = 0u64
+    md.parse_events(text, .Gfm, |b, mut parser| {
+        for i in 0..b.events.len {
+            if limit > 0 && out.len()-first >= limit { break }
+            let block = b.events[i]
+            let item = block is .Para { .. } && !lists.marker.is_empty()
+            let content = has_content(block)
+            if content {
+                if gap > 0 && out.len() > first && !(list && item) {
+                    let q = paint.min(last,quote)
+                    out.push(paint.Row { spacer: true,quote:q,indent:2*q })
+                }
+                list = item
+                last = quote
+            }
+            if end > 0 && out.len() >= end { break }
+            let row_start = out.len()
+            if content && limit == 0 && !split.held && quote == 0 && lists.depth == 0 && lists.marker.is_empty() && row_start > first {
+                if stands_alone(text,b.sources[i].start) is .Some(line) { split.at = base+line; split.rows = row_start }
+            }
+            let block_start = row_start
+            // Everything in a list item lines up with its first words.
+            let pad = paint.min(w/4,paint.sub(lists.depth,1)*2)
+            let prefix = if lists.marker.is_empty() { "" } else { "${paint.repeat(" ",pad)}${lists.marker}" }
+            let inset = if content && lists.marker.is_empty() && lists.depth > 0 { pad+lists.hangs[lists.depth-1] } else { 0u64 }
+            let room = paint.max(8,paint.sub(w,2*quote+inset))
+            let line = paint.min(room,paint.MEASURE)
+            match block {
+                .Heading { text: t, level } => { paragraph(mut out, mut parser, t.slice(b.text), line, level_look(level), prefix, lists.ink, mut book.images, owner,end); lists.marker = "" }
+                .Para { text: t, .. } => { paragraph(mut out, mut parser, t.slice(b.text), line, Look {}, prefix, lists.ink, mut book.images, owner,end); lists.marker = "" }
+                .Quote { count } => { quote += count }
+                .EndQuote { count } => { quote = paint.sub(quote,count) }
+                .EndList { count, .. } => { lists.close(count); if lists.depth == 0 { list = false } }
+                .Item { kind, position, task } => lists.item(kind,position,task)
+                .Code { info, text: t } => {
+                    let source = std.bytes.to_str(t.slice(b.text)) ?? ""
+                    let lang = (std.bytes.to_str(info.slice(b.text)) ?? "").trim()
+                    let chart = std.text.lower(lang) == "mermaid" && closed_fence(text,b.sources[i])
+                    if chart { split.held = true }
+                    row_start = code_block(mut out,mut lists,prefix,source,lang,chart,room,mut book,owner,base+b.sources[i].start,end)
+                }
+                .Raw { text: t } => paint.block(mut out, std.bytes.to_str(t.slice(b.text)) ?? "", room, .Muted)
+                .Rule => out.push(paint.line(paint.repeat("─", line), .Edge))
+                .Table { text: t, layout } => table(mut out, mut parser, std.bytes.to_str(t.slice(b.text)) ?? "", b.columns[layout.start..layout.end], room,end)
+                _ => ()
+            }
+            if end > 0 && out.len() > end { out.truncate(end) }
+            if content { place(mut out,row_start,quote,inset,md.Span { start:base+b.sources[i].start,end:base+b.sources[i].end }) }
+            if !split.held { for j in block_start..out.len() { if out[j].action != .None { split.held = true; break } } }
+        }
+    })
+}
+
+// One part of a reply that can be copied, named with its first line of text.
+priv fn copy_target(label: str,value: str) -> session.Choice {
+    let preview = ""
+    for line in value.split("\n") { if !line.trim().is_empty() { preview = line.trim(); break } }
+    session.Choice { label:label.clone(),description:preview,value:value.clone() }
+}
+// The lines of a quote without the mark in front of each.
+priv fn unquoted(source: str) -> str {
+    let lines: Vec<str> = []
+    for line in source.split("\n") {
+        let rest = line.trim_start()
+        lines.push(if !rest.starts_with(">") { line.clone() } else if rest.starts_with("> ") { rest[2..].clone() } else { rest[1..].clone() })
+    }
+    std.text.join(lines,"\n")
+}
+// What stock Codex offers to copy of a reply: all of it, then each outermost
+// quote and each fenced code block, in the order they are written.
+pub fn copy_targets(text: str) -> Vec<session.Choice> {
+    let items: Vec<session.Choice> = [copy_target("Whole response",text)]
+    let depth = 0u64
+    let slot = 0u64
+    let from = 0u64
+    let to = 0u64
+    md.parse_events(text,.Gfm,|b,_| {
+        for i in 0..b.events.len {
+            let block = b.events[i]
+            if depth > 0 && has_content(block) { from = paint.min(from,b.sources[i].start); to = paint.max(to,b.sources[i].end) }
+            match block {
+                .Quote { count } => {
+                    if depth == 0 { slot = items.len(); from = text.len(); to = 0 }
+                    depth += count
+                }
+                .EndQuote { count } => {
+                    depth = paint.sub(depth,count)
+                    if depth == 0 && to > from {
+                        while from > 0 && text.byte(from-1) != '\n' { from -= 1 }
+                        let quote = unquoted(text[from..to].clone())
+                        if !quote.trim().is_empty() { let _ = items.insert(slot,copy_target("Blockquote",quote)) ?? {} }
+                    }
+                }
+                .Code { info, text: t } => {
+                    let source = std.bytes.to_str(t.slice(b.text)) ?? ""
+                    let lang = (std.bytes.to_str(info.slice(b.text)) ?? "").trim()
+                    let name = lang.split(" ")[0].split(",")[0].split("\t")[0]
+                    if !source.is_empty() { items.push(copy_target(if name.is_empty() { "Code block" } else { "$name code" },source)) }
+                }
+                _ => ()
+            }
+        }
+    })
+    items
+}
+// Copy from the Markdown parser, without display wrapping, gutters or labels.
+pub fn extract(text: str,links: bool) -> Vec<session.Choice> {
+    let items: Vec<session.Choice> = []
+    md.parse_events(text,.Gfm,|b,mut parser| {
+        for event in b.events {
+            if event is .Code { text:t,.. } && !links {
+                let source = std.bytes.to_str(t.slice(b.text)) ?? ""
+                if !source.is_empty() { items.push(session.Choice { label:source.replace("\n"," "),description:"",value:source.clone() }) }
+            }
+            if !links { continue }
+            let part = match event {
+                .Para { text:t,.. } => t
+                .Heading { text:t,.. } => t
+                .Table { text:t,.. } => t
+                _ => continue
+            }
+            parser.parse(part.slice(b.text),|ev| {
+                if ev is .Link { dest,.. } {
+                    let target = std.bytes.to_str(dest) ?? ""
+                    items.push(session.Choice { label:target.clone(),description:"",value:target.clone() })
+                } else if ev is .Autolink { text:t,.. } {
+                    let target = std.bytes.to_str(t) ?? ""
+                    items.push(session.Choice { label:target.clone(),description:"",value:target.clone() })
+                }
+            })
+        }
+    })
+    items
+}

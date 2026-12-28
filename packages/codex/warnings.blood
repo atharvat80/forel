@@ -1,0 +1,33 @@
+namespace engine
+
+// Warnings may concern one thread or the whole Codex process, and the first
+// ones arrive while the thread is still loading.
+priv fn on_warning(mut a: session.App,method: str,line: str) -> bool {
+    match method {
+        "warning" | "guardianWarning" | "configWarning" | "deprecationNotice" | "autoApprovalReview/strictReviewRequired" => ()
+        _ => return false
+    }
+    let params = (std.json.Value.parse(line) ?? .Null).get("params") ?? .Null
+    let thread = field(params,"threadId")
+    // A thread that is still loading has no ID to compare.
+    if !thread.is_empty() && !a.thread_id.is_empty() && thread != a.thread_id { return true }
+    let text = field(params,"message")
+    if text.is_empty() {
+        text = field(params,"summary")
+        let details = field(params,"details")
+        if !details.is_empty() { text.push(": $details") }
+    }
+    if method == "autoApprovalReview/strictReviewRequired" { text = "Codex is running extra safety checks. Some tool calls may take longer." }
+    // Advice for whoever writes the client, not for the person using it.
+    if method == "deprecationNotice" && text.starts_with("Full-history hydration") { return true }
+    // Approvals are routine. Only refusals and problems need attention.
+    if text.trim().is_empty() || method == "guardianWarning" && text.starts_with("Automatic approval review approved (") { return true }
+    if a.ready && !a.thread_id.is_empty() { session.notice(mut a,text) }
+    else if !a.warnings.contains(text) { a.warnings.push(move text) }
+    true
+}
+
+priv fn show_warnings(mut a: session.App) {
+    let list = std.mem.take(mut a.warnings)
+    for text in list { session.notice(mut a,text) }
+}

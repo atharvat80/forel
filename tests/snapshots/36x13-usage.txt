@@ -1,0 +1,13 @@
+  ‹ Back  Usage
+
+    Context  12.4k of 128k   10% ▌
+    ████████████████████████████ ▌
+    ■ Cached               6,400
+    ■ New                  3,900
+    ■ Output               2,112
+    ■ Free               115,588
+
+    Context per turn  latest +3…
+
+  r Refresh   d 30 days
+  Code   ▷ Replay   gpt-5.4    10%

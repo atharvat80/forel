@@ -1,0 +1,66 @@
+namespace paint
+
+test "text, status and muted colors stay readable in every theme" {
+    // Auto takes over the terminal's background, so try common ones.
+    let themes: Vec<Theme> = []
+    for name in ["Midnight","Monokai","Umber","Rose","Harbor","Blood","Paper","Linen"] { themes.push(Theme { name:name.clone() }) }
+    let grounds: Vec<u32> = [0x000000,0x14161b,0x1e1e2e,0x282c34,0x002b36,0x300a24,0xffffff,0xfdf6e3,0xeff1f5]
+    for ground in grounds { themes.push(Theme { name:"Auto",ground:.Some(ground) }) }
+    let inks: Vec<Ink> = [.Text,.Bright,.Muted,.Accent,.Green,.Error,.Gold,.Blue,.Mauve,.Plan,.Number,.Cached,.Heading,.Soft,.Reads,.Edits,.Runs]
+    for t in themes {
+        for ink in inks {
+            for under in [Ink.Base,Ink.Panel,Ink.Hover,Ink.Select,Ink.Chip] {
+                let ratio = ui.tokens.contrast_ratio(on_surface(t,ink,under),t.rgb(under))
+                assert ratio >= 4.5
+            }
+        }
+        // Inline code, which stays blue in a link.
+        for ink in [Ink.Text,Ink.Bright,Ink.Blue] { assert ui.tokens.meets_aa(t.rgb(ink),t.rgb(.Chip)) }
+        // Line numbers are muted, on tinted diff rows too.
+        for under in [Ink.Added,Ink.Removed] { assert ui.tokens.meets_aa(t.rgb(.Muted),t.rgb(under)) }
+        for under in [Ink.Select,Ink.Added,Ink.Removed] {
+            assert ui.tokens.meets_aa(t.rgb(.Text),t.rgb(under)) && ui.tokens.meets_aa(t.rgb(.Bright),t.rgb(under))
+        }
+        // The caret and the current search result.
+        assert ui.tokens.meets_aa(t.rgb(.Base),t.rgb(.Accent))
+    }
+}
+
+test "a shortcut is one target with a brighter key" {
+    let s = Scene { cols:36,rows:13 }
+    s.shortcut(2,0," f Comments ",.Comments,.Muted,.Panel)
+    assert s.runs.len() == 2 && s.runs[0].fg == .Muted && s.runs[1].text == "f" && s.runs[1].x == 3
+    assert s.runs[1].fg == .Text && s.runs[1].bg == .Panel
+    assert s.at(2,0).action == .Comments && s.at(13,0).action == .Comments && s.at(14,0).action == .None
+    s.shortcut(2,1," c Comment ",.Comment,.Text,.Panel)
+    assert s.runs[3].text == "c" && s.runs[3].fg == .Bright
+    // A color that means something covers the key as well.
+    let label = " Ctrl-X ↵ Implement "
+    s.shortcut(2,2,label,.Accept,.Green,.Panel)
+    assert s.runs.len() == 5 && s.runs[4].text == label && s.runs[4].fg == .Green
+    s.hover = s.at(2,2)
+    s.shortcut(2,2,label,.Accept,.Green,.Panel)
+    assert s.runs[5].bg == .Hover
+    s.shortcut(2,2,label,.Accept,.Green,.Select)
+    assert s.runs[6].bg == .Select
+    for mono in [true,false] {
+        let over = attributes(s.runs[5],false,mono,true)
+        assert over.bits & terminal.ATTR_ITALIC.bits != 0 && over.bits & terminal.ATTR_REVERSE.bits == 0
+    }
+    assert attributes(s.runs[6],false,true,true).bits & terminal.ATTR_REVERSE.bits != 0
+    s.key_label(32,3,4,"Ctrl-X ↵ Implement",.Muted,.Base)
+    assert s.runs.len() == 8 && s.runs[7].text == "Ctr…"
+}
+
+test "sixteen colors get no chips and no blended text" {
+    let s = Scene { cols:36,rows:13 }
+    s.keycap(0,0,1,"y",.Green,.Panel)
+    assert s.runs[0].bg == .Chip
+    s.theme.flat = true
+    s.keycap(0,1,1,"y",.Green,.Panel)
+    assert s.runs[1].bg == .Panel && s.runs[1].bold
+    s.glow(0,2,4,"wave",.Accent,40)
+    assert foreground(s.runs[2],s.theme,false) == terminal.hex_color(s.theme.rgb(.Accent))
+    s.theme.flat = false
+    assert foreground(s.runs[2],s.theme,false) != terminal.hex_color(s.theme.rgb(.Accent))
+}

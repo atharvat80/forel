@@ -1,0 +1,129 @@
+namespace forel
+
+priv fn snapshot(mut w: desk.Workspace, args: Vec<str>) -> u8 needs { std.os.Libc } {
+    let cols = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 108 } else { 108u64 }
+    let rows = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 26 } else { 26u64 }
+    if cols == 0 || rows == 0 || cols > 1024 || rows > 512 { return 2 }
+    w.a.cols = cols
+    w.a.rows = rows
+    let caps = snapshot_caps(if args.len() > 4 { args[4].clone() } else { "" }) ?? { return 2 }
+    let gallery = snapshot_pictures(mut w,caps)
+    let rt = tui.Runtime.new<u32>(cols.to_u16(),rows.to_u16(),ui.tokens.Theme.Dark,caps,tui.RunConfig {})
+    let sides = desk.Sides {}
+    desk.set_flat(mut w,mut sides,caps.color == .Mono)
+    if args.len() > 3 && !args[3].is_empty() {
+        let events: Vec<terminal.Event> = []
+        rt.step_bytes(args[3],0,mut events)
+        // Each key acts on the frame that the ones before it left.
+        for ev in events {
+            let scene = desk.screen(mut w,mut sides,cols,rows)
+            desk.dispatch(mut w,mut sides,scene,ev,rt.rx)
+        }
+    }
+    let s = desk.screen(mut w,mut sides,cols,rows)
+    paint.render(mut rt,s,0,gallery)
+    std.os.print("${rt.capture_text()}\n${if caps.color == .Mono { snapshot_marks(rt.grid) } else { "" }}") ?? ()
+    0
+}
+// The programs that Forel starts beside itself, and what belongs to Codex.
+priv fn run_other(arg: str,args: Vec<str>) -> Option<u8> needs { std.sys.FsSys, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let code = match arg {
+        "--describe" => describe()
+        "--trace" => trace(args)
+        "--workspace-read" => read_worker(args)
+        "--worktree-worker" => tree_worker(args)
+        "--folder-worker" => folder_worker(args)
+        "--pet-worker" => pet_worker(args)
+        "--bundled-pet-worker" => bundled_worker(args)
+        "--image-worker" => image_worker(args)
+        "--spell-worker" => platform.spell_worker()
+        "--words-worker" => platform.words_worker()
+        _ => if handed_over(arg) { platform.interactive("codex",args) } else { return .None }
+    }
+    .Some(code)
+}
+// What the first conversation starts with.
+priv fn open_launch(mut w: desk.Workspace,launch: Launch) needs { std.sys.FsSys, std.sys.Process, std.os.Libc } {
+    w.a.began = std.sys.cwd() ?? ""
+    desk.open_with(mut w,launch.prompt,launch.images,launch.model,!launch.folder.is_empty())
+    if !launch.open.is_empty() {
+        let wanted = session.Seek { method:"thread/${launch.open}",target:launch.target.clone(),latest:launch.which == .Latest,anywhere:launch.anywhere,
+            // With -C there is nothing left to ask.
+            folder:if launch.folder.is_empty() { w.prefs.value(.ResumeFolder) } else { "Current" } }
+        if launch.which != .List {
+            wanted.here = platform.capture("pwd",["-P"]).trim().clone()
+            w.a.start_method = wanted.method.clone()
+            w.a.seek = move wanted
+        }
+        else { w.resume_on_ready = true; w.fork_on_ready = launch.open == "fork"; w.everywhere_on_ready = launch.anywhere }
+    }
+    if w.a.seek.method.is_empty() { engine.enter_first(mut w.a,w.resume_on_ready) }
+}
+priv fn connect(mut w: desk.Workspace) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let started = try engine.connect()
+    match started {
+        .Ok(c) => { engine.initialize(mut w.a); .Some(move c) }
+        .Err(_) => { w.a.offline = true; session.notice(mut w.a,"Could not start codex app-server. Check PATH and codex login."); .None }
+    }
+}
+// The screen is closed for an editor: on one file, or on the draft.
+priv fn use_editor(mut w: desk.Workspace) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    if w.take_edit() is .Some(.Edit { path,line,col }) {
+        if !platform.edit_here(path,line,col,desk.editor_command(w)) { w.a.hint = "The editor closed with an error" }
+        return
+    }
+    let folder = platform.draft_folder([w.a.codex_home.clone(),codex_home()],desk.open_folders(w,std.sys.temp_dir()))
+    if folder.is_empty() { w.a.hint = "Not opened. Codex could change your draft in every folder there is for it" }
+    else if platform.editor(w.prompt.full(),folder,desk.editor_command(w)) is .Some(t) { if t != w.prompt.full() { w.prompt.set_text(t) } }
+    else { w.a.hint = "Could not open the external editor" }
+}
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.FsSys, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc,
+    std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, FolderSys } {
+    let arg = if args.is_empty() { "" } else { args[0].clone() }
+    if run_other(arg,args) is .Some(code) { return code }
+    let still = arg == "--snapshot"
+    let demo = arg == "--demo" || still
+    let launch = if demo { Launch {} } else { read_launch(args) }
+    if launch.help { std.os.print(USAGE) ?? (); return 0 }
+    if launch.issue.is_empty() { prepare_launch(mut launch) }
+    if !launch.issue.is_empty() { std.os.print("${launch.issue}\n") ?? (); return 2 }
+    let path = platform.places()
+    let custom: Vec<desk.CustomPet> = if still { [] } else { find_pets() }
+    let names: Vec<str> = []
+    for pet in custom { names.push(pet.id.clone()) }
+    let settings = if still { prefs.defaults() } else { read_prefs(path.config,names) }
+    let w = desk.create(move settings,demo)
+    w.term.mac = std.os.macos()
+    if !still { w.term.still = platform.less_motion() }
+    if demo { desk.sample(mut w) } else { open_launch(mut w,launch) }
+    w.home = !demo && w.a.start_method == "thread/start"
+    if still { return snapshot(mut w,args) }
+    let child: Option<std.sys.IoChild> = if !demo { connect(mut w) } else { .None }
+    let status = 0u8
+    let wire = engine.Wire {}
+    let sides = desk.Sides {}
+    let b = Background {}
+    b.album.pets.custom = move custom
+    while !w.a.quit {
+        status = screen(mut w,mut sides,mut child,mut wire,path,mut b)
+        if status != 0 { break }
+        if !w.external { continue }
+        // The editor hides whether the microphone is on.
+        leave_call(mut w,mut b.helper,mut b.call)
+        send_rest(mut child,mut wire)
+        w.external = false
+        use_editor(mut w)
+    }
+    leave_call(mut w,mut b.helper,mut b.call)
+    end_background(move b)
+    send_rest(mut child,mut wire)
+    match child { .Some(c) => engine.close(move c), .None => () }
+    if w.handoff == "login" { return platform.interactive("codex",["login"]) }
+    if w.handoff == "codex" { return platform.interactive("codex",["resume",w.a.thread_id.clone()]) }
+    status
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, FolderSys } {
+        run(std.os.args())
+    }
+}

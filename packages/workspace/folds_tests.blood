@@ -1,0 +1,180 @@
+namespace desk
+
+// A paste of 1257 characters that says which one it is.
+priv fn body(mark: str) -> str { "$mark${"word ".repeat(251)}$mark" }
+const FOLDED: str = "[Pasted text, 1257 characters]"
+
+priv fn sent(b: Bench) -> str { b.w.a.outbox[b.w.a.outbox.len()-1].clone() }
+priv fn says(b: Bench,text: str) -> bool { sent(b).contains("\"text\":${std.json.encode(text)}") }
+
+test "typing the label of a deleted paste does not bring its text back" {
+    let b = idle_bench()
+    b.paste(body("A"))
+    assert b.w.prompt.text() == FOLDED
+    b.tap(terminal.KEY_BACKSPACE)
+    assert b.w.prompt.is_empty()
+    b.write(FOLDED,0)
+    assert b.w.prompt.text() == FOLDED && b.w.prompt.full() == FOLDED
+    b.w.prompt.select_all()
+    assert b.w.prompt.selected() == FOLDED
+    b.w.prompt.unmark()
+    // Its letters are ordinary ones too.
+    b.tap(terminal.KEY_BACKSPACE)
+    assert b.w.prompt.text() == FOLDED[0..FOLDED.len()-1]
+    b.write("]")
+    b.tap(terminal.KEY_ENTER)
+    assert says(b,FOLDED)
+}
+
+test "only the paste itself stands for its text, not a label typed before or after it" {
+    let b = idle_bench()
+    b.write("$FOLDED ",0)
+    b.paste(body("A"))
+    b.write(" $FOLDED",0)
+    assert b.w.prompt.text() == "$FOLDED $FOLDED $FOLDED"
+    assert b.w.prompt.full() == "$FOLDED ${body("A")} $FOLDED"
+    b.tap(terminal.KEY_ENTER)
+    assert says(b,"$FOLDED ${body("A")} $FOLDED")
+}
+
+test "undo and redo keep every paste with its own text" {
+    let b = idle_bench()
+    b.paste(body("A"))
+    b.write(" ")
+    b.paste(body("B"))
+    let both = b.w.prompt.text()
+    let whole = "${body("A")} ${body("B")}"
+    assert b.w.prompt.full() == whole
+    // Take the first one out, and both after that.
+    composer.place(mut b.w.prompt,FOLDED.len())
+    b.tap(terminal.KEY_BACKSPACE)
+    assert b.w.prompt.full() == " ${body("B")}"
+    b.tap('u',CTRL)
+    b.tap('e',CTRL)
+    b.tap('u',CTRL)
+    assert b.w.prompt.is_empty()
+    b.tap('z',CTRL)
+    assert b.w.prompt.full() == " ${body("B")}"
+    b.tap('z',CTRL)
+    assert b.w.prompt.text() == both && b.w.prompt.full() == whole
+    b.tap('y',CTRL)
+    assert b.w.prompt.full() == " ${body("B")}"
+    b.tap('z',CTRL)
+    for _ in 0..4 { b.tap('z',CTRL) }
+    assert b.w.prompt.is_empty()
+    for _ in 0..3 { b.tap('y',CTRL) }
+    assert b.w.prompt.full() == whole
+    b.tap(terminal.KEY_ENTER)
+    assert says(b,whole)
+}
+
+test "two pastes of one size stay apart after the first is deleted" {
+    let b = idle_bench()
+    b.paste(body("A"))
+    b.tap(terminal.KEY_BACKSPACE)
+    b.paste(body("B"))
+    b.write(" ")
+    b.paste(body("C"))
+    let labels = b.w.prompt.text()
+    assert b.w.prompt.full() == "${body("B")} ${body("C")}"
+    composer.place(mut b.w.prompt,0)
+    b.tap(terminal.KEY_DELETE)
+    b.tap(terminal.KEY_DELETE)
+    b.paste(body("D"))
+    assert b.w.prompt.full() == "${body("D")}${body("C")}"
+    for _ in 0..3 { b.tap('z',CTRL) }
+    assert b.w.prompt.text() == labels && b.w.prompt.full() == "${body("B")} ${body("C")}"
+}
+
+test "text around a paste can change without touching it" {
+    let b = idle_bench()
+    b.write("see  now")
+    composer.place(mut b.w.prompt,4)
+    b.paste(body("A"))
+    composer.place(mut b.w.prompt,0)
+    b.write("Please ")
+    b.tap('d',terminal.MOD_ALT)
+    assert b.w.prompt.full() == "Please  ${body("A")} now"
+    b.tap('e',CTRL)
+    b.tap('w',CTRL)
+    b.tap(terminal.KEY_BACKSPACE)
+    // Deleting a word takes the whole label, and one undo returns it.
+    b.tap('w',CTRL)
+    assert b.w.prompt.full() == "Please  "
+    b.tap('z',CTRL)
+    assert b.w.prompt.full() == "Please  ${body("A")}"
+    // Part of a selection takes all of it too.
+    b.w.prompt.anchor = 9
+    b.write("x")
+    assert b.w.prompt.full() == "Please  x"
+}
+
+test "removing a skill keeps the pastes behind it" {
+    let b = idle_bench()
+    b.write("$$one ",0)
+    b.w.a.mentioned.push(session.Choice { label:"one",description:"",value:"/skills/one" })
+    b.paste(body("A"))
+    b.write(" $$one ",0)
+    b.paste(body("B"))
+    let before = b.w.prompt.full()
+    attachment_action(mut b.w,session.Choice { label:"",description:"/skills/one",value:"skill/0" })
+    assert b.w.prompt.full() == " ${body("A")}  ${body("B")}" && b.w.a.mentioned.is_empty()
+    b.tap('z',CTRL)
+    assert b.w.prompt.full() == before && b.w.a.mentioned.len() == 1
+}
+
+test "a queued message comes back for editing with exactly its text" {
+    let b = bench()
+    b.w.prompt.clear()
+    b.write("$FOLDED ",0)
+    b.paste(body("A"))
+    b.tap(terminal.KEY_TAB)
+    let whole = "$FOLDED ${body("A")}"
+    assert b.w.a.queued.len() == 1 && b.w.a.queued[0].text == whole
+    queue_action(mut b.w,0,.QueueEdit)
+    assert b.w.prompt.full() == whole
+    b.w.prompt.clear()
+    b.write(FOLDED,0)
+    assert b.w.prompt.full() == FOLDED
+}
+
+test "a paste that nothing can return to is let go" {
+    let b = idle_bench()
+    b.paste(body("A"))
+    b.tap('z',CTRL)
+    assert b.w.prompt.is_empty() && b.w.prompt.past.pastes.len() == 1
+    b.write("x")
+    assert b.w.prompt.past.pastes.is_empty()
+    b.paste(body("B"))
+    b.tap(terminal.KEY_BACKSPACE)
+    assert b.w.prompt.past.pastes.len() == 1
+    for i in 0..4200 { let _ = b.w.prompt.insert("${i%10}") }
+    assert b.w.prompt.past.pastes.is_empty()
+    b.paste(body("C"))
+    b.w.prompt.clear()
+    assert b.w.prompt.past.pastes.is_empty() && b.w.prompt.folds.is_empty()
+}
+
+test "undo stops where a deleted paste was too large to keep" {
+    let b = idle_bench()
+    let large = "x".repeat(2_200_000)
+    b.write("a ",0)
+    for _ in 0..3 {
+        b.paste(large)
+        b.write(" ",0)
+    }
+    // What is in the text is always kept.
+    assert b.w.prompt.full() == "a $large $large $large "
+    for _ in 0..3 {
+        b.tap(terminal.KEY_BACKSPACE)
+        b.tap(terminal.KEY_BACKSPACE)
+    }
+    let held = 0u64
+    for p in b.w.prompt.past.pastes { held += p.text.len() }
+    assert b.w.prompt.text() == "a " && held <= 4_194_304
+    for _ in 0..20 { b.tap('z',CTRL) }
+    // The one that can still come back is whole. The others stay away.
+    assert b.w.prompt.full() == "a $large" || b.w.prompt.full() == "a $large "
+    for _ in 0..20 { b.tap('y',CTRL) }
+    assert b.w.prompt.full() == "a "
+}

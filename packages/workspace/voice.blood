@@ -1,0 +1,217 @@
+namespace desk
+
+// Holding the key for this long means "while I hold it". A shorter press
+// switches and stays.
+const HOLD: u64 = 350_000_000
+// The last word is still on its way when the key comes up.
+const TAIL: u64 = 250_000_000
+// A terminal that never reports a release repeats the press instead.
+const KEY_GAP: u64 = 600_000_000
+const VOICE_KEY: u32 = terminal.KEY_F1+7
+const TALK_KEY: u32 = terminal.KEY_F1+8
+
+@derive(Copy)
+priv struct Talk {
+    held: bool = false
+    // The key on the keyboard that is down, whatever it is bound to and
+    // whatever modifiers come and go with it.
+    key: u32 = 0
+    // This press opened the microphone, so its end has to close it again.
+    talking: bool = false
+    // The call it was pressed in.
+    serial: u64 = 0
+    down: u64 = 0
+    pressed: u64 = 0
+    // Some key was released once, so this terminal reports it.
+    releases: bool = false
+    mute_at: u64 = 0
+}
+
+priv fn voice_command(mut w: Workspace,arg: str) {
+    let action = std.text.lower(arg)
+    if action == "settings" { voice_settings(mut w) }
+    else if action == "mute" { switch_mute(mut w) }
+    else if action == "stop" || action.is_empty() && session.voice_on(w.a) {
+        if session.voice_on(w.a) { engine.stop_voice(mut w.a); w.talk = Talk { releases:w.talk.releases }; w.a.hint = "Voice stopped" }
+        else { w.a.hint = "Voice is off" }
+    } else {
+        w.talk = Talk { releases:w.talk.releases }
+        engine.start_voice(mut w.a,w.prefs.value(.VoiceStart) == "Muted")
+    }
+}
+priv fn switch_mute(mut w: Workspace) {
+    w.talk.mute_at = 0
+    // Whatever is held no longer decides what its release does.
+    w.talk.held = false
+    if !session.voice_on(w.a) { w.a.hint = "Voice is off    ${with_key(key_for(w,"chat.toggle_voice"),"Start")}"; return }
+    set_mute(mut w,!w.a.voice.muted)
+}
+priv fn set_mute(mut w: Workspace,muted: bool) {
+    w.a.voice.muted = muted
+    if muted { w.a.voice.mic = 0; w.a.voice.mic_peak = 0; w.a.voice.hearing = false }
+}
+
+// F8 and F9 work from every part of the window, because a microphone that is
+// on has to be easy to turn off. Returns whether the event is used up.
+priv fn voice_key(mut w: Workspace,mut d: Sides,ev: terminal.Event,now: u64) -> bool {
+    if ev is .Focus { gained } {
+        if !gained { drop_talk(mut w) }
+        return false
+    }
+    // The terminal says whether it is going to report releases.
+    if ev is .KittyFlags { flags } { if (flags & 2) != 0 { w.talk.releases = true }; return false }
+    let terminal.Event.Key { code,mods,kind,.. } = ev else { return false }
+    if kind == terminal.KEY_RELEASE { w.talk.releases = true }
+    if code != VOICE_KEY && code != TALK_KEY || mods != 0 { return false }
+    if code == VOICE_KEY { if kind == terminal.KEY_PRESS { voice_press(mut w,mut d) } }
+    else if kind == terminal.KEY_RELEASE { release_talk(mut w,now) }
+    else if kind == terminal.KEY_PRESS { talk_press(mut w,now) }
+    true
+}
+priv fn voice_press(mut w: Workspace,mut d: Sides) {
+    let side = d.focused && available(d)
+    if !session.voice_on(w.a) {
+        if side { d.chats[d.current].a.hint = "Voice works in the main conversation"; return }
+        if overlay(w) && !beside(w) { return }
+    }
+    w.a.hint = ""
+    execute(mut w,"voice")
+}
+priv fn talk_press(mut w: Workspace,now: u64) {
+    let repeated = !w.talk.releases && w.talk.pressed != 0 && now < w.talk.pressed+KEY_GAP
+    w.talk.pressed = now
+    if repeated { return }
+    w.a.hint = ""
+    // The microphone is only still on for the last word, so this talks again.
+    if w.talk.mute_at != 0 { w.a.voice.muted = true }
+    switch_mute(mut w)
+    w.talk.held = session.voice_on(w.a)
+    w.talk.talking = !w.a.voice.muted
+    w.talk.serial = w.a.voice.serial
+    w.talk.down = now
+}
+priv fn holding(w: Workspace) -> bool { w.talk.held && w.talk.releases }
+// Back to how it was before a long press.
+priv fn release_talk(mut w: Workspace,now: u64) {
+    if !w.talk.held { return }
+    w.talk.held = false
+    if !session.voice_on(w.a) || now < w.talk.down+HOLD { return }
+    if w.talk.talking { w.talk.mute_at = now+TAIL }
+    // A key held since an earlier call must not open the microphone in this one.
+    else if w.talk.serial == w.a.voice.serial { set_mute(mut w,false) }
+}
+// Another window has the keyboard now and gets the release. That can only close
+// the microphone. Without releases there was no hold, only a switch.
+priv fn drop_talk(mut w: Workspace) {
+    if !holding(w) { return }
+    w.talk.held = false
+    if w.talk.talking && session.voice_on(w.a) { set_mute(mut w,true) }
+}
+pub fn tick_voice(mut w: Workspace,now: u64) -> bool {
+    if w.talk.mute_at == 0 || now < w.talk.mute_at { return false }
+    w.talk.mute_at = 0
+    if session.voice_on(w.a) { set_mute(mut w,true) }
+    true
+}
+
+priv fn voice_words(w: Workspace,cols: u64) -> str {
+    let v = w.a.voice
+    if !session.voice_on(w.a) { "Ending voice…" } else if v.muted && v.open { "Muting…" } else if v.stage == .Starting { "Connecting voice…" }
+    else if v.speaking { "Codex is talking" } else if v.muted { "Muted" }
+    else if holding(w) && cols >= 60 { "Listening while you hold ${key_for(w,"chat.toggle_voice_mute")}" } else { "Listening" }
+}
+// Stop and Mute at the right, as far as they fit after `at`. Moves the edge left.
+priv fn voice_buttons(mut s: paint.Scene,w: Workspace,at: u64,mut edge: u64,y: u64,hold: bool) {
+    let talk = key_for(w,"chat.toggle_voice_mute")
+    let unmute = with_key(talk,"Unmute")
+    let mute = if !w.a.voice.muted { with_key(talk,"Mute") } else if hold && w.talk.releases && !talk.is_empty() { "$unmute, or hold to talk" } else { unmute.clone() }
+    let ends = with_key(key_for(w,"chat.toggle_voice"),"Stop")
+    if at+paint.width(mute)+3+paint.width(ends) <= edge { right_button(mut s,mut edge,y,ends,.VoiceStop,.Muted,3) }
+    if at+paint.width(mute) <= edge { right_button(mut s,mut edge,y,mute,.VoiceMute,.Muted,3+paint.sub(paint.width(unmute),paint.width(mute))) }
+}
+// What the voice is doing, how loud it is, and the two keys that matter.
+priv fn voice_line(mut s: paint.Scene,w: Workspace,x: u64,y: u64,cols: u64,band: bool) {
+    let v = w.a.voice
+    let colors = w.prefs.on(.Colors)
+    // Until the helper says it let go, the microphone counts as open.
+    let open = v.open || v.stage == .Live && !v.muted
+    s.put(x,y,1,if open { "●" } else { "◌" },if open && colors { .Error } else if open { .Text } else { .Muted },.Base,open)
+    let text = voice_words(w,cols)
+    let at = x+2
+    s.put(at,y,paint.sub(cols,at+2),text,.Text)
+    // The wave keeps its place while the words before it change.
+    at += paint.max(paint.width(text),if cols >= 60 { 17 } else { 0 })+2
+    let edge = cols-2
+    if session.voice_on(w.a) { voice_buttons(mut s,w,at,mut edge,y,cols >= 72 && (band || w.wave.count == 0)) }
+    if band || edge < at+5 { return }
+    if w.wave.count > 0 { draw_wave(mut s,w,at,y,paint.min(48,edge-at),1); return }
+    if v.stage != .Live { return }
+    let bars = ["▁","▃","▄","▆","█"]
+    let level = if v.speaking { v.speaker } else { v.mic }
+    for i in 0..bars.len() { s.put(at+i,y,1,bars[i],if i < level { if colors { .Accent } else { .Text } } else { .Edge }) }
+}
+
+// Where the composer is out of sight, the footer says that the microphone is on.
+priv fn voice_label(w: Workspace) -> str {
+    let v = w.a.voice
+    if !session.voice_on(w.a) && !v.open || w.a.focus == .Chat && !w.feedback.open { return "" }
+    if !session.voice_on(w.a) { "● Ending…" } else if v.muted && v.open { "● Muting…" } else if v.stage == .Starting { "Voice…" } else if v.muted { "◌ Muted" } else { "● Voice on" }
+}
+
+const SYSTEM_DEVICE: str = "Default"
+priv fn voice_settings(mut w: Workspace) {
+    engine.load_summary(mut w.a)
+    engine.read_voices(mut w.a)
+    open(mut w,SETTINGS_MENU,prefs.choices(w.prefs))
+    let tabs = groups()
+    for i in 0..tabs.len() { if tabs[i] == "Input" { category(mut w,i) } }
+    for j in 0..w.order.len() { if w.prefs.rows[w.order[j]].key == .Voice { w.selected = j } }
+    reveal(mut w)
+}
+
+priv fn voice_menu(menu: str) -> bool { menu == VOICE_MENU || menu == MICROPHONE_MENU || menu == SPEAKER_MENU }
+priv fn open_voice_menu(mut w: Workspace,name: str) {
+    if !w.a.ready || w.a.demo { w.a.hint = "Requires a live Codex connection"; return }
+    open(mut w,name,[])
+    if name == VOICE_MENU { w.a.voice.voices.clear(); engine.read_voices(mut w.a) }
+    else { w.a.voice.listed = false; w.a.voice.want_devices = true }
+    w.a.voice.issue = ""
+}
+// The names arrive after the menu is open.
+priv fn fill_voice_menu(mut w: Workspace) {
+    w.a.voice.updated = false
+    w.prefs.show(.Voice,voice_name(w))
+    if w.menu == SETTINGS_MENU { w.items = prefs.choices(w.prefs); refilter(mut w); return }
+    if !voice_menu(w.menu) { return }
+    let list: Vec<session.Choice> = []
+    if w.menu == VOICE_MENU { list = w.a.voice.voices.clone() }
+    else if w.a.voice.listed {
+        let key: prefs.Key = if w.menu == SPEAKER_MENU { .Speaker } else { .Microphone }
+        let chosen = w.prefs.value(key)
+        list.push(session.Choice { label:SYSTEM_DEVICE,description:"The one your system uses",value:SYSTEM_DEVICE,current:chosen == SYSTEM_DEVICE })
+        for name in if key == .Speaker { w.a.voice.outputs.clone() } else { w.a.voice.inputs.clone() } {
+            list.push(session.Choice { label:name.clone(),description:"",value:name.clone(),current:name == chosen })
+        }
+    }
+    w.items = move list
+    refilter(mut w)
+    for j in 0..w.order.len() { if w.items[w.order[j]].current { w.selected = j } }
+    reveal(mut w)
+}
+priv fn voice_name(w: Workspace) -> str {
+    for one in w.a.voice.voices { if one.value == w.a.voice.voice { return one.label.clone() } }
+    w.a.voice.voice.clone()
+}
+priv fn choose_voice(mut w: Workspace,item: session.Choice) {
+    let menu = w.menu.clone()
+    leave_picker(mut w)
+    if menu == VOICE_MENU { engine.pick_voice(mut w.a,item.value); return }
+    w.prefs.set(if menu == SPEAKER_MENU { .Speaker } else { .Microphone },item.value)
+    if session.voice_on(w.a) { w.a.hint = "Your next voice conversation uses it" }
+    if w.menu == SETTINGS_MENU { w.items = prefs.choices(w.prefs); refilter(mut w) }
+}
+// Null lets the system choose, also when it changes its mind later.
+pub fn voice_device(w: Workspace,key: prefs.Key) -> str {
+    let name = w.prefs.value(key)
+    if name.is_empty() || name == SYSTEM_DEVICE { "null" } else { std.json.encode(name) }
+}

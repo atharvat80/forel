@@ -1,0 +1,101 @@
+namespace desk
+
+test "each activity row is one line with one keyboard stop and one hit" {
+    let w = create(prefs.defaults(),false)
+    w.a.activity = .Detailed
+    w.a.entries.push(session.Entry { role:.Tool,title:"check",status:.Failed })
+    w.a.entries.push(session.Entry { role:.Progress,title:"Progress",text:"Check the build",fold:-1 })
+    w.a.entries.push(session.Entry { role:.Changes,title:"Changes",text:"+ updated" })
+    for density in ["Comfortable","Spacious","Compact"] {
+        for height in [15u64,20,32] {
+            let metrics = paint.metrics(density,height)
+            let gap = metrics.gap+metrics.air
+            let layout = transcript.Layout { collapsed:true,times:false,metrics }
+            for width in [32u64,78] {
+                transcript.refresh(mut w.history,w.a,width,layout,mut w.diagrams)
+                let rows = w.history.rows
+                assert rows.len() == 3+2*gap
+                let stops = 0u64
+                for r in rows {
+                    if r.spacer { assert r.action == .None; continue }
+                    assert r.anchor == stops && r.offset == 0 && r.indent == (if stops == 0 { 2*paint.GUTTER } else { paint.GUTTER }) && !r.mark.is_empty()
+                    stops += 1
+                }
+                assert stops == 3
+                let s = paint.Scene { cols:width,rows:height }
+                paint.list(mut s,rows,0,0,0,width,height,.Base)
+                assert s.hits.len() == 3
+                for hit in s.hits { assert hit.h == 1 }
+                assert s.at(1,0).action == .Fold && s.at(1,1+gap).action == .Fold && s.at(1,1+gap).index == 1
+                assert s.at(1,2+2*gap).action == .Changes
+                for run in s.runs { if run.text.contains(paint.FAILED) { assert run.fg == .Error } }
+            }
+        }
+    }
+}
+
+test "diff controls appear only while a change is pointed at or selected" {
+    let rows: Vec<paint.Row> = [paint.Row { action:.Changes,index:4,indent:2 }]
+    rows[0].add("Changed 2 files")
+    let idle = paint.Scene { cols:60,rows:4 }
+    paint.list(mut idle,rows,0,0,1,58,1,.Base)
+    assert !has(idle,"View diff") && idle.at(56,1).action == .Changes
+    let hot = paint.Scene { cols:60,rows:4,hover:paint.Hit { action:.Changes,index:4,y:1,row:1 } }
+    paint.list(mut hot,rows,0,0,1,58,1,.Base)
+    assert has(hot,"View diff") && has(hot,"Comment") && hot.at(56,1).action == .NoteDiff
+    let picked = paint.Scene { cols:60,rows:4 }
+    paint.list(mut picked,rows,0,0,1,58,1,.Base,"",1)
+    assert has(picked,"Comment")
+}
+
+test "every density keeps one-row chrome and leaves room to read at 80 by 24" {
+    for symbol in [paint.DONE,paint.FAILED,paint.PENDING,paint.RUNNING,paint.IDLE,paint.BULLET,paint.FOCUS,paint.CLEAR,paint.SEARCH,paint.LEAF,paint.disclosure(true),paint.disclosure(false)] {
+        assert paint.width(symbol) == 1
+    }
+    for density in ["Compact","Comfortable","Spacious"] {
+        let w = fixture()
+        w.prefs.set(.Density,density)
+        for height in [19u64,20,24] {
+            let s = frame(mut w,80,height)
+            assert s.header_height == 1
+            if height == 24 { assert w.chat_height >= (if density == "Compact" { 19u64 } else { 17u64 }) }
+            let facts: Vec<paint.Action> = [.Model,.Effort,.Usage]
+            for action in facts { assert picker_hit(s,0,action).h == 1 && picker_hit(s,0,action).y == height-1 }
+        }
+    }
+}
+
+test "the current thread is marked, focus covers one item and an agent opens its transcript" {
+    for density in ["Compact","Comfortable","Spacious"] {
+        let w = fixture()
+        let d = Sides {}
+        w.prefs.set(.Theme,"Midnight")
+        w.prefs.set(.Density,density)
+        let s = windows(mut w,mut d,160,40)
+        assert has(s,"Fix reconnect")
+        let at = for j in 0..d.panes.left.lines.len() { if d.panes.left.lines[j].current { break j } } else { 0u64 }
+        assert at > 0 && item_at(d.panes.left,at) == at
+        let y = s.header_height+1+at
+        let _ = panel_mouse(mut w,mut d,s,terminal.MOUSE_MOVE,0,8,y)
+        assert d.panes.left.hover == at+1
+        let _ = panel_mouse(mut w,mut d,s,terminal.MOUSE_PRESS,0,8,y)
+        assert has(windows(mut w,mut d,160,40),"Thread actions") && w.menu == THREAD_MENU
+        dismiss(mut w)
+        d.panes.focus = "left"
+        let focus = windows(mut w,mut d,160,40)
+        assert d.panes.left.cursor == at
+        let covered = 0u64
+        for r in focus.runs { if r.x == 0 && r.bg == .Select && r.text.is_empty() { covered += 1 } }
+        // Only the title, on both of its rows. What it is doing stands above the composer.
+        assert covered == 2 && d.panes.left.lines[at+1].continuation && !d.panes.left.lines[at+2].continuation
+        let nova = for j in 0..d.panes.right.lines.len() { if d.panes.right.lines[j].value == "nova" { break j } } else { 0u64 }
+        assert nova > 0
+        let _ = panel_mouse(mut w,mut d,focus,terminal.MOUSE_PRESS,0,140,s.header_height+1+nova)
+        assert w.a.info.selected == "nova" && d.panes.reader && d.panes.focus.is_empty()
+        let work = windows(mut w,mut d,160,40)
+        assert has(work,"‹ Main") && has(work,"Test duplicate events") && d.panes.right.title == "Nova"
+        // One Esc is enough. The tree was never opened.
+        dispatch_key(mut w,mut d,work,terminal.KEY_ESCAPE)
+        assert !d.panes.reader && !w.team.open && has(windows(mut w,mut d,160,40),"Ask Codex")
+    }
+}

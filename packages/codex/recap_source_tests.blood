@@ -1,0 +1,50 @@
+namespace engine
+
+// Only what Codex has already seen may go into the request for a recap.
+priv fn planned() -> session.App {
+    let a = talked(1)
+    a.entries.push(session.Entry { role:.User,text:"Plan it",turn:"p" })
+    a.entries.push(session.Entry { role:.Plan,key:"plan/p/x",turn:"p",status:.Completed,text:"ORIGINAL plan",original:"ORIGINAL plan" })
+    a
+}
+priv fn recap_payload(mut a: session.App,auto: bool) -> str {
+    recap(mut a,auto)
+    answer(mut a,"{\"config\":{}}")
+    answer(mut a,"{\"thread\":{\"id\":\"temp\",\"ephemeral\":true},\"modelProvider\":\"local\",\"sandbox\":{\"type\":\"readOnly\"}}")
+    let sent = a.outbox[a.outbox.len()-1].clone()
+    assert sent.contains("turn/start") && sent.contains("Write a brief catch-up")
+    cancel_recap(mut a)
+    sent
+}
+
+test "a recap leaves out local plan edits until they are submitted" {
+    let a = planned()
+    session.revise(mut a,3,"SECRET edit")
+    for auto in [false,true] {
+        let sent = recap_payload(mut a,auto)
+        assert !sent.contains("SECRET") && sent.contains("ORIGINAL plan") && sent.contains("Request 0")
+    }
+    a.pending_plan = "plan/p/x"
+    a.pending_text = "SECRET edit"
+    assert !recap_payload(mut a,false).contains("SECRET")
+    session.accept_plan(mut a,"q")
+    let sent = recap_payload(mut a,false)
+    assert sent.contains("SECRET edit") && !sent.contains("ORIGINAL plan")
+}
+
+test "a recap leaves out messages that Codex refused or never confirmed" {
+    let a = planned()
+    begin_turn(mut a,"SECRET prompt",.Code)
+    a.busy = false
+    assert !recap_payload(mut a,true).contains("SECRET")
+    a.busy = true
+    receive(mut a,"{\"id\":${a.start_id},\"error\":{\"message\":\"Rejected\"}}")
+    assert a.entries[4].text == "SECRET prompt"
+    for auto in [false,true] { assert !recap_payload(mut a,auto).contains("SECRET") }
+    for status in [session.Status.Sending,session.Status.Accepted,session.Status.Unconfirmed] {
+        a.entries.push(session.Entry { role:.User,steered:true,turn:"p",text:"SECRET steer",status:status.clone() })
+        assert !recap_payload(mut a,false).contains("SECRET")
+    }
+    a.entries[a.entries.len()-1].status = .None
+    assert recap_payload(mut a,false).contains("SECRET steer")
+}

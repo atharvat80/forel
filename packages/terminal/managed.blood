@@ -1,0 +1,200 @@
+namespace platform
+
+// Git worktrees in the pool that stock Codex and the desktop app use, laid out
+// and labelled as they do it: POOL/ab12/NAME, with the owning thread recorded
+// beside the worktree's own Git data. Each can use what another one made.
+
+@derive(std.Json)
+pub struct Tree { root: str = "", cwd: str = "", owner: str = "" }
+@derive(std.Json)
+// `record` is the file for the owner of a new worktree.
+pub struct TreeReply { issue: str = "", root: str = "", cwd: str = "", record: str = "", trees: Vec<Tree> = [] }
+
+priv struct Ran { ok: bool = false, out: str = "", issue: str = "" }
+const OWNER: str = "codex-thread.json"
+
+// Runs Git on the repository at `cwd` only, without its hooks and monitors.
+// `files` is for commands that write files: the repository's filters are
+// programs too, so none of them runs.
+priv fn git_run(cwd: str,args: Vec<str>,files: bool = false) -> Ran needs { std.sys.Process } {
+    let cmd = std.sys.command("env")
+    for name in ["GIT_ALTERNATE_OBJECT_DIRECTORIES","GIT_CEILING_DIRECTORIES","GIT_CONFIG","GIT_CONFIG_PARAMETERS","GIT_OBJECT_DIRECTORY",
+        "GIT_DIR","GIT_WORK_TREE","GIT_IMPLICIT_WORK_TREE","GIT_GRAFT_FILE","GIT_INDEX_FILE","GIT_NO_REPLACE_OBJECTS","GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX","GIT_SHALLOW_FILE","GIT_COMMON_DIR"] { cmd.args.push("-u"); cmd.args.push(name.clone()) }
+    let set: Vec<(str,str)> = []
+    if files {
+        let found = git_run(cwd,["config","--null","--name-only","--get-regexp","^filter\\."])
+        if !found.ok && !found.issue.is_empty() { return found }
+        for key in found.out.split("\u{0}") {
+            let dot = key.rfind(".") ?? { continue }
+            let last = key[dot+1..].clone()
+            if last == "clean" || last == "smudge" || last == "process" { set.push((key.clone(),"")) }
+            else if last == "required" { set.push((key.clone(),"false")) }
+        }
+    }
+    // Passed this way because a filter's name may hold any character.
+    cmd.args.push("GIT_CONFIG_COUNT=${set.len()}")
+    for i in 0..set.len() { cmd.args.push("GIT_CONFIG_KEY_$i=${set[i].0}"); cmd.args.push("GIT_CONFIG_VALUE_$i=${set[i].1}") }
+    for word in ["GIT_LFS_SKIP_SMUDGE=1","GIT_TERMINAL_PROMPT=0","git","-c","safe.bareRepository=explicit","-c","core.hooksPath=/dev/null",
+        "-c","core.fsmonitor=","-c","attr.tree=","-c","core.attributesFile="] { cmd.args.push(word.clone()) }
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = 600_000_000_000
+    let result = std.sys.Process.run_status(cmd) ?? { return Ran { issue:"Git could not be started, or took too long" } }
+    if result.status is .Code { code } { if code == 0 { return Ran { ok:true,out:result.stdout.clone() } } }
+    let why = result.stderr.trim().clone()
+    let line = why.find("\n") ?? why.len()
+    Ran { issue:why[..line].clone() }
+}
+// A path that Git prints, without links in it.
+priv fn git_folder(cwd: str,args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    let found = git_run(cwd,args)
+    if !found.ok { return "" }
+    let path = first_line(found.out)
+    if path.is_empty() { return "" }
+    std.sys.Fs.resolve(if path.starts_with("/") { path.clone() } else { "$cwd/$path" }) ?? ""
+}
+priv fn inside(path: str,folder: str) -> bool { path == folder || path.starts_with("$folder/") }
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? { return false }
+    info.kind == .Dir
+}
+// The part of `cwd` below the top of its repository, as "/sub/folder".
+priv fn below(cwd: str,top: str) -> str { if cwd == top { "" } else { cwd[top.len()..].clone() } }
+priv fn usable(root: str,cwd: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(root) ?? { return false }
+    let there = std.sys.Fs.resolve(cwd) ?? { return false }
+    is_folder(there) && inside(there,real)
+}
+
+// An empty folder with a name nobody has. Two programs cannot get the same one.
+priv fn bucket(pool: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let digits = "0123456789abcdef"
+    let from = std.sys.Clock.now()/1000
+    for i in 0..65536 {
+        let n = (from+i*7919)%65536
+        let name = ""
+        for shift in [4096u64,256,16,1] { let d = n/shift%16; name.push(digits[d..d+1]) }
+        let made = try std.sys.Fs.create_dir_mode("$pool/$name",493)
+        if made is .Ok(_) { return "$pool/$name" }
+        if !(std.sys.Fs.exists("$pool/$name") ?? false) { return "" }
+    }
+    ""
+}
+priv fn undo(top: str,root: str) needs { std.sys.Process, std.sys.Fs } {
+    let _ = git_run(top,["worktree","remove","--force",root.clone()],true)
+    let _ = erase(parent_of(root))
+}
+priv fn parent_of(path: str) -> str { path[..path.rfind("/") ?? 0].clone() }
+
+// A new checkout of what is committed in the repository of `folder`.
+pub fn create_tree(folder: str,pool: str) -> TreeReply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let cwd = std.sys.Fs.resolve(folder) ?? { return TreeReply { issue:"This folder cannot be opened" } }
+    let top = git_folder(cwd,["rev-parse","--show-toplevel"])
+    if top.is_empty() || !inside(cwd,top) || top == "/" { return TreeReply { issue:"This folder is not in a Git repository" } }
+    let head = git_run(top,["rev-parse","--verify","--end-of-options","HEAD^{commit}"])
+    if !head.ok { return TreeReply { issue:"This repository has no commit to start from" } }
+    let sha = first_line(head.out)
+    let ready = try std.sys.Fs.make_dir_all(pool)
+    if ready is .Err(_) { return TreeReply { issue:"Could not create the folder $pool" } }
+    // Keeps Spotlight out of all these copies, as Codex does.
+    if std.os.macos() && !(std.sys.Fs.exists("$pool/.metadata_never_index") ?? true) { let _ = write_new("$pool/.metadata_never_index","") }
+    let place = bucket(std.sys.Fs.resolve(pool) ?? pool.clone())
+    if place.is_empty() { return TreeReply { issue:"Could not create a folder in $pool" } }
+    let root = "$place${top[top.rfind("/") ?? 0..]}"
+    let added = git_run(top,["worktree","add","--detach","--no-checkout",root.clone(),sha.clone()],true)
+    if !added.ok {
+        let _ = erase(place)
+        return TreeReply { issue:"Git did not create the worktree. ${added.issue}" }
+    }
+    // Only the new checkout gets a setting. The repository keeps its own.
+    let config = git_folder(root,["rev-parse","--path-format=absolute","--git-path","config.worktree"])
+    let pinned = if config.is_empty() { Ran {} } else { git_run(root,["config","--file",config,"core.worktree",root.clone()]) }
+    let filled = if pinned.ok { git_run(root,["--work-tree=.","reset","--hard","--no-recurse-submodules",sha],true) } else { pinned.clone() }
+    if !filled.ok {
+        undo(top,root)
+        return TreeReply { issue:"Git could not write the files of the worktree. ${filled.issue}" }
+    }
+    let there = "$root${below(cwd,top)}"
+    if !usable(root,there) {
+        undo(top,root)
+        return TreeReply { issue:"This folder is not committed yet, so a worktree would not have it" }
+    }
+    TreeReply { root:root.clone(),cwd:there,record:owner_file(root) }
+}
+
+// Whether POOL/ab12/NAME is where this worktree stands.
+priv fn in_pool(pool: str,root: str) -> bool {
+    if pool.is_empty() || !root.starts_with("$pool/") { return false }
+    let parts: Vec<str> = []
+    let rest = root[pool.len()+1..].clone()
+    for part in rest.split("/") { parts.push(part.clone()) }
+    if parts.len() != 2 || parts[0].len() != 4 || parts[1].is_empty() { return false }
+    for i in 0..4 { if !std.text.is_ascii_hexdigit(parts[0].byte(i)) { return false } }
+    true
+}
+priv fn owner_file(root: str) -> str needs { std.sys.Process, std.sys.Fs } { git_folder(root,["rev-parse","--git-path",OWNER.clone()]) }
+@derive(std.Json)
+priv struct Owner { version: u64 = 0, ownerThreadId: str = "" }
+priv fn owner_in(file: str) -> str needs { std.sys.Fs } {
+    let text = read(file)
+    if text.is_empty() { return "" }
+    let found = try std.json.decode<Owner>(text)
+    if found is .Ok(owner) { if owner.version == 1 { return owner.ownerThreadId.clone() } }
+    ""
+}
+
+// The managed worktrees of the repository that `folder` belongs to.
+pub fn list_trees(folder: str,pool: str) -> TreeReply needs { std.sys.Process, std.sys.Fs } {
+    let cwd = std.sys.Fs.resolve(folder) ?? { return TreeReply { issue:"This folder cannot be opened" } }
+    let top = git_folder(cwd,["rev-parse","--show-toplevel"])
+    if top.is_empty() || !inside(cwd,top) { return TreeReply { issue:"This folder is not in a Git repository" } }
+    let shared = git_folder(top,["rev-parse","--git-common-dir"])
+    let home = std.sys.Fs.resolve(pool) ?? pool.clone()
+    let found = git_run(top,["worktree","list","--porcelain","-z"])
+    if !found.ok || shared.is_empty() { return TreeReply { issue:"Could not list the worktrees. ${found.issue}" } }
+    let reply = TreeReply {}
+    for line in found.out.split("\u{0}") {
+        if !line.starts_with("worktree ") { continue }
+        let root = line[9..].clone()
+        let real = std.sys.Fs.resolve(root) ?? { continue }
+        if !is_folder(root) || !is_folder(parent_of(root)) || !in_pool(home,real) { continue }
+        // Something else may stand where a forgotten worktree was.
+        if git_folder(real,["rev-parse","--show-toplevel"]) != real || git_folder(real,["rev-parse","--git-common-dir"]) != shared { continue }
+        let data = git_folder(real,["rev-parse","--git-dir"])
+        if data == shared || (std.sys.Fs.resolve(first_line(read("$data/gitdir"))) ?? "") != "$real/.git" { continue }
+        let there = "$root${below(cwd,top)}"
+        reply.trees.push(Tree { root:root.clone(),cwd:if usable(real,there) { there.clone() } else { root.clone() },owner:owner_in(owner_file(real)) })
+    }
+    reply
+}
+
+// Git refuses if anything is changed or new. It says nothing about ignored
+// files, and those can be the only copy of something, so look for them first.
+// `used` are the folders of the other open conversations.
+pub fn remove_tree(folder: str,pool: str,root: str,used: Vec<str>) -> TreeReply needs { std.sys.Process, std.sys.Fs } {
+    let list = list_trees(folder,pool)
+    if !list.issue.is_empty() { return list }
+    let known = for tree in list.trees { if tree.root == root { break true } } else { false }
+    if !known { return TreeReply { issue:"This is no longer a managed worktree of this repository" } }
+    let real = std.sys.Fs.resolve(root) ?? { return TreeReply { issue:"This worktree cannot be opened" } }
+    if inside(std.sys.Fs.resolve(folder) ?? "",real) { return TreeReply { issue:"You are in this worktree. Go to another folder first" } }
+    for path in used { if inside(std.sys.Fs.resolve(path) ?? "",real) { return TreeReply { issue:"Another open conversation works there. Close it first" } } }
+    let ignored = git_run(root,["ls-files","--others","--ignored","--exclude-standard","-z"],true)
+    if !ignored.ok { return TreeReply { issue:"Could not look for ignored files. ${ignored.issue}" } }
+    if !ignored.out.is_empty() { return TreeReply { issue:"It has ignored files, such as ${ignored.out[..ignored.out.find("\u{0}") ?? 0]}. Remove them first" } }
+    let top = git_folder(folder,["rev-parse","--show-toplevel"])
+    let gone = git_run(top,["worktree","remove",root.clone()],true)
+    if !gone.ok { return TreeReply { issue:gone.issue.clone() } }
+    let _ = erase(parent_of(root))
+    TreeReply { root:root.clone() }
+}
+
+// Records whose worktree this is. Never takes one away from another thread.
+// The caller waits for this, so it gets the file from `create_tree` and Git
+// isn't asked again.
+pub fn own_tree(file: str,thread: str) -> bool needs { std.sys.Fs } {
+    if file.is_empty() || thread.is_empty() { return false }
+    if write_new(file,"{\"version\":1,\"ownerThreadId\":${std.json.encode(thread)}}") == .Done { return true }
+    owner_in(file) == thread
+}

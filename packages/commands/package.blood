@@ -1,0 +1,8 @@
+Package {
+    caps: [.Env]
+    name: "commands"
+    deps: [
+        Dep { name: "session" }
+        Dep { name: "tui", caps: [.Env], allow_ffi: true }
+    ]
+}

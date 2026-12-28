@@ -1,0 +1,145 @@
+namespace forel
+
+// The small programs that work beside the screen. Nothing here waits for one.
+priv fn take_child(move child: Option<std.sys.IoChild>) -> Option<std.sys.IoChild> { child }
+priv fn stop_child(mut child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match take_child(move child) { .Some(c) => std.sys.IoChild.abort(move c), .None => () }
+    child = .None
+}
+// Lets it finish what it was told first.
+priv fn close_child(mut child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match take_child(move child) { .Some(c) => engine.close(move c), .None => () }
+    child = .None
+}
+// Puts back a child that was taken out to work with.
+priv fn hold(mut child: Option<std.sys.IoChild>,move c: std.sys.IoChild) needs { std.sys.Process } {
+    match take_child(move child) { .Some(old) => std.sys.IoChild.abort(move old), .None => () }
+    child = .Some(move c)
+}
+// Takes the place of any child before it. False when it could not start.
+priv fn start_child(mut child: Option<std.sys.IoChild>,cmd: std.sys.Command,input: bool) -> bool needs { std.sys.Process } {
+    match take_child(move child) { .Some(c) => std.sys.IoChild.abort(move c), .None => () }
+    let started = try std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin:if input { .Pipe } else { .Null },stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true })
+    match started {
+        .Ok(c) => { child = .Some(move c); true }
+        .Err(_) => { child = .None; false }
+    }
+}
+// Forel itself, run for one of the tasks in run_other.
+priv fn worker(args: Vec<str>) -> std.sys.Command needs { std.os.Libc } {
+    let cmd = std.sys.command(std.os.self_path() ?? "")
+    cmd.args = args.clone()
+    cmd
+}
+
+// Hands over as much input as fits, and closes it after the last byte. False
+// means the child is gone.
+priv fn feed(mut c: std.sys.IoChild,input: std.bytes.Bytes,mut sent: u64) -> bool needs { std.sys.Process } {
+    let bytes = input.view_of()
+    while sent < bytes.len {
+        let n: u64 = try { c.write_some(bytes[sent..paint.min(bytes.len,sent+65536)])? } catch {
+            e => { if !(e.kind is std.sys.IoKind.WouldBlock) { return false }; 0u64 }
+        }
+        if n == 0 { break }
+        sent += n
+        if sent == bytes.len { c.close_stdin() }
+    }
+    true
+}
+
+// How much to take from a child: in all, and in one go so input never stalls.
+@derive(Copy)
+priv struct Room { all: u64 = 0xffff_ffff_ffff_ffff, tick: u64 = 1 }
+@derive(Copy, std.Eq)
+priv enum Heard { More, Done, Failed }
+priv fn hear(mut c: std.sys.IoChild,mut into: std.bytes.Bytes,room: Room) -> Heard {
+    let from = into.len()
+    while into.len() < from+room.tick {
+        let n: u64 = try { c.read_stdout_within(mut into,0)? } catch {
+            e => { return if e.kind is std.sys.IoKind.TimedOut { .More } else { .Failed } }
+        }
+        if n == 0 { return .Done }
+        if into.len() > room.all { return .Failed }
+    }
+    .More
+}
+
+// One run of a program that is given its input, writes an answer and ends. It
+// owns the program for as long as that takes. Who asked, and what for, stays
+// with the caller.
+linear struct Job {
+    child: Option<std.sys.IoChild> = .None
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    room: Room = Room {}
+    // When it started, and how long it may take. Zero is as long as it needs.
+    started: u64 = 0
+    limit: u64 = 0
+}
+// How a look at a job went. Done carries everything the program wrote.
+enum Turn { Running, Done(str), Failed, Late }
+// What there is to read once it is over. Nothing when it failed or was late.
+fn Turn.text(move t: Turn) -> Option<str> {
+    match t { .Running => .None, .Done(text) => .Some(text), .Failed | .Late => .Some("") }
+}
+
+fn Job.running(j: Job) -> bool { j.child is .Some(_) }
+// Takes the place of any run before it. A program with input gets all of it
+// and then its end, which comes at once when the input is empty. Without, it
+// has nothing to read. False when it could not start.
+fn Job.start(mut j: Job,cmd: std.sys.Command,move input: Option<std.bytes.Bytes>,room: Room,limit: u64,now: u64) -> bool needs { std.sys.Process } {
+    j.stop()
+    let fed = input is .Some(_)
+    j.input = input ?? std.bytes.Bytes.new()
+    j.room = room
+    j.started = now
+    j.limit = limit
+    let started = try std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin:if fed { .Pipe } else { .Null },stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true })
+    match started {
+        .Ok(c) => {
+            if fed && j.input.len() == 0 { c.close_stdin() }
+            hold(mut j.child,move c)
+            true
+        }
+        .Err(_) => { j.stop(); false }
+    }
+}
+// Moves it on without waiting: gives input, takes output, and ends the run
+// when the program is done, broken or late. A job that is not running failed.
+fn Job.tick(mut j: Job,now: u64) -> Turn needs { std.sys.Process } {
+    match std.mem.take(mut j.child) {
+        .None => .Failed
+        .Some(c) => {
+            let late = j.limit != 0 && now >= j.started+j.limit
+            let heard = Heard.Failed
+            if !late && feed(mut c,j.input,mut j.sent) {
+                // What was sent is not kept. It can hold a token.
+                if j.sent > 0 && j.sent == j.input.len() { j.input = std.bytes.Bytes.new(); j.sent = 0 }
+                heard = hear(mut c,mut j.out,j.room)
+            }
+            if heard == .More { hold(mut j.child,move c); return .Running }
+            let turn = if heard == .Failed {
+                std.sys.IoChild.abort(move c)
+                if late { Turn.Late } else { Turn.Failed }
+            } else {
+                let _ = std.sys.IoChild.wait(move c) ?? .Unknown
+                Turn.Done(j.out.to_str_range(0,j.out.len()) ?? "")
+            }
+            j.stop()
+            turn
+        }
+    }
+}
+// Ends the run where it is and forgets it.
+fn Job.stop(mut j: Job) needs { std.sys.Process } {
+    stop_child(mut j.child)
+    j.input = std.bytes.Bytes.new()
+    j.sent = 0
+    j.out = std.bytes.Bytes.new()
+    j.started = 0
+}
+fn Job.end(move j: Job) needs { std.sys.Process } {
+    let Job { child,.. } = move j
+    match child { .Some(c) => std.sys.IoChild.abort(move c), .None => () }
+}

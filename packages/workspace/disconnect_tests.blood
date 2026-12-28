@@ -1,0 +1,135 @@
+namespace desk
+
+priv fn two_questions(w: Workspace) -> session.Pending {
+    let q = session.Question { id:"q",question:"Which format?",isSecret:.None,options:.None }
+    let r = session.Question { id:"r",question:"Why?",isSecret:.None,options:.None }
+    session.Pending { title:"",details:"",id:"async/1",message_turn:w.a.turn_id.clone(),deferred:true,questions:[move q,move r] }
+}
+
+priv fn reply_twice(mut w: Workspace,action: engine.AnswerAction) {
+    show_question(mut w,"async/1")
+    for text in ["TOML","Comments"] {
+        w.a.answer = text.clone()
+        engine.answer_request(mut w.a,action)
+    }
+}
+
+// Reads what a disconnect kept, the way a user would.
+priv fn saved_reply(mut w: Workspace) {
+    assert w.a.inbox.len() == 1 && w.a.inbox[0].expired && w.a.replying.is_empty()
+    show_question(mut w,"async/1")
+    copy_answers(mut w)
+    assert w.copying() == "TOML\nComments"
+    press(mut w,terminal.KEY_ENTER)
+    press(mut w,'f',terminal.MOD_CTRL)
+    assert w.a.outbox.is_empty()
+}
+
+test "a live answer without a confirmation stays to copy after a disconnect" {
+    let w = live_composer()
+    w.a.busy = true
+    w.a.turn_id = "run"
+    w.a.inbox.push(two_questions(w))
+    reply_twice(mut w,.Respond)
+    assert w.a.replying.len() == 1 && w.a.outbox.len() == 1 && w.a.outbox[0].contains("turn/steer")
+    session.disconnected(mut w.a)
+    assert w.a.queued.is_empty()
+    saved_reply(mut w)
+}
+
+test "a confirmed answer is not offered again after a disconnect" {
+    let w = live_composer()
+    w.a.busy = true
+    w.a.turn_id = "run"
+    w.a.inbox.push(two_questions(w))
+    reply_twice(mut w,.Respond)
+    let id = w.a.rpc[0].id
+    let client = std.json.encode(steer_client(w.a.outbox[0]))
+    engine.receive(mut w.a,"{\"id\":$id,\"result\":{\"turnId\":\"run\"}}")
+    engine.receive(mut w.a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"run\",\"item\":{\"type\":\"userMessage\",\"id\":\"u\",\"clientId\":$client,\"content\":[]}}}")
+    session.disconnected(mut w.a)
+    assert w.a.inbox.is_empty() && w.a.replying.is_empty() && w.a.queued.is_empty()
+}
+
+test "a follow-up answer returns to its question and not to the queue" {
+    let w = live_composer()
+    w.a.turn_id = "run"
+    w.a.inbox.push(two_questions(w))
+    w.a.turn_id = ""
+    reply_twice(mut w,.FollowUp)
+    assert w.a.busy && w.a.outbox.len() == 1 && w.a.outbox[0].contains("turn/start")
+    session.disconnected(mut w.a)
+    assert w.a.queued.is_empty() && w.a.entries[w.a.turn_start].status == .Unconfirmed
+    saved_reply(mut w)
+}
+
+test "a start with only images becomes one paused queue item after a disconnect" {
+    let w = live_composer()
+    w.a.attachments.push("shot.png")
+    submit(mut w)
+    assert w.a.busy && w.a.outbox.len() == 1 && w.a.outbox[0].contains("shot.png")
+    session.disconnected(mut w.a)
+    sync(mut w)
+    assert w.a.queued.len() == 1 && w.a.queued[0].images.len() == 1 && w.a.queue_paused && w.a.outbox.is_empty()
+    queue_action(mut w,0,.QueueEdit)
+    assert w.a.attachments.len() == 1 && w.a.attachments[0] == "shot.png" && w.a.queued.is_empty()
+}
+
+test "a half-written answer, a shell command and a note to an agent survive a disconnect" {
+    let w = live_composer()
+    w.a.busy = true
+    w.a.turn_id = "run"
+    let q = two_questions(w)
+    q.message_turn = ""
+    q.partial = ["TOML"]
+    q.draft = "Comments"
+    w.a.inbox.push(move q)
+    engine.shell(mut w.a,"make test")
+    w.a.info.agents = [session.Agent { id:"scout",parent:"t",turn:"s1",live:true,state:.Running,direct:true }]
+    assert engine.message_agent(mut w.a,"scout","Look again")
+    session.disconnected(mut w.a)
+    saved_reply(mut w)
+    let shells = 0u64
+    for e in w.a.entries { if e.shell && e.original == "make test" && !e.running { shells += 1 } }
+    assert shells == 1 && session.take_note(mut w.a,"scout") == "Look again" && session.take_note(mut w.a,"scout").is_empty()
+}
+
+priv fn three_tabs() -> (Workspace,Sides) {
+    let w = live_composer()
+    let d = Sides {}
+    let other = live_composer()
+    other.a.thread_id = "back"
+    let side = live_composer()
+    side.a.thread_id = "side"
+    side.a.side = session.Side { serial:1,parent:"t",phase:.Open }
+    d.mains.push(move other)
+    d.chats.push(move side)
+    (w,d)
+}
+
+test "a disconnect reaches every conversation once and offline ones keep their reason" {
+    let (w,d) = three_tabs()
+    d.chats[0].a.offline = true
+    let before = d.chats[0].a.entries.len()
+    disconnect(mut w,mut d,"Gone.")
+    sync_sides(mut w,mut d)
+    assert w.a.offline && d.mains[0].a.offline && d.chats[0].a.entries.len() == before
+    let said = 0u64
+    for e in d.mains[0].a.entries { if e.text.starts_with("Gone.") { said += 1 } }
+    assert said == 1
+}
+
+test "an answer that Codex echoed counts as delivered even without its reply" {
+    let w = live_composer()
+    w.a.busy = true
+    w.a.turn_id = "run"
+    w.a.inbox.push(two_questions(w))
+    reply_twice(mut w,.Respond)
+    let sent = std.json.Value.parse(w.a.outbox[0]) ?? .Null
+    let params = sent.get("params") ?? .Null
+    let id = params.get("clientUserMessageId") ?? .Null
+    engine.receive(mut w.a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"run\",\"item\":{\"type\":\"userMessage\",\"id\":\"u\",\"clientId\":${id.encode()},\"content\":[]}}}")
+    assert w.a.replying.is_empty()
+    session.disconnected(mut w.a)
+    assert w.a.inbox.is_empty() && w.a.queued.is_empty()
+}

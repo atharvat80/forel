@@ -1,0 +1,126 @@
+namespace engine
+
+// `/mcp verbose` and `/mcp login`, as in Codex. The browser behind /mcp has
+// its own requests, which end when it is closed. These do not depend on it.
+
+pub fn describe_servers(mut a: session.App) {
+    if a.mcp.reading { a.hint = "Still reading the MCP servers"; return }
+    a.mcp.reading = true
+    a.mcp.listing = ""
+    a.hint = "Reading MCP servers…"
+    read_servers(mut a,"")
+}
+priv fn read_servers(mut a: session.App,cursor: str) {
+    a.mcp.cursor = cursor.clone()
+    let next = if cursor.is_empty() { "null" } else { std.json.encode(cursor) }
+    ask(mut a,"mcpServerStatus/list","{\"threadId\":${std.json.encode(a.thread_id)},\"detail\":\"full\",\"limit\":50,\"cursor\":$next}","mcp")
+}
+
+// `NAME [--environment ID]`. A name can have spaces.
+pub fn sign_in_server(mut a: session.App,raw: str) {
+    if a.mcp.starting { a.hint = "A sign-in is starting. Wait for it before trying again"; return }
+    let names: Vec<str> = []
+    let place = ""
+    let words: Vec<str> = []
+    for word in raw.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    let i = 0u64
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if word.starts_with("--environment=") { place = word[14..].clone() }
+        else if word == "--environment" { if i < words.len() { place = words[i].clone(); i += 1 } }
+        else { names.push(move word); continue }
+        if place.is_empty() { a.hint = "--environment needs an ID"; return }
+    }
+    let name = std.text.join(names," ")
+    if name.is_empty() { a.hint = "Usage   /mcp login NAME"; return }
+    a.mcp.starting = true
+    a.mcp.name = name.clone()
+    a.mcp.early.clear()
+    a.hint = "Starting the sign-in to $name…"
+    let where = if place.is_empty() { "" } else { ",\"environmentId\":${std.json.encode(place)}" }
+    ask(mut a,"mcpServer/oauth/login","{\"name\":${std.json.encode(name)},\"threadId\":${std.json.encode(a.thread_id)}$where}","mcp")
+}
+
+priv fn mcp_reply(mut a: session.App,method: str,result: std.json.Value,err: std.json.Value) {
+    let why = field(err,"message")
+    if method == "mcpServer/oauth/login" {
+        a.mcp.starting = false
+        let url = field(result,"authorizationUrl")
+        if !err.is_null() || url.is_empty() {
+            a.hint = "Could not sign in to ${a.mcp.name}"
+            session.notice(mut a,"${a.hint}. ${if why.is_empty() { "Codex sent no address to open" } else { why.clone() }}")
+            return
+        }
+        a.mcp.login = field(result,"loginId")
+        // It can end before this answer, for example when the browser is not needed.
+        let early = std.mem.take(mut a.mcp.early)
+        for one in early { if one.id == a.mcp.login { signed_in(mut a,one.name,one.id,one.ok,one.error); return } }
+        a.browse = url.clone()
+        a.hint = "Continue in your browser"
+        session.notice(mut a,"Sign in to ${a.mcp.name} in your browser. If it did not open, use this address:\n$url")
+        return
+    }
+    let data = result.get("data") ?? .Null
+    if !err.is_null() || !data.is_array() {
+        a.mcp.reading = false
+        a.hint = "Could not read the MCP servers"
+        session.notice(mut a,"${a.hint}. $why")
+        return
+    }
+    for i in 0..data.len() { a.mcp.listing.push(server_text(data.at(i) ?? .Null)) }
+    let cursor = field(result,"nextCursor")
+    if !cursor.is_empty() && cursor != a.mcp.cursor { read_servers(mut a,cursor); return }
+    a.mcp.reading = false
+    a.hint = ""
+    let text = std.mem.take(mut a.mcp.listing)
+    session.notice(mut a,if text.is_empty() { "No MCP servers are configured" } else { "MCP servers$text" })
+}
+
+priv fn server_text(item: std.json.Value) -> str {
+    let auth = field(item,"authStatus")
+    let state = match field(item,"runtimeStatus") {
+        "connected" => "connected"
+        "starting" => "starting"
+        "authenticationRequired" => "needs sign-in"
+        "failed" => "failed"
+        "notStarted" => "not started"
+        "disabled" => "disabled"
+        "cancelled" => "cancelled"
+        _ => if auth == "notLoggedIn" { "needs sign-in" } else { "unknown" }
+    }
+    let place = field(item,"environmentId")
+    let out = "\n\n${field(item,"name")}${if place.is_empty() { "" } else { " (environment $place)" }}   $state\n  Sign-in: ${auth_label(auth)}"
+    let problem = field(item,"toolsError")
+    if !problem.is_empty() { out.push("\n  Error: $problem") }
+    let tools: Vec<str> = []
+    if item.get_view("tools") is .Some(list) { if list is .Object { keys,.. } { for i in 0..keys.len() { tools.push(keys[i].clone()) } } }
+    tools.sort()
+    out.push("\n  Tools: ${if tools.is_empty() { "none" } else { std.text.join(tools,", ") }}")
+    out.push("\n  Resources: ${named_places(item.get("resources") ?? .Null,"uri")}")
+    out.push("\n  Resource templates: ${named_places(item.get("resourceTemplates") ?? .Null,"uriTemplate")}")
+    out
+}
+priv fn named_places(list: std.json.Value,key: str) -> str {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let one = list.at(i) ?? .Null
+        let title = field(one,"title")
+        out.push("${if title.is_empty() { field(one,"name") } else { title.clone() }} (${field(one,key)})")
+    }
+    if out.is_empty() { "none" } else { std.text.join(out,", ") }
+}
+
+priv fn login_completed(mut a: session.App,params: std.json.Value) {
+    let ok = params.get("success") ?? .Null
+    let done = session.McpLogin { name:field(params,"name"),id:field(params,"loginId"),ok:ok.as_bool() ?? false,error:field(params,"error") }
+    if a.mcp.starting { a.mcp.early.push(move done); return }
+    // A newer attempt cancels the one before it. That is not a failure to report.
+    if !done.id.is_empty() && done.id != a.mcp.login { return }
+    signed_in(mut a,done.name,done.id,done.ok,done.error)
+}
+priv fn signed_in(mut a: session.App,name: str,id: str,ok: bool,error: str) {
+    a.mcp.login = ""
+    a.hint = if ok { "Signed in to $name" } else { "Could not sign in to $name" }
+    session.notice(mut a,if ok || error.is_empty() { a.hint.clone() } else { "${a.hint}. $error" })
+}

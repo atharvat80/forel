@@ -1,0 +1,121 @@
+namespace forel
+
+// The terminal while the screen is open, and what was last read and painted.
+priv linear struct Window {
+    host: terminal.Host
+    rt: tui.Runtime<u32>
+    size: terminal.Winsize
+    // Changing this needs another screen.
+    mouse: bool
+    scene: paint.Scene = paint.Scene { cols: 0, rows: 0 }
+    dirty: bool = true
+    next_tick: u64 = 0
+    checked: Checked = Checked {}
+    progress: Progress = Progress {}
+    scratch: [u8;4096] = [0;4096]
+    events: Vec<terminal.Event> = []
+    // An Enter that may be in the middle of a paste.
+    held: Vec<terminal.Event> = []
+    quiet: u64 = 0
+}
+priv fn open_window(move host: terminal.Host,config: tui.RunConfig) -> Window needs { std.sys.Env, terminal.HostSys, std.os.Libc } {
+    let size = host.size()
+    let rt = tui.Runtime.new<u32>(size.ws_col,size.ws_row,ui.tokens.Theme.Dark,terminal.caps_from_env(),config)
+    rt.note_host_size(size)
+    // Rows a terminal scrolls in take the last color drawn until they are
+    // painted. That shows as a flash unless the whole frame appears at once.
+    rt.enc.hard_scroll = false
+    Window { host:move host,rt:move rt,size,mouse:config.mouse }
+}
+priv fn close_window(move win: Window) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let Window { host,.. } = move win
+    let _ = terminal.Host.close(move host)
+}
+// A resize signal can go missing, for example while a helper starts.
+priv fn keep_size(mut win: Window) needs { terminal.HostSys, std.os.Libc } {
+    win.size = win.host.size()
+    if win.size.ws_col == win.rt.cols && win.size.ws_row == win.rt.rows { return }
+    win.rt.note_host_size(win.size)
+    win.rt.resize(win.size.ws_col,win.size.ws_row)
+    win.dirty = true
+}
+
+// What a change means for the conversations, before any of it is painted.
+// The one in front comes last. What waited for Codex is sent for the main
+// ones, in front or behind. The dates are worked out for the one in front and
+// for the side chats.
+priv fn settle_frame(mut w: desk.Workspace,mut sides: desk.Sides,path: platform.Places,caps: terminal.Caps,now: u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    desk.sync(mut w)
+    desk.sync_sides(mut w,mut sides)
+    desk.share_prefs(mut w,mut sides)
+    for other in mut sides.mains {
+        effects(mut other,path,caps)
+        desk.send_waiting(mut other)
+    }
+    for chat in mut sides.chats {
+        effects(mut chat,path,caps)
+        labels(mut chat)
+    }
+    effects(mut w,path,caps)
+    desk.send_waiting(mut w)
+    labels(mut w)
+    if sides.focused { desk.schedule_spelling(mut sides.chats[sides.current],now) }
+    else { desk.schedule_spelling(mut w,now) }
+}
+priv fn prepare_frame(mut win: Window,mut w: desk.Workspace,mut sides: desk.Sides,mut b: Background,path: platform.Places,now: u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if win.dirty || win.rt.is_dirty() { settle_frame(mut w,mut sides,path,win.rt.caps,now) }
+    if !w.a.pages.staged.batch.is_empty() {
+        label_recovery(mut w)
+        desk.prepare_recovery(mut w)
+    }
+    if attend(mut w,mut sides,mut b,now) { win.dirty = true }
+    refresh_words(w,mut b,now)
+    show_progress(mut win.host,mut win.progress,w,win.rt.caps,now)
+    if pictures(mut w,mut sides,mut b.album,mut b.painter,win.rt.caps,win.size,now) { win.dirty = true }
+}
+
+@derive(Copy, std.Eq)
+priv enum Frame { Drawn, Left, Failed }
+// Paints what changed. Left means that this screen has to close first.
+priv fn draw_frame(mut win: Window,mut w: desk.Workspace,mut sides: desk.Sides,mut b: Background,now: u64) -> Frame
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if !win.dirty && !win.rt.is_dirty() { return .Drawn }
+    if w.external || win.mouse != w.prefs.on(.Mouse) { return .Left }
+    let title = window_title(w,win.rt.caps)
+    if win.rt.title != title { win.rt.set_title(title) }
+    win.scene = desk.screen(mut w,mut sides,win.rt.cols.to_u64(),win.rt.rows.to_u64(),now)
+    check_links(mut win.scene,mut win.checked,w.a.project,now)
+    check_links(mut sides.right,mut win.checked,w.a.project,now)
+    draw_pets(mut b.album,win.scene)
+    play_clips(mut b.album,mut win.scene,w,now)
+    let drawing = paint.upload(mut b.album.gallery,win.scene)
+    if drawing.len() > 0 && !win.host.write(drawing.view_of()) { return .Failed }
+    paint.render(mut win.rt,win.scene,now,b.album.gallery)
+    if !win.rt.flush(mut win.host) { return .Failed }
+    load_pets(w,mut b.album,mut b.painter,now)
+    win.dirty = false
+    .Drawn
+}
+priv fn window_title(w: desk.Workspace,caps: terminal.Caps) -> str {
+    let mode = w.prefs.value(.Title)
+    if mode == "Off" { return "" }
+    let name = if mode == "Session" && !w.a.tag.is_empty() { w.a.tag.clone() } else { w.project.clone() }
+    terminal.sanitize("${title_mark(w,caps)}Forel  $name")
+}
+
+// Sleeps until input or `base`. False when the terminal is gone.
+priv fn wait_input(mut win: Window,wake: terminal.WakeChannel,base: u64) -> bool
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let at = if win.held.is_empty() { base } else { sooner(base,win.host.now()+1_000_000+desk.PAUSE-paint.min(win.quiet,desk.PAUSE)) }
+    let deadline = win.rt.keys.wait_deadline(at)
+    win.rt.compact_rx()
+    let asked = win.host.now()
+    let rc = win.rt.poll_host(mut win.host,wake,deadline,mut win.scratch)
+    if rc < 0 { return false }
+    win.quiet += win.host.now()-asked
+    win.events.clear()
+    win.rt.step_bytes(b"",win.host.now(),mut win.events)
+    true
+}

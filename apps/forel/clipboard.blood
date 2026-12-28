@@ -1,0 +1,47 @@
+namespace forel
+
+// Terminals drop a longer copy, or cut it short. This many bytes make a
+// sequence of 100,000, which the common ones still take.
+priv const TERMINAL_CLIP: u64 = 74_994
+// How a copy reaches the terminal: through which multiplexer, and whether the
+// terminal has said that it takes none.
+@derive(Copy)
+priv struct Outlet { known: bool = false, mux: terminal.Mux = .None, refuses: bool = false }
+priv fn outlet(caps: terminal.Caps) -> Outlet { Outlet { known:true,mux:caps.mux,refuses:caps.osc52_support is terminal.Support.Unsupported } }
+
+@derive(Copy,std.Eq)
+priv enum Sent { Program, Terminal, NoWay, TooLarge, Lost }
+// A program on this machine comes first. The terminal's own clipboard (OSC 52)
+// is for when there is none that works, and for a session on another machine.
+priv fn copy_route(tried: platform.Copied,size: u64,out: Outlet) -> Sent {
+    if tried == .Done { .Program } else if out.refuses { .NoWay } else if size > TERMINAL_CLIP { .TooLarge } else { .Terminal }
+}
+// Empty when the text is more than a terminal takes.
+priv fn clip_sequence(text: str,mux: terminal.Mux) -> str {
+    if text.len() > TERMINAL_CLIP { "" } else { terminal.clip_seq_for(text,mux) }
+}
+// Whether it worked, and what to add to the hint. Nothing tells whether the
+// terminal took what it was sent, so the hint says which way it went.
+priv fn copy_note(sent: Sent,tried: platform.Copied,remote: bool) -> (bool,str) {
+    match sent {
+        .Program => (true,"")
+        .Terminal => (true,"via the terminal")
+        .Lost => (false,"Could not write to the terminal")
+        .TooLarge => (false,if remote { "Too large to copy over SSH" } else if tried == .Failed { "Clipboard program failed, too large for the terminal" }
+            else { "No clipboard program, too large for the terminal" })
+        .NoWay => (false,if remote { "This terminal takes no copies over SSH" } else if tried == .Failed { "The clipboard program failed" }
+            else { "No clipboard program found" })
+    }
+}
+priv fn copy_out(mut w: desk.Workspace,text: str,known: Outlet) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    let seat = platform.seat()
+    let out = if known.known { known } else { outlet(terminal.caps_from_env()) }
+    let tried = platform.clipboard(text,seat)
+    let sent = copy_route(tried,text.len(),out)
+    if sent == .Terminal {
+        let wrote = try std.os.print(clip_sequence(text,out.mux))
+        if wrote is .Err(_) { sent = .Lost }
+    }
+    let (ok,why) = copy_note(sent,tried,seat.remote)
+    desk.clipboard_result(mut w,text,ok,why)
+}

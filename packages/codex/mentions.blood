@@ -1,0 +1,107 @@
+namespace engine
+
+// The plugins and apps a message can name with @ and $. Codex is asked when
+// the sign alone is typed, and again after a plugin, the folder or the
+// conversation changes.
+
+priv fn asked_mentions(a: session.App,context: str) -> bool {
+    for call in a.rpc { if call.context.starts_with(context) { return true } }
+    false
+}
+pub fn list_plugins(mut a: session.App) {
+    if a.demo || !a.ready || a.plugins_known || asked_mentions(a,"mentions/plugins") { return }
+    let params = if a.project.starts_with("/") { "{\"cwds\":[${std.json.encode(a.project)}]}" } else { "{}" }
+    request(mut a,"plugin/installed",params,"mentions/plugins")
+}
+pub fn list_apps(mut a: session.App,cursor: str = "") {
+    if a.demo || !a.ready || cursor.is_empty() && (a.apps_known || asked_mentions(a,"mentions/apps")) { return }
+    let parts: Vec<str> = ["\"limit\":200"]
+    if !a.thread_id.is_empty() { parts.push("\"threadId\":${std.json.encode(a.thread_id)}") }
+    if !cursor.is_empty() { parts.push("\"cursor\":${std.json.encode(cursor)}") }
+    request(mut a,"app/list","{${std.text.join(parts,",")}}",if cursor.is_empty() { "mentions/apps" } else { "mentions/apps/more" })
+}
+pub fn forget_mentions(mut a: session.App) {
+    drop_calls(mut a,["mentions/"])
+    a.plugins.clear()
+    a.plugins_known = false
+    a.apps.clear()
+    a.apps_known = false
+}
+
+// The name an app is written with: its letters and digits, with a hyphen for anything else.
+pub fn app_slug(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' { out.push_byte(c+32) }
+        else if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' { out.push_byte(c) }
+        else if c < 128 { out.push("-") }
+        // One hyphen for a whole letter of more than one byte.
+        else if name.is_char_boundary(i) { out.push("-") }
+    }
+    let from = 0u64
+    let to = out.len()
+    while from < to && out.byte(from) == '-' { from += 1 }
+    while to > from && out.byte(to-1) == '-' { to -= 1 }
+    if from == to { "app" } else { out[from..to].clone() }
+}
+
+// The name a plugin is written with: the one people know it by, without
+// spaces. Its own name can be a number that Codex gave it.
+pub fn plugin_word(shown: str,name: str) -> str {
+    let out = ""
+    for i in 0..shown.len() {
+        let c = shown.byte(i)
+        if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' { out.push_byte(c) }
+        else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    while out.ends_with("-") { out = out[0..out.len()-1].clone() }
+    if out.is_empty() { name.clone() } else { out }
+}
+priv fn read_plugins(mut a: session.App,result: std.json.Value) {
+    a.plugins.clear()
+    let words: Vec<str> = []
+    let markets = result.get("marketplaces") ?? .Null
+    for i in 0..markets.len() {
+        let market = markets.at(i) ?? .Null
+        let list = market.get("plugins") ?? .Null
+        for k in 0..list.len() {
+            let plugin = list.at(k) ?? .Null
+            let id = field(plugin,"id")
+            let name = field(plugin,"name")
+            // Only what Codex would use: installed, turned on and allowed here.
+            if id.is_empty() || name.is_empty() || !flag(plugin,"installed") || !flag(plugin,"enabled") || field(plugin,"availability") == "DISABLED_BY_ADMIN" { continue }
+            let face = plugin.get("interface") ?? .Null
+            let word = plugin_word(field(face,"displayName"),name)
+            // Two can be known by one name. The later one gets a number, and its marketplace tells them apart.
+            let n = 1u64
+            for other in words { if other == word { n += 1 } }
+            words.push(word.clone())
+            let about = field(face,"shortDescription").trim().clone()
+            if about.is_empty() || n > 1 { about = if about.is_empty() { field(market,"name") } else { "${field(market,"name")} · $about" } }
+            a.plugins.push(session.Choice { label:if n > 1 { "$word-$n" } else { word.clone() },description:"Plugin · $about",value:"plugin://$id" })
+        }
+    }
+    a.plugins_known = true
+    a.mentions_ready = true
+}
+priv fn read_apps(mut a: session.App,more: bool,result: std.json.Value) {
+    if !more { a.apps.clear() }
+    let data = result.get("data") ?? .Null
+    for i in 0..data.len() {
+        let app = data.at(i) ?? .Null
+        let id = field(app,"id")
+        if id.is_empty() || !flag(app,"isAccessible") || !flag(app,"isEnabled") { continue }
+        let about = field(app,"description").trim().clone()
+        a.apps.push(session.Choice { label:app_slug(field(app,"name")),description:if about.is_empty() { "App · ${field(app,"name")}" } else { "App · $about" },value:"app://$id" })
+    }
+    let next = field(result,"nextCursor")
+    if !next.is_empty() && a.apps.len() < 1000 { list_apps(mut a,next); return }
+    a.apps_known = true
+    a.mentions_ready = true
+}
+// A list that did not come leaves the menu as it was. The next @ or $ asks again.
+priv fn mentions_reply(mut a: session.App,context: str,result: std.json.Value,err: std.json.Value) {
+    if !err.is_null() { return }
+    if context == "mentions/plugins" { read_plugins(mut a,result) } else { read_apps(mut a,context != "mentions/apps",result) }
+}

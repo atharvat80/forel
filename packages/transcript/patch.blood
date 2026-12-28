@@ -1,0 +1,211 @@
+namespace transcript
+
+priv struct DiffLine {
+    // '+', '-', ' ' or '@' for a break between hunks.
+    kind: u8
+    number: u64 = 0
+    text: str = ""
+    title: bool = false
+    // What changed since the line it replaced.
+    words: Vec<paint.Span> = []
+}
+priv struct FileDiff {
+    path: str
+    verb: str = "Edited"
+    added: u64 = 0
+    removed: u64 = 0
+    lines: Vec<DiffLine> = []
+}
+
+priv fn hunk_start(field: str) -> u64 {
+    if field.len() < 2 { return 1 }
+    let end = field.find(",") ?? field.len()
+    std.num.parse_u64(field[1..end]) ?? 1
+}
+
+// The file whose part of the patch starts at line i.
+priv fn file_header(f: session.FileChange) -> FileDiff {
+    FileDiff { path:f.path.clone(),verb:f.verb.clone(),added:f.added,removed:f.removed }
+}
+priv fn edit_headers(e: session.Entry) -> Vec<FileDiff> {
+    let files: Vec<FileDiff> = []
+    if !e.changes.is_empty() {
+        for f in e.changes { files.push(file_header(f)) }
+    } else {
+        let (changes,_,_) = session.diff_files(e.text,true)
+        for f in changes { files.push(file_header(f)) }
+    }
+    files
+}
+// One line of a hunk, with the numbers of the next line on either side.
+priv fn FileDiff.take(mut f: FileDiff,line: str,mut old: u64,mut after: u64) {
+    let kind = line.byte(0)
+    let body = line[1..].clone()
+    if kind == '+' {
+        f.added += 1
+        f.lines.push(DiffLine { kind,number:after,text:move body })
+        after += 1
+    } else if kind == '-' {
+        f.removed += 1
+        f.lines.push(DiffLine { kind,number:old,text:move body })
+        old += 1
+    } else if kind == ' ' {
+        f.lines.push(DiffLine { kind,number:after,text:move body })
+        old += 1
+        after += 1
+    }
+}
+
+priv fn parse_patch(text: str) -> Vec<FileDiff> {
+    let files: Vec<FileDiff> = []
+    let lines = text.split("\n")
+    let old = 1u64
+    let after = 1u64
+    let hunk = false
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("diff --git ") || files.is_empty() && line.starts_with("--- ") {
+            files.push(file_header(session.edit_file(lines,i)))
+            hunk = false
+            continue
+        }
+        if files.is_empty() { continue }
+        let at = files.len()-1
+        if line.starts_with("@@") {
+            let parts = line.split(" ")
+            if parts.len() >= 3 { old = hunk_start(parts[1]); after = hunk_start(parts[2]) }
+            if !files[at].lines.is_empty() { files[at].lines.push(DiffLine { kind:'@' }) }
+            hunk = true
+        } else if hunk && !line.is_empty() { files[at].take(line,mut old,mut after) }
+    }
+    for file in mut files { compare(mut file.lines) }
+    files
+}
+
+// Match each removed line with the added line in the same place of its block.
+priv fn compare(mut lines: Vec<DiffLine>) {
+    let i = 0u64
+    while i < lines.len() {
+        let start = i
+        while i < lines.len() && lines[i].kind == '-' { i += 1 }
+        let mid = i
+        while i < lines.len() && lines[i].kind == '+' { i += 1 }
+        if i == start { i += 1; continue }
+        for j in 0..paint.min(mid-start,i-mid) {
+            let (old,after) = paint.changed_words(lines[start+j].text.replace("\t","    "),lines[mid+j].text.replace("\t","    "))
+            lines[start+j].words = move old
+            lines[mid+j].words = move after
+        }
+    }
+}
+
+priv fn counts(mut r: paint.Row,added: u64,removed: u64) {
+    if added > 0 { r.add("  +$added",.Green) }
+    if removed > 0 { r.add("  −$removed",.Error) }
+}
+
+priv fn language(path: str) -> str {
+    let dot = path.rfind(".") ?? { return "" }
+    path[dot+1..].clone()
+}
+
+priv fn kind_surface(kind: u8) -> paint.Ink { if kind == '+' { .Added } else if kind == '-' { .Removed } else { .Base } }
+priv fn add_sign(mut r: paint.Row,kind: u8) {
+    if kind == '+' { r.add("+ ",.Green,true) } else if kind == '-' { r.add("- ",.Error,true) } else { r.add("  ") }
+}
+
+// Shows at most `limit` changed lines. Zero shows and wraps everything.
+priv fn file_diff(mut rows: Vec<paint.Row>,file: FileDiff,w: u64,indent: u64,limit: u64) {
+    let widest = 1u64
+    for line in file.lines { widest = paint.max(widest,line.number) }
+    let digits = paint.max(3,paint.width("$widest"))
+    let lang = language(file.path)
+    let lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    let shown = 0u64
+    let changed = 0u64
+    let first = rows.len()
+    for line in file.lines {
+        if limit > 0 && (changed == limit || shown == 2*limit) { break }
+        shown += 1
+        if line.kind == '@' {
+            let gap = paint.Row { spacer:true }
+            gap.add("${paint.repeat(" ",digits-1)}⋮",.Muted)
+            rows.push(move gap)
+            continue
+        }
+        let r = paint.Row { surface:kind_surface(line.kind) }
+        let number = "${line.number}"
+        r.add("${paint.repeat(" ",paint.sub(digits,number.len()))}$number ",.Muted)
+        add_sign(mut r,line.kind)
+        if line.kind != ' ' { changed += 1 }
+        let text = line.text.replace("\t","    ")
+        let strong: paint.Ink = if line.kind == '+' { .AddedWord } else { .RemovedWord }
+        if text.len() > 2000 || lang.is_empty() { r.add_marked(text,0,.Text,line.words,strong) }
+        else {
+            spans.clear()
+            syntax.lex_line(mut lexer,text,mut spans)
+            for span in spans { r.add_marked(text[span.start..span.end].clone(),span.start,tone(span.tone),line.words,strong) }
+        }
+        if limit == 0 { styled(mut rows,r,paint.sub(w,indent),digits+3) } else { rows.push(move r) }
+    }
+    if shown < file.lines.len() {
+        let rest = file.lines.len()-shown
+        let more = paint.Row { spacer:true }
+        more.add("${paint.repeat(" ",digits+1)}… $rest more ${if rest == 1 { "line" } else { "lines" }}",.Muted)
+        rows.push(move more)
+    }
+    for j in first..rows.len() { rows[j].indent += indent }
+}
+
+// Up to five blocks that split a file's changes into added and removed.
+pub fn change_bar(mut r: paint.Row,added: u64,removed: u64) {
+    let total = added+removed
+    let size = paint.min(5,total)
+    let green = if total == 0 { 0u64 } else if removed == 0 { size } else { paint.min(size-1,paint.max(if added > 0 { 1 } else { 0 },(size*added+total/2)/total)) }
+    r.add(paint.repeat("■",green),.Green)
+    r.add(paint.repeat("■",size-green),.Error)
+    r.add(paint.repeat("■",5-size),.Edge)
+}
+
+// Codex names files in full. Inside the project the rest is enough.
+priv fn shorten(mut files: Vec<FileDiff>,project: str) {
+    if project.is_empty() { return }
+    let root = if project.ends_with("/") { project.clone() } else { "$project/" }
+    for file in mut files { file.path = file.path.replace(root,"") }
+}
+
+// What was edited and how much, on one line.
+priv fn edit_header(mut header: paint.Row,files: Vec<FileDiff>,verb: str) {
+    // The turn's own summary is a result. A single edit is work.
+    let result = header.action == .Changes
+    // A verb that says it went wrong is no edit.
+    let ink: paint.Ink = if result { .Bright } else if verb.is_empty() || verb == "Editing" { .Edits } else { .Muted }
+    let added = 0u64
+    let removed = 0u64
+    for file in files { added += file.added; removed += file.removed }
+    if files.len() == 1 {
+        header.add("${if verb.is_empty() { files[0].verb.clone() } else { verb.clone() }} ",ink,result)
+        header.add(files[0].path)
+    } else {
+        header.add("${if verb.is_empty() { "Edited" } else { verb.clone() }} ",ink,result)
+        header.add(if files.is_empty() { "files" } else { "${files.len()} files" })
+    }
+    counts(mut header,added,removed)
+}
+
+// The header for one edit, followed by each file's changes.
+priv fn edits(mut rows: Vec<paint.Row>,move header: paint.Row,files: Vec<FileDiff>,verb: str,w: u64,limit: u64) {
+    let indent = header.indent
+    edit_header(mut header,files,verb)
+    rows.push(move header)
+    for file in files {
+        if files.len() > 1 {
+            let name = paint.Row { indent:indent+paint.GUTTER,mark:paint.LEAF }
+            name.add(file.path)
+            counts(mut name,file.added,file.removed)
+            rows.push(move name)
+        }
+        file_diff(mut rows,file,w,indent,limit)
+    }
+}

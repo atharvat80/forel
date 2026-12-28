@@ -1,0 +1,376 @@
+namespace engine
+
+pub const MODEL_MENU: str = "Model"
+pub const EFFORT_MENU: str = "Reasoning effort"
+pub const RESUME_MENU: str = "Resume"
+
+pub fn models_ready(a: session.App) -> bool { a.catalog.state == .Ready && a.catalog.provider == a.provider }
+priv fn looked_up(a: session.App) -> bool { a.catalog.state != .Unread && a.catalog.provider == a.provider }
+// Empty for a provider that gave no list. Then the usual levels stand in.
+priv fn models(a: session.App) -> Vec<session.Model> { if a.catalog.provider == a.provider { a.catalog.models.clone() } else { [] } }
+// The provider can change before the answer is here, so the call keeps its name.
+priv fn look_up(mut a: session.App,context: str) {
+    let params = models_params(a)
+    // A menu opened during startup can use the full list already on its way.
+    if context == MODEL_MENU || context == EFFORT_MENU {
+        for pending in mut a.rpc {
+            if pending.context != "select/models" || pending.generation != a.generation || pending.text != a.provider { continue }
+            pending.context = context.clone()
+            a.listing = session.Listing { name:context.clone(),id:pending.id.clone(),method:"model/list",params:move params }
+            return
+        }
+    }
+    call(mut a,session.Call { id:"",method:"model/list",context:context.clone(),text:a.provider.clone() },params)
+}
+// Typed choices apply in the order they were made, so all of them wait for one
+// answer. The first list to arrive settles them, whoever asked for it.
+priv fn awaits_models(context: str) -> bool { context.starts_with("select/model/") || context.starts_with("select/fast/") || context.starts_with("select/effort/") }
+priv fn choose_later(mut a: session.App,context: str) {
+    let now = a.generation
+    for call in mut a.rpc { if awaits_models(call.context) && call.generation == now { call.then.push(context.clone()); return } }
+    look_up(mut a,context)
+}
+priv fn apply_choice(mut a: session.App,context: str,anyway: bool) {
+    if context.starts_with("select/effort/") { step(mut a,context == "select/effort/up",anyway) }
+    else if context.starts_with("select/fast/") { set_fast(mut a,context[12..].clone(),anyway) }
+    else { choose_model(mut a,context[13..].clone(),anyway) }
+}
+priv fn apply_waiting(mut a: session.App) {
+    if !models_ready(a) { return }
+    let at = for i in 0..a.rpc.len() { if awaits_models(a.rpc[i].context) { break i } } else { a.rpc.len() }
+    if at == a.rpc.len() { return }
+    let call = a.rpc.remove(at) ?? { return }
+    apply_choice(mut a,call.context,false)
+    for next in call.then { apply_choice(mut a,next,false) }
+}
+priv fn models_params(a: session.App) -> str { "{\"modelProvider\":${std.json.encode(a.provider)},\"includeHidden\":true}" }
+
+// The catalog names the reasoning levels and speeds of every model, also of
+// hidden ones that an older conversation may still use. Prime it once, then
+// let the model picker refresh it.
+pub fn load_models(mut a: session.App) {
+    if a.demo || !a.ready || a.offline || looked_up(a) { return }
+    for call in a.rpc { if call.method == "model/list" && call.generation == a.generation && call.text == a.provider { return } }
+    look_up(mut a,"select/models")
+}
+
+pub fn open_models(mut a: session.App) { look_up(mut a,MODEL_MENU) }
+
+// Even with the same provider, the new account can have different models.
+// Replies to requests made before the switch must not repopulate its catalog.
+priv fn forget_models(mut a: session.App) {
+    a.catalog = session.Catalog {}
+    a.close_model_picker = true
+    if a.listing.method == "model/list" { cancel_listing(mut a) }
+    let i = a.rpc.len()
+    while i > 0 {
+        i -= 1
+        if a.rpc[i].method != "model/list" { continue }
+        let call = a.rpc.remove(i) ?? { break }
+        if call.context != "select/models" { model_kept(mut a) }
+    }
+}
+
+pub fn model_choices(a: session.App) -> Vec<session.Choice> {
+    let out: Vec<session.Choice> = []
+    if !models_ready(a) { return out }
+    for m in a.catalog.models {
+        if m.hidden { continue }
+        let label = if m.display.is_empty() { m.name.clone() } else { m.display.clone() }
+        out.push(session.Choice { label,description:m.description.clone(),value:m.name.clone() })
+    }
+    out
+}
+
+priv fn model_info(a: session.App) -> Option<session.Model> {
+    if a.catalog.provider != a.provider { return .None }
+    for m in a.catalog.models { if m.name == a.model { return .Some(m.clone()) } }
+    .None
+}
+
+// The levels of this model, in the order Codex lists them. Models outside the
+// catalog, from another provider for example, get the usual four.
+pub fn efforts(a: session.App) -> Vec<session.Choice> {
+    if model_info(a) is .Some(m) && !m.efforts.is_empty() { return m.efforts.clone() }
+    let out: Vec<session.Choice> = []
+    for name in ["low","medium","high","xhigh"] { out.push(session.Choice { label:name.clone(),description:"",value:name.clone() }) }
+    out
+}
+
+pub fn effort_choices(a: session.App) -> Vec<session.Choice> {
+    let normal = if model_info(a) is .Some(m) { m.normal.clone() } else { "" }
+    let out: Vec<session.Choice> = [session.Choice { label:"auto",description:if normal.is_empty() { "The model's default" } else { "The model's default, $normal" },value:"auto" }]
+    for one in efforts(a) { out.push(one.clone()) }
+    out
+}
+pub fn open_efforts(mut a: session.App) { look_up(mut a,EFFORT_MENU) }
+
+pub fn step_effort(mut a: session.App,up: bool) { step(mut a,up) }
+priv fn step(mut a: session.App,up: bool,anyway: bool = false) {
+    if !models_ready(a) && !a.demo && a.ready && !anyway {
+        choose_later(mut a,if up { "select/effort/up" } else { "select/effort/down" })
+        return
+    }
+    // Ultra hands work to other agents, so no shortcut goes up into it. It comes
+    // last, wherever Codex lists it.
+    let list: Vec<session.Choice> = []
+    for one in efforts(a) { if one.value != ULTRA { list.push(one.clone()) } }
+    for one in efforts(a) { if one.value == ULTRA { list.push(one.clone()) } }
+    let normal = if model_info(a) is .Some(m) && !m.normal.is_empty() { m.normal.clone() } else { "medium" }
+    let at = 0u64
+    for i in 0..list.len() { if list[i].value == normal { at = i } }
+    for i in 0..list.len() { if list[i].value == a.effort { at = i } }
+    if up && at+1 >= list.len() || !up && at == 0 {
+        pick_effort(mut a,list[at].value)
+        a.hint = "Reasoning  ${a.effort}   ${if up { "highest" } else { "lowest" }} for this model"
+        return
+    }
+    if up && list[at+1].value == ULTRA { a.hint = "Reasoning  ${list[at].value}   for more, choose ultra in /effort"; return }
+    if up { at += 1 } else { at -= 1 }
+    pick_effort(mut a,list[at].value)
+    a.hint = "Reasoning  ${a.effort}   from the next turn"
+}
+
+priv fn models_reply(mut a: session.App,asked: session.Call,result: std.json.Value,err: std.json.Value) {
+    let context = asked.context
+    if context == MODEL_MENU || context == EFFORT_MENU {
+        if asked.id != a.listing.id { return }
+        if asked.text != a.provider { cancel_listing(mut a); a.close_model_picker = true; return }
+    }
+    // A newer explicit lookup may have finished before the background read.
+    if context == "select/models" && models_ready(a) { return }
+    let why = if err.is_null() { "" } else { field(err,"message") }
+    if !err.is_null() && why.is_empty() { why = "Codex did not list the models" }
+    let anyway = false
+    // An answer about a provider that is no longer in use says nothing. What
+    // was chosen then asks again below.
+    if asked.text == a.provider {
+        if why.is_empty() && !read_models(mut a,result.get("data") ?? .Null) { why = "Invalid list response" }
+        if !why.is_empty() && !models_ready(a) {
+            anyway = looked_up(a)
+            a.catalog = session.Catalog { provider:a.provider.clone(),state:.Failed }
+            // Nobody asked for the background read.
+            if context.starts_with("select/") && context != "select/models" && !anyway {
+                model_kept(mut a)
+                a.hint = why.clone()
+                session.notice(mut a,why)
+                return
+            }
+        }
+    }
+    serve_models(mut a,asked,why,anyway)
+}
+// Gives the menu, or the choices that waited, what they asked for.
+priv fn serve_models(mut a: session.App,asked: session.Call,why: str,anyway: bool) {
+    let context = asked.context
+    if !awaits_models(context) { apply_waiting(mut a) }
+    if context == MODEL_MENU {
+        if !why.is_empty() { a.listing.id = ""; a.listing.error = why.clone(); return }
+        a.options = model_choices(a)
+        publish_list(mut a,context)
+    } else if context == EFFORT_MENU {
+        a.options = effort_choices(a)
+        publish_list(mut a,context)
+    } else if awaits_models(context) {
+        apply_choice(mut a,context,anyway)
+        for next in asked.then { apply_choice(mut a,next,anyway) }
+    }
+}
+
+// Why these pictures can't go to the model. Empty when they can, or when nobody
+// knows, so that a list which did not load never holds a message back.
+pub fn picture_issue(a: session.App,images: Vec<str>) -> str {
+    if images.is_empty() || !models_ready(a) { return "" }
+    for m in a.catalog.models { if m.name == a.model && m.blind { return "${if m.display.is_empty() { m.name } else { m.display }} reads no images. Remove them or choose another /model" } }
+    ""
+}
+
+priv fn read_models(mut a: session.App,data: std.json.Value) -> bool {
+    if !data.is_array() { return false }
+    // As in Codex, an empty refresh keeps the last usable catalog.
+    if data.len() == 0 && models_ready(a) { return true }
+    let catalog = session.Catalog { provider:a.provider.clone(),state:.Ready }
+    for i in 0..data.len() {
+        let item = data.at(i) ?? .Null
+        let m = session.Model { name:field(item,"model"),display:field(item,"displayName"),description:field(item,"description"),
+            normal:field(item,"defaultReasoningEffort"),tier:field(item,"defaultServiceTier") }
+        if m.name.is_empty() { return false }
+        m.hidden = (item.get("hidden") ?? .Null).as_bool() ?? false
+        let takes = item.get("inputModalities") ?? .Null
+        m.blind = takes.is_array() && !(for j in 0..takes.len() { if ((takes.at(j) ?? .Null).as_str() ?? "") == "image" { break true } } else { false })
+        let list = item.get("supportedReasoningEfforts") ?? .Null
+        for j in 0..list.len() {
+            let one = list.at(j) ?? .Null
+            let name = field(one,"reasoningEffort")
+            if !name.is_empty() { m.efforts.push(session.Choice { label:name.clone(),description:field(one,"description"),value:name.clone() }) }
+        }
+        let tiers = item.get("serviceTiers") ?? .Null
+        for j in 0..tiers.len() {
+            let one = tiers.at(j) ?? .Null
+            m.tiers.push(session.Choice { label:field(one,"name"),description:"",value:field(one,"id") })
+            if std.text.lower(field(one,"name")) == "fast" { m.fast = field(one,"id"); m.fast_note = field(one,"description") }
+        }
+        catalog.models.push(move m)
+    }
+    a.catalog = move catalog
+    true
+}
+
+// Codex calls the ordinary speed "default". Leaving it out keeps the last one.
+priv const STANDARD: str = "default"
+
+pub fn has_fast(a: session.App) -> bool { if model_info(a) is .Some(m) { !m.fast.is_empty() } else { false } }
+// Whether the next message runs in Fast mode.
+pub fn fast(a: session.App) -> bool {
+    let m = model_info(a) ?? { return false }
+    if m.fast.is_empty() { return false }
+    let tier = if !a.picks.tier.is_empty() { a.picks.tier.clone() } else if !a.tier.is_empty() { a.tier.clone() } else { m.tier.clone() }
+    tier == m.fast
+}
+// The tier to send, or nothing while Codex decides.
+priv fn wanted_tier(a: session.App) -> str {
+    if a.picks.tier.is_empty() || !looked_up(a) { return a.picks.tier.clone() }
+    if model_info(a) is .Some(m) { for one in m.tiers { if one.value == a.picks.tier { return one.value.clone() } } }
+    STANDARD
+}
+
+// "on", "off" or "" to switch.
+pub fn set_fast(mut a: session.App,want: str,anyway: bool = false) {
+    if !models_ready(a) && !a.demo && !anyway {
+        choose_later(mut a,"select/fast/$want")
+        return
+    }
+    let m = model_info(a) ?? session.Model { name:a.model.clone() }
+    if m.fast.is_empty() {
+        a.hint = "${m.name} has no Fast mode"
+        if want != "off" { let why = a.hint.clone(); hold_queue(mut a,why) }
+        return
+    }
+    let on = if want.is_empty() { !fast(a) } else { want == "on" }
+    pick_tier(mut a,if on { m.fast.clone() } else { STANDARD })
+    a.hint = if !on { "Fast mode off from your next message" }
+        else if m.fast_note.is_empty() { "Fast mode on from your next message" } else { "Fast mode on from your next message   ${m.fast_note}" }
+}
+
+// Sessions and an account that were asked for before the switch belong to the
+// old one. What is on screen is asked for again.
+priv fn forget_sessions(mut a: session.App) {
+    a.info.recent.clear()
+    a.info.recent_cursor = ""
+    a.info.recent_error = ""
+    a.info.recent_loaded = false
+    a.info.recent_known = false
+    // The first page and the one after it.
+    for _ in 0..2 { cancel_read(mut a,"recent") }
+    a.account = ""
+    let asked = a.rpc.len()
+    drop_methods(mut a,"account/read")
+    drop_methods(mut a,"account/rateLimits/read")
+    if a.rpc.len() < asked { request(mut a,"account/read") }
+    if a.listing.name == RESUME_MENU { restart_sessions(mut a) }
+}
+// An empty page takes the old rows off the screen meanwhile.
+priv fn restart_sessions(mut a: session.App) {
+    let query = a.listing.query.clone()
+    let params = first_page(a.listing.params)
+    cancel_listing(mut a)
+    ask_sessions(mut a,params)
+    a.listing.query = move query
+    a.picker = RESUME_MENU
+}
+priv fn first_page(params: str) -> str {
+    let at = params.find(",\"cursor\":") ?? { return params.clone() }
+    "${params[0..at]}}"
+}
+priv fn drop_methods(mut a: session.App,method: str) {
+    let i = a.rpc.len()
+    while i > 0 {
+        i -= 1
+        if a.rpc[i].method == method { let _ = a.rpc.remove(i) ?? { return } }
+    }
+}
+
+// Plan limits exist only for a ChatGPT login. Other accounts skip the read.
+priv fn account_reply(mut a: session.App,result: std.json.Value) {
+    let account = result.get("account") ?? .Null
+    a.account = field(account,"type")
+    let plan = field(account,"planType")
+    if !plan.is_empty() { a.account.push("  $plan") }
+    if field(account,"type") == "chatgpt" { request(mut a,"account/rateLimits/read","{}","status") }
+    else { status_notice(mut a,[]) }
+}
+
+priv fn status_notice(mut a: session.App,lines: Vec<str>) {
+    let text = "${a.account}    ${a.provider}    ${a.model}\n${a.project}\nThread ${a.thread_id}"
+    for line in lines { text.push("\n"); text.push(line) }
+    session.notice(mut a,text)
+}
+
+priv fn limit_name(v: std.json.Value) -> str {
+    let mins = number(v,"windowDurationMins") ?? 0
+    if mins == 10080 { "Weekly" } else if mins >= 1440 { "${mins/1440}d" } else if mins >= 60 { "${mins/60}h" } else if mins > 0 { "${mins}m" } else { "Usage" }
+}
+
+// Updates name only what changed, so a missing window keeps its last value.
+priv fn read_limits(mut a: session.App,v: std.json.Value) {
+    for key in ["primary","secondary"] {
+        let part = v.get(key) ?? .Null
+        let used = part.get("usedPercent") ?? .Null
+        let pct = used.as_f64() ?? { continue }
+        if pct < 0.0 { continue }
+        let resets = number(part,"resetsAt") ?? 0
+        let next = session.Limit { name:limit_name(part),used:paint_percent(pct),resets:if resets < 9223372036 { resets*1000 } else { 0 } }
+        let at = for i in 0..a.limits.len() { if a.limits[i].name == next.name { break i } } else { a.limits.len() }
+        if at < a.limits.len() { a.limits[at] = move next } else { a.limits.push(move next) }
+    }
+}
+priv fn paint_percent(n: f64) -> u64 { if n >= 100.0 { 100 } else { (n+0.5).to_u64() } }
+
+priv fn limit_window(v: std.json.Value,name: str,now: u64) -> str {
+    let used = v.get("usedPercent") ?? .Null
+    let pct = used.as_u64() ?? { return "" }
+    let label = limit_name(v)
+    let line = "$name$label limit   $pct% used"
+    let at = number(v,"resetsAt") ?? 0
+    if at < 9223372036 && at*1000 > now && now > 0 {
+        let left = at*1000-now
+        let day = 86400000u64
+        let time = if left >= day { "${left/day}d ${(left%day)/3600000}h" } else { session.elapsed(left) }
+        if !time.is_empty() { line.push(", resets in $time") }
+    }
+    line
+}
+
+priv fn limit_lines(v: std.json.Value,name: str,now: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["primary","secondary"] {
+        let line = limit_window(v.get(key) ?? .Null,name,now)
+        if !line.is_empty() { out.push(move line) }
+    }
+    out
+}
+
+priv fn limits_reply(mut a: session.App,result: std.json.Value,err: std.json.Value) {
+    let why = field(err,"message")
+    if !why.is_empty() { status_notice(mut a,["Usage limits unavailable. $why"]); return }
+    let main = result.get("rateLimits") ?? .Null
+    read_limits(mut a,main)
+    let lines = limit_lines(main,"",a.now_ms)
+    let all = result.get("rateLimitsByLimitId") ?? .Null
+    if all is .Object { keys,.. } {
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            let one = all.get(key) ?? .Null
+            if key == field(main,"limitId") { continue }
+            let name = field(one,"limitName")
+            for line in limit_lines(one,"${if name.is_empty() { key.clone() } else { name.clone() }}  ",a.now_ms) { lines.push(line.clone()) }
+        }
+    }
+    let credits = main.get("credits") ?? .Null
+    let unlimited = credits.get("unlimited") ?? .Null
+    let balance = field(credits,"balance")
+    if unlimited.as_bool() ?? false { lines.push("Credits   unlimited") }
+    else if !balance.is_empty() && balance != "0" { lines.push("Credits   $balance") }
+    if lines.is_empty() { lines.push("No usage limits reported") }
+    status_notice(mut a,lines)
+}

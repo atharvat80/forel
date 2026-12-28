@@ -1,0 +1,48 @@
+                                                                │
+  relay  fix/reconnect  Fix reconnect handling        Settings  │  ‹ Back  Usage                                                                      z Expand
+  › The activity list sometimes duplicates a command when I…    │
+                                                                │    Tokens by model   19M in 30 days
+  ▌ □ Compare output byte for byte                              │
+  ▌ □ Run the integration suite                                 │      1.3M              ▒           ░                     ▒           ░
+  ▌                                                             │              ▒         ▓ ░         ▒           ▒         ▓ ░         ▒
+  ▌ Implement plan   Edit   Comment   Versions                  │              ▓ ░       ▓ ▓         ▓ ▒         ▓ ░       ▓ ▓         ▓
+  ▌                                                             │              ▓ ▓       █ ▓ ▒       █ ▓ ▒       ▓ ▓       █ ▓ ▒       █
+                                                                │      640k    █ ▓ ▓     █ █ ▓ ▒     █ █ ▓       █ ▓ ▓     █ █ ▓ ▒     █
+  ▸ Steps  2 of 4 done  Preserve the event cursor               │              █ █ ▓ ▒   █ █ █ ▓     █ █ █ ▓     █ █ ▓ ▒   █ █ █ ▓     █
+                                                                │              █ █ █ █   █ █ █ █ ▓   █ █ █ █ ▓   █ █ █ █   █ █ █ █     █
+    ▸ Thought for 8s  Tracing the retry path                    │         0    █ █ █ █ █ █ █ █ █ █ █ █ █ █ █ █   █ █ █ █ █ █ █ █ █   █ █
+    ▸ Edited src/client.ts  +2  −1                              │            14 May        21 May        28 May        4 Jun    11 Jun
+    ▸ Ran 1 command  1 failed                                   │    1 day without a report.
+                                                                │
+  ◐ Main  3 agents  1 working, 1 failed, 1 done                 │                                                      tokens   share     credits
+    ├ ● Atlas  Inspecting the event cursor         42s   Open   │    █ gpt-5.4        █████████████████████████████     11.5M     60%      321.30
+    ├ ✓ Nova   All three regression tests pas…  1m 04s   Open   │    ▓ gpt-5.4-mini   ███████████▋                       4.6M     24%      128.52
+    └ ✗ Vega   The websocket suite needs a free…   38s   Open   │    ▒ gpt-5.3-codex  ████▋                              1.8M     10%       51.41
+                                                              ▌ │    ░ gpt-5.2        █▉                               734.2k      4%           —
+    The retry path reopened the stream at event 40 after the  ▌ │    ░ gpt-oss        ▊                                293.7k      2%           —
+    view had already rendered 41. I moved the cursor outside  ▌ │    ░ o4-mini        ▎                                117.5k      1%           —
+    the retry loop and added a guard before publish.          ▌ │
+                                                              ▌ │
+      ts                                                      ▌ │    Plugin calls   385 in 30 days                 Skill runs   369 in 30 days               ▌
+      if (event.id <= cursor) continue                        ▌ │                                                                                            ▌
+      cursor = event.id                                       ▌ │    ▁▇▆▄▂▂█▆▅▃▂▂▇▆▅▃▂▁▇▆▄▂▂█▆▅▃ ▂▇                ▁▇▅▄▃▂█▆▅▄▂▂▇▆▄▃▂▁▇▅▄▃▂█▆▅▄ ▂▇            ▌
+      publish(event)                                          ▌ │                                                                                            ▌
+                                                              ▌ │    GitHub  ███████████████████████    238        release-notes  ████████████████    238    ▌
+    Scenario          Before         After                    ▌ │    Linear  █████████▏                  94        pdf            ██████▍              94    ▌
+    ──────────────────────────────────────                    ▌ │    Notion  ███▋                        37        Google Drive   ██▌                  37    ▌
+    Wake from sleep   2 duplicates   Clean                    ▌ │    Slack   █▌                          16                                                  ▌
+    New session       Clean          Clean                    ▌ │                                                                                            ▌
+                                                              ▌ │                                                                                            ▌
+    The three reconnect tests pass. I still need to run the   ▌ │    Recent chats   estimated credits                                                        ▌
+    full integration suite.                                   ▌ │                                                                                            ▌
+                                                              ▌ │    Fix reconnect handling        █████████████████████████████     38.80    now            ▌
+  ▪ Changed 2 files  +6  −2                         View diff ▌ │    Draft the release notes       █████████████▎                    17.80    now            ▌
+      src/client.ts      ■■■■■  +4  −2                        ▌ │    Review the retry policy       ████████▏                         10.80    now            ▌
+      test/reconnect.ts  ■■■■■  +2                            ▌ │    Move the parser tests         █████▌                             7.30     1m            ▌
+                                                                │    Explain the event cursor      ███▉                               5.20     1m
+                                                                │    Trim the changelog            ██▉                                3.80     1m
+  › Tab to reply…                                               │    Upgrade the build image       ██▏                                2.80     2m
+                                                                │    Find the slow query           █▌                                 2.05     2m
+                                                                │
+  Code   ▷ Replay   OpenAI gpt-5.4 high   10% context           │  r Refresh   d 30 days   g By model   a Daily                                    ← → Sections
+                                                                │

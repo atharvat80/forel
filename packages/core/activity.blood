@@ -1,0 +1,185 @@
+namespace session
+
+pub fn opened(fold: i32,collapsed: bool) -> bool { fold == 1 || (fold == 0 && !collapsed) }
+
+// Notices and progress remain visible between tools in the same exchange.
+pub fn exchange(e: Entry,turn: str) -> bool {
+    !e.shell && e.kind != .Recap && (e.role == .Tool || e.role == .Progress || e.role == .Notice || e.role == .Changes || e.role == .Reasoning || e.role == .Agents) &&
+        (turn.is_empty() || e.turn.is_empty() || e.turn == turn)
+}
+// Short presentation only. Keep the original command for approvals and details.
+pub fn command_text(command: str) -> str { command_source(command).replace("\n"," ") }
+// The same with its line breaks, since one of them can end a comment.
+pub fn command_source(command: str) -> str {
+    let text = command.trim()
+    for prefix in ["/bin/zsh -lc ","/bin/bash -lc ","/bin/bash -c ","/bin/sh -c ","zsh -lc ","bash -lc ","sh -c "] {
+        if !text.starts_with(prefix) { continue }
+        let inner = text[prefix.len()..].trim()
+        if inner.len() > 1 && (inner.starts_with("'") && inner.ends_with("'") || inner.starts_with("\"") && inner.ends_with("\"")) {
+            return inner[1..inner.len()-1].clone()
+        }
+        return inner
+    }
+    text
+}
+
+// Keep display glyphs out of protocol state. Text consumers still get
+// the unadorned steps, while views can render status independently.
+pub fn update_progress(mut e: Entry,steps: Vec<ProgressStep>) {
+    e.steps = steps.clone()
+    e.title = "Progress"
+    e.text = ""
+    for item in steps {
+        if item.status == "inProgress" && e.title == "Progress" { e.title = "Progress   ${item.step}" }
+        e.text.push(item.step)
+        e.text.push("\n")
+    }
+}
+
+// Short durations for people: 42s, 1m 04s, 2h 05m. Empty below one second.
+pub fn elapsed(ms: u64) -> str {
+    let s = ms/1000
+    if s == 0 { return "" }
+    if s < 60 { return "${s}s" }
+    let unit = if s < 3600 { 60u64 } else { 3600u64 }
+    let rest = (s%unit)/(unit/60)
+    let pad = if rest < 10 { "0" } else { "" }
+    if unit == 60 { "${s/60}m $pad${rest}s" } else { "${s/3600}h $pad${rest}m" }
+}
+
+pub fn age(ms: u64) -> str {
+    let m = ms/60000
+    if m == 0 { return "now" }
+    if m < 60 { return "${m}m" }
+    if m < 1440 { return "${m/60}h" }
+    if m < 10080 { return "${m/1440}d" }
+    "${m/10080}w"
+}
+
+pub fn abbreviated(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let unit = if n >= 999950000 { 1000000000u64 } else if n >= 999950 { 1000000u64 } else { 1000u64 }
+    let suffix = if unit == 1000 { "k" } else if unit == 1000000 { "M" } else { "B" }
+    let tenths = n/(unit/10)+if n%(unit/10) >= unit/20 { 1u64 } else { 0u64 }
+    if tenths%10 == 0 { return "${tenths/10}$suffix" }
+    "${tenths/10}.${tenths%10}$suffix"
+}
+
+// Every digit, in groups of three: 26,074,469.
+pub fn exact(n: u64) -> str {
+    let text = "$n"
+    let out = ""
+    for i in 0..text.len() {
+        if i > 0 && (text.len()-i)%3 == 0 { out.push(",") }
+        out.push(text[i..i+1])
+    }
+    out
+}
+
+// Reasoning summaries open with a bold heading. Use the latest one.
+pub fn heading(text: str) -> str {
+    let found = ""
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.len() > 4 && t.starts_with("**") {
+            let end = t[2..].find("**") ?? { continue }
+            if end > 0 { found = t[2..2+end].clone() }
+        }
+    }
+    found
+}
+
+pub fn failed(e: Entry) -> bool {
+    e.status == .Failed || e.status == .Declined
+}
+// You ended it, so nothing went wrong.
+pub fn stopped(e: Entry) -> bool { e.status == .Interrupted || e.status == .Cancelled }
+
+// Reads, lists and searches, as Codex classified them. A failed one is shown
+// on its own so its output isn't hidden in a count.
+pub fn explores(e: Entry) -> bool { e.role == .Tool && !e.actions.is_empty() && !failed(e) && !stopped(e) }
+
+// Edits always show their lines, so they never fold into a group.
+pub fn folds(e: Entry,turn: str) -> bool { exchange(e,turn) && e.kind != .FileChange }
+
+// The first entry of the group that a tool or thought is drawn in. Compact
+// folds a whole exchange into one line. Detailed merges neighbouring reads.
+pub fn group_leader(entries: Vec<Entry>,i: u64,activity: Activity) -> u64 {
+    let first = i
+    let j = if activity == .Compact && entries[i].kind == .FileChange { 0 } else { i }
+    while j > 0 {
+        let e = entries[j-1]
+        if activity == .Compact {
+            if !folds(e,entries[i].turn) { break }
+            j -= 1
+            if e.role == .Tool || e.role == .Reasoning { first = j }
+        } else {
+            if !explores(entries[i]) || !explores(e) || e.turn != entries[i].turn { break }
+            j -= 1
+            first = j
+        }
+    }
+    first
+}
+
+pub fn group_folded(activity: Activity,collapsed: bool) -> bool { activity == .Compact || collapsed }
+
+// Whether an untouched entry starts folded.
+pub fn starts_folded(e: Entry,activity: Activity,collapsed: bool) -> bool {
+    if e.role == .Progress { return activity == .Compact }
+    if e.role == .Reasoning { return true }
+    collapsed
+}
+
+// The pet keeps a tool pose between quick calls. Thinking lasts only while
+// Codex has a live reasoning item, even if it has not sent any summary.
+pub fn work_kind(a: App) -> str {
+    if !a.busy || a.stopping || a.compacting || !a.compaction.is_empty() || !a.retrying.is_empty() { return "" }
+    if !a.reasoning_id.is_empty() { return "think" }
+    let i = a.entries.len()
+    while i > a.turn_start {
+        i -= 1
+        let e = a.entries[i]
+        if e.spoken { continue }
+        if e.role == .Assistant || e.role == .Reasoning { return "" }
+        if e.role != .Tool { continue }
+        if e.kind == .WebSearch { return "explore" }
+        if !e.actions.is_empty() {
+            // The working line also uses the last action of a live command.
+            return match e.actions[e.actions.len()-1].kind { "list" | "search" => "explore", _ => "read" }
+        }
+        if e.kind == .ImageView { return "read" }
+        return ""
+    }
+    ""
+}
+
+pub fn doing(a: App) -> str {
+    if !a.retrying.is_empty() { return a.retrying.clone() }
+    if a.compacting || !a.compaction.is_empty() { return "Compacting context" }
+    if !a.reasoning_id.is_empty() {
+        let at = find_entry(a,a.reasoning_id,.Reasoning) ?? { return "Thinking" }
+        let title = heading(a.entries[at].text)
+        return if title.is_empty() { "Thinking" } else { title }
+    }
+    let i = a.entries.len()
+    while i > a.turn_start {
+        i -= 1
+        let e = a.entries[i]
+        if e.spoken { continue }
+        if e.role == .Assistant { return "Writing" }
+        if e.role == .Reasoning { return "Working" }
+        if e.role == .Tool { return if e.running { tool_doing(e) } else { "Working" } }
+    }
+    "Working"
+}
+priv fn tool_doing(e: Entry) -> str {
+    if !e.actions.is_empty() {
+        let last = e.actions[e.actions.len()-1]
+        let verb = match last.kind { "read" => "Reading", "list" => "Listing", _ => "Searching" }
+        return "$verb ${last.text}"
+    }
+    if e.kind == .FileChange { return "Editing files" }
+    if e.kind == .CollabAgentToolCall { return e.summary.clone() }
+    "Running ${command_text(e.title)}"
+}

@@ -1,0 +1,139 @@
+namespace engine
+
+priv fn restored_run() -> session.App {
+    let a = live()
+    let thread = "{\"id\":\"t\",\"status\":{\"type\":\"active\"},\"turns\":[{\"id\":\"A\",\"status\":\"inProgress\",\"items\":[]}]}"
+    resume_turn(mut a,std.json.Value.parse(thread) ?? .Null)
+    a
+}
+priv const IDLE_THREAD: str = "{\"method\":\"thread/status/changed\",\"params\":{\"threadId\":\"t\",\"status\":{\"type\":\"idle\"}}}"
+priv fn ended(turn: str) -> str { "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"$turn\",\"status\":\"completed\"}}}" }
+
+test "an idle thread ends only the turn that came with the history" {
+    let a = restored_run()
+    assert a.busy && a.turn_id == "A"
+    receive(mut a,ended("A"))
+    assert !a.busy
+    begin_turn(mut a,"next",.Code)
+    let id = a.start_id.clone()
+    receive(mut a,IDLE_THREAD)
+    assert a.busy && a.start_id == id
+    receive(mut a,"{\"id\":$id,\"result\":{\"turn\":{\"id\":\"B\"}}}")
+    assert a.busy && a.turn_id == "B"
+    receive(mut a,IDLE_THREAD)
+    assert a.busy
+    receive(mut a,ended("B"))
+    assert !a.busy && a.info.completed
+    // The restored turn itself still ends this way.
+    let b = restored_run()
+    receive(mut b,IDLE_THREAD)
+    assert !b.busy
+}
+
+priv fn output(turn: str,id: str,text: str) -> str {
+    "{\"method\":\"item/commandExecution/outputDelta\",\"params\":{\"threadId\":\"t\",\"turnId\":\"$turn\",\"itemId\":\"$id\",\"delta\":\"$text\"}}"
+}
+priv const TOOL_ITEM: str = "\"type\":\"commandExecution\",\"id\":\"s1\",\"command\":\"ls\""
+
+test "a finished shell command leaves its item ID to later tools and shells" {
+    let a = live()
+    begin_turn(mut a,"one",.Code)
+    receive(mut a,"{\"id\":3,\"result\":{\"turn\":{\"id\":\"u\"}}}")
+    shell(mut a,"git status")
+    receive(mut a,item_event("item/started","u","{$SHELL_ITEM,\"status\":\"inProgress\"}"))
+    receive(mut a,ended("u"))
+    // It outlives its turn, and the next turn runs a tool with the same ID.
+    begin_turn(mut a,"two",.Code)
+    let id = a.start_id.clone()
+    receive(mut a,"{\"id\":$id,\"result\":{\"turn\":{\"id\":\"v\"}}}")
+    receive(mut a,item_event("item/started","v","{$TOOL_ITEM,\"status\":\"inProgress\"}"))
+    receive(mut a,output("v","s1","tool "))
+    receive(mut a,output("u","s1","shell"))
+    receive(mut a,output("v","s1","more"))
+    assert a.entries[1].shell && a.entries[1].text == "shell"
+    let tool = a.entries.len()-1
+    assert !a.entries[tool].shell && a.entries[tool].text == "tool more"
+    receive(mut a,item_event("item/completed","u","{$SHELL_ITEM,\"status\":\"completed\"}"))
+    assert !a.entries[1].running && a.entries[tool].running
+    receive(mut a,output("v","s1"," end"))
+    assert a.entries[tool].text == "tool more end" && a.entries[1].text == "shell"
+    receive(mut a,ended("v"))
+    // A new shell command with that ID gets a row of its own.
+    shell(mut a,"make")
+    receive(mut a,"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"w\",\"status\":\"inProgress\"}}}")
+    receive(mut a,item_event("item/started","w","{$SHELL_ITEM,\"status\":\"inProgress\"}"))
+    receive(mut a,output("w","s1","built"))
+    let last = a.entries.len()-1
+    assert last > tool && a.entries[last].original == "make" && a.entries[last].text == "built"
+    assert a.entries[1].text == "shell" && a.entries[1].original == "git status"
+}
+
+test "output that names no turn needs exactly one live shell command" {
+    let a = live()
+    a.live_shells = [session.LiveShell { id:"s1",turn:"u" }]
+    assert live_shell(a,"s1","") is .Some(_) && live_shell(a,"s1","v") is .None && live_shell(a,"s2","") is .None
+    a.live_shells.push(session.LiveShell { id:"s1",turn:"v" })
+    assert live_shell(a,"s1","") is .None && live_shell(a,"s1","v") is .Some(_)
+}
+
+test "the shared routing header preserves wire IDs and prioritizes a server request" {
+    let n = destination("{\"id\":41,\"result\":{}}")
+    let s = destination("{\"id\":\"41\",\"result\":{}}")
+    assert n.reply && n.id == "41" && s.reply && s.id == "\"41\""
+    let side = destination("{\"id\":\"side-3-41\",\"result\":{}}")
+    assert side.reply && side.serial == 3
+    let request = destination("{\"id\":\"side-3-41\",\"method\":\"unknown/request\",\"params\":{\"threadId\":\"t\"}}")
+    assert !request.reply && request.serial == 0 && request.thread == "t" && request.id == side.id
+    let malformed = "{\"method\":\"unknown/request\",\"id\":41,\"params\":[]}"
+    let a = session.App {}
+    receive(mut a,malformed)
+    assert a.outbox.len() == 1 && a.outbox[0].contains("\"id\":41")
+}
+
+test "one decode of a packet carries what its receivers read" {
+    let delta = destination("{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"x\",\"delta\":\"hi\"}}")
+    assert !delta.reply && delta.thread == "t" && delta.result.is_null() && delta.error.is_null()
+    assert delta.event is .Some(p) && p.threadId == "t" && p.delta is .Some(text) && text == "hi"
+    let usage = destination("{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"t\",\"tokenUsage\":{\"total\":{\"totalTokens\":7}}}}")
+    assert typed_usage(usage) && !typed_usage(delta)
+    assert usage.event is .Some(p) && p.tokenUsage is .Some(v) && usage_snapshot(v).total is .Some(n) && n == 7
+    // The reply's body is the same value that parsing the line gives.
+    let line = "{\"id\":7,\"result\":{\"n\":18446744073709551615,\"f\":-1.5e3,\"s\":\"a\\n\\u00e9\\ud83d\\ude00\",\"l\":[null,true,{}]},\"error\":{\"message\":\"no\"}}"
+    let reply = destination(line)
+    let parsed = std.json.Value.parse(line) ?? .Null
+    assert reply.reply && reply.id == "7" && reply.event is .None
+    assert reply.result.encode() == (parsed.get("result") ?? .Null).encode() && !reply.result.is_null()
+    assert reply.error.encode() == (parsed.get("error") ?? .Null).encode() && field(reply.error,"message") == "no"
+    for empty in ["{\"id\":7,\"result\":null}","{\"id\":7}"] {
+        let none = destination(empty)
+        assert none.reply && none.result.is_null() && none.error.is_null()
+    }
+    // Params without a thread, or of the wrong shape, keep the header and lose only the typed event.
+    let started = destination("{\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"k\"}}}")
+    assert started.method == "thread/started" && started.thread.is_empty() && started.event is .None && !started.reply
+    let nameless = destination("{\"method\":\"x\",\"id\":\"q\",\"params\":{\"threadId\":null}}")
+    assert nameless.method == "x" && nameless.id == "\"q\"" && nameless.event is .None
+    let odd = destination("{\"id\":3,\"method\":7,\"result\":{\"a\":1}}")
+    assert odd.reply && odd.id == "3" && field(odd.result,"a").is_empty() && !odd.result.is_null()
+    let broken = destination("not json")
+    assert broken.reply && broken.id.is_empty() && broken.result.is_null() && broken.event is .None
+}
+
+test "ignored deltas and stale completions leave the current render intact" {
+    let a = family()
+    let version = a.version
+    for line in [
+        "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"root\",\"turnId\":\"stale\",\"itemId\":\"x\",\"delta\":\"skip\"}}",
+        "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"root\",\"turn\":{\"id\":\"stale\",\"status\":\"completed\"}}}",
+        "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"child\",\"turnId\":\"c1\",\"itemId\":\"x\",\"delta\":\"skip\"}}"
+    ] {
+        assert !receive_routed(mut a,line,destination(line))
+        assert a.version == version && a.busy
+    }
+    let title = "{\"method\":\"thread/name/updated\",\"params\":{\"threadId\":\"root\",\"threadName\":\"New title\"}}"
+    assert receive_routed(mut a,title,destination(title))
+    assert a.tag == "New title" && a.version == version
+    let delta = "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"root\",\"turnId\":\"u\",\"itemId\":\"x\",\"delta\":\"keep\"}}"
+    assert receive_routed(mut a,delta,destination(delta))
+    assert a.version > version && a.entries[a.entries.len()-1].text == "keep"
+}

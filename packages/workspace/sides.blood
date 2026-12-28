@@ -1,0 +1,383 @@
+namespace desk
+
+// The primary workspace stays resident. Each temporary fork owns its input,
+// history cache, RPC correlations, decisions, and undo state for its lifetime.
+pub struct Sides {
+    panes: Panes = Panes {}
+    chats: Vec<Workspace> = []
+    mains: Vec<Workspace> = []
+    current: u64 = 0
+    serial: u64 = 0
+    // The last place given out in Sessions.
+    placed: u64 = 0
+    parent: str = ""
+    visible: bool = false
+    focused: bool = false
+    quit_from_side: u64 = 0
+    quit_from_reader: bool = false
+    divider: u64 = 0
+    percent: u64 = 0
+    resizing: bool = false
+    capture: bool = false
+    right: paint.Scene = paint.Scene { cols: 0,rows: 0 }
+}
+
+// Every open conversation in turn: the one in front, the main ones in the
+// background, then the side chats. What covers only some of them says so by
+// the name of its helper, or goes over the lists itself.
+pub fn each(w: Workspace,d: Sides,f: Workspace -> ()) {
+    f(w)
+    for other in d.mains { f(other) }
+    for chat in d.chats { f(chat) }
+}
+pub fn each_mut(mut w: Workspace,mut d: Sides,f: (mut Workspace) -> ()) {
+    f(mut w)
+    others_mut(mut d,f)
+}
+// Whether the step changed any of them. Each has its turn, also after one did.
+pub fn any_mut(mut w: Workspace,mut d: Sides,f: (mut Workspace) -> bool) -> bool {
+    let changed = f(mut w)
+    for other in mut d.mains { if f(mut other) { changed = true } }
+    for chat in mut d.chats { if f(mut chat) { changed = true } }
+    changed
+}
+// All but the one in front.
+pub fn others_mut(mut d: Sides,f: (mut Workspace) -> ()) {
+    for other in mut d.mains { f(mut other) }
+    for chat in mut d.chats { f(mut chat) }
+}
+// The conversation in front and the side chats, but not the main ones in the
+// background.
+pub fn front_and_sides(mut w: Workspace,mut d: Sides,f: (mut Workspace) -> ()) {
+    f(mut w)
+    for chat in mut d.chats { f(mut chat) }
+}
+
+priv fn available(d: Sides) -> bool {
+    d.current < d.chats.len() && d.chats[d.current].a.side.parent == d.parent
+}
+
+priv fn latest_side(mut d: Sides) {
+    d.current = d.chats.len()
+    let i = d.chats.len()
+    while i > 0 {
+        i -= 1
+        if d.chats[i].a.side.parent == d.parent { d.current = i; return }
+    }
+    d.focused = false
+    d.visible = false
+}
+
+priv fn launch(mut w: Workspace,mut d: Sides) {
+    w.side_launch = false
+    let question = w.side_question.clone()
+    w.side_question = ""
+    if question.is_empty() && available(d) {
+        d.visible = true
+        d.focused = true
+        return
+    }
+    d.serial += 1
+    let chat = create(w.prefs.clone(),false)
+    chat.term.mac = w.term.mac
+    chat.term.cmd = w.term.cmd
+    chat.term.still = w.term.still
+    chat.term.ground = w.term.ground
+    chat.term.flat = w.term.flat
+    chat.project = w.project.clone()
+    chat.a.now_ms = w.a.now_ms
+    chat.a.blobs.store = d.serial
+    if !question.is_empty() {
+        chat.a.attachments = w.a.attachments.clone()
+        chat.a.mentioned = w.a.mentioned.clone()
+        w.a.attachments.clear()
+        w.a.mentioned.clear()
+    }
+    engine.fork_side(mut chat.a,w.a,d.serial,question)
+    d.current = d.chats.len()
+    d.chats.push(move chat)
+    d.visible = true
+    d.focused = true
+}
+
+// Changes to a thread that another conversation may list as its agent.
+priv fn overhear(mut w: Workspace,mut d: Sides,line: str,target: engine.Destination) -> bool {
+    let name = target.method
+    if !target.id.is_empty() || name != "thread/started" && name != "thread/status/changed" &&
+        name != "thread/tokenUsage/updated" && name != "thread/closed" { return false }
+    // A usage update was decoded with its packet.
+    let p: std.json.Value = .Null
+    if !engine.typed_usage(target) { p = (std.json.Value.parse(line) ?? .Null).get("params") ?? .Null }
+    if target.thread != w.a.thread_id { engine.observe_routed(mut w.a,target,p) }
+    for other in mut d.mains { if other.a.thread_id != target.thread { engine.observe_routed(mut other.a,target,p) } }
+    true
+}
+priv fn route_main(mut d: Sides,line: str,target: engine.Destination) -> Option<bool> {
+    for other in mut d.mains {
+        if target.reply && target.client == other.a.client || !target.thread.is_empty() &&
+            (target.thread == other.a.thread_id || engine.temporary(other.a,target.thread)) {
+            return .Some(engine.receive_routed(mut other.a,line,target))
+        }
+    }
+    .None
+}
+priv fn route_side(mut d: Sides,line: str,target: engine.Destination) -> Option<bool> {
+    for chat in mut d.chats {
+        if target.serial == chat.a.side.serial || !target.thread.is_empty() && target.thread == chat.a.thread_id {
+            return .Some(engine.receive_routed(mut chat.a,line,target))
+        }
+    }
+    .None
+}
+// A subagent's events and requests belong to the workspace that owns its
+// tree, which may be a background thread or a side chat.
+priv fn route_owner(mut d: Sides,line: str,target: engine.Destination) -> Option<bool> {
+    for other in mut d.mains { if engine.owns(other.a,target.thread) { return .Some(engine.receive_routed(mut other.a,line,target)) } }
+    for chat in mut d.chats { if engine.owns(chat.a,target.thread) { return .Some(engine.receive_routed(mut chat.a,line,target)) } }
+    .None
+}
+pub fn route(mut w: Workspace,mut d: Sides,line: str) -> bool {
+    let target = engine.destination(line)
+    if d.chats.is_empty() && d.mains.is_empty() { return engine.receive_routed(mut w.a,line,target) }
+    // One login serves every thread, including those with a cached model list.
+    if target.broadcast {
+        each_mut(mut w,mut d) { one => { let _ = engine.receive_routed(mut one.a,line,target) } }
+        return true
+    }
+    let observed = overhear(mut w,mut d,line,target)
+    if target.serial == 0 {
+        if route_main(mut d,line,target) is .Some(changed) { return changed || observed }
+        if target.reply && target.client != w.a.client { return false }
+    }
+    if target.serial != 0 || !target.thread.is_empty() && target.thread != w.a.thread_id {
+        // Stale responses cannot collide with the numeric IDs used by main.
+        if route_side(mut d,line,target) is .Some(changed) { return changed || observed }
+        if target.serial != 0 { return false }
+    }
+    if !target.thread.is_empty() && target.thread != w.a.thread_id && !engine.owns(w.a,target.thread) {
+        if route_owner(mut d,line,target) is .Some(changed) { return changed || observed }
+    }
+    engine.receive_routed(mut w.a,line,target) || observed
+}
+
+// The connection is shared, so it ends for every conversation. One that is
+// offline already said why.
+pub fn disconnect(mut w: Workspace,mut d: Sides,message: str = session.LOST) {
+    each_mut(mut w,mut d) { one => if !one.a.offline { session.disconnected(mut one.a,message) } }
+}
+
+priv fn drain(mut w: Workspace,mut a: session.App) {
+    a.now_ms = w.a.now_ms
+    for line in a.outbox { w.a.outbox.push(line.clone()) }
+    a.outbox.clear()
+}
+// Everything goes out through the conversation in front: first what the side
+// chats have to send, then the main ones in the background.
+pub fn collect(mut w: Workspace,mut d: Sides) {
+    for chat in mut d.chats { drain(mut w,mut chat.a) }
+    for other in mut d.mains { drain(mut w,mut other.a) }
+}
+
+// Every conversation shares the terminal's background, including ones opened later.
+pub fn set_ground(mut w: Workspace,mut d: Sides,rgb: Option<u32>) -> bool {
+    let same = match (w.term.ground,rgb) {
+        (.Some(a),.Some(b)) => a == b
+        (.None,.None) => true
+        _ => false
+    }
+    each_mut(mut w,mut d) { one => one.term.ground = rgb }
+    !same
+}
+
+// How many colors the terminal draws is known once, before the first frame.
+pub fn set_flat(mut w: Workspace,mut d: Sides,flat: bool) {
+    each_mut(mut w,mut d) { one => one.term.flat = flat }
+}
+
+pub fn pending_sides(d: Sides) -> bool {
+    for other in d.mains {
+        if other.a.busy || !other.a.outbox.is_empty() || !other.a.rpc.is_empty() { return true }
+    }
+    for chat in d.chats {
+        if chat.a.busy || !chat.a.side.id.is_empty() || !chat.a.rpc.is_empty() ||
+            !chat.a.inventory.id.is_empty() || !chat.a.outbox.is_empty() { return true }
+    }
+    false
+}
+
+priv fn side_list(d: Sides) -> Vec<session.Choice> {
+    let rows: Vec<session.Choice> = []
+    for chat in d.chats {
+        if chat.a.side.parent != d.parent { continue }
+        let name = chat.a.side.question.clone()
+        if name.is_empty() && !chat.a.entries.is_empty() { name = chat.a.entries[0].text.clone() }
+        let serial = chat.a.side.serial
+        rows.push(session.Choice { label: "$serial  $name",description: status(chat),value: "$serial" })
+    }
+    rows
+}
+
+priv fn shift_side(mut d: Sides,serial: u64) {
+    for j in 0..d.chats.len() {
+        if d.chats[j].a.side.serial == serial && d.chats[j].a.side.parent == d.parent {
+            d.current = j
+            d.focused = true
+            d.visible = true
+            return
+        }
+    }
+}
+
+priv fn ask_stop_all(mut w: Workspace) {
+    w.a.interrupt.force_stop = false
+    simple(mut w,STOP_ALL_MENU,"Cancel|Stop all")
+}
+// What was asked for, here or in the side chat that has the keyboard.
+priv fn side_wishes(mut w: Workspace,mut d: Sides) -> (str,u64) {
+    let action = std.mem.take(mut w.side_action)
+    let choice = w.side_choice
+    w.side_choice = 0
+    if !d.focused || !available(d) { return (action,choice) }
+    let i = d.current
+    if !d.chats[i].side_action.is_empty() { action = std.mem.take(mut d.chats[i].side_action) }
+    if d.chats[i].side_choice > 0 {
+        choice = d.chats[i].side_choice
+        d.chats[i].side_choice = 0
+    }
+    if d.chats[i].a.interrupt.force_stop { ask_stop_all(mut d.chats[i]) }
+    (action,choice)
+}
+priv fn choose_side(mut w: Workspace,mut d: Sides) {
+    let rows = side_list(d)
+    if rows.is_empty() { w.a.hint = "Use /side to start a conversation" }
+    else if d.focused && available(d) { open(mut d.chats[d.current],SIDE_CHATS_MENU,move rows) }
+    else { open(mut w,SIDE_CHATS_MENU,move rows) }
+}
+priv fn to_waiting_side(mut d: Sides) {
+    let i = d.current
+    for j in 0..d.chats.len() {
+        if d.focused && j == i { continue }
+        if d.chats[j].a.side.parent == d.parent && session.waiting(d.chats[j].a) {
+            d.current = j
+            d.visible = true
+            d.focused = true
+            return
+        }
+    }
+}
+priv fn resize_side(mut w: Workspace,mut d: Sides,wider: bool) {
+    if d.divider == 0 {
+        let hint = if d.visible { "One chat fills this window. There is nothing to resize." } else { "The side chat is hidden    ${with_key(key_for(w,"global.toggle_side_conversation"),"Show it")}" }
+        if d.focused { d.chats[d.current].a.hint = hint } else { w.a.hint = hint }
+        return
+    }
+    let percent = if d.percent == 0 { 33u64 } else { d.percent }
+    d.percent = if wider { paint.min(90,percent+5) } else { paint.max(10,paint.sub(percent,5)) }
+}
+priv fn side_used(chat: Workspace) -> bool {
+    !chat.a.entries.is_empty() || !chat.a.side.question.is_empty() || !chat.prompt.is_empty() ||
+        !chat.a.queued.is_empty() || !chat.a.attachments.is_empty() || !chat.a.mentioned.is_empty() || chat.a.busy
+}
+priv fn close_side_chat(mut d: Sides,ask: bool) {
+    let i = d.current
+    if ask && side_used(d.chats[i]) {
+        d.visible = true
+        d.focused = true
+        let choices = if d.chats[i].a.busy { "Keep chat|Stop and discard history" } else { "Keep chat|Discard chat and history" }
+        simple(mut d.chats[i],CLOSE_SIDE_MENU,choices)
+    } else if d.chats[i].a.side.phase == .Forking || d.chats[i].a.side.phase == .Injecting {
+        d.visible = false
+        d.focused = false
+        d.chats[i].a.side.close_after_stop = true
+    } else { engine.close_side(mut d.chats[i].a) }
+}
+priv fn side_actions(mut w: Workspace,mut d: Sides) {
+    if w.side_launch { launch(mut w,mut d) }
+    let (action,choice) = side_wishes(mut w,mut d)
+    if w.a.interrupt.force_stop && (!d.chats.is_empty() || !d.mains.is_empty()) { ask_stop_all(mut w) }
+    if choice > 0 { shift_side(mut d,choice) }
+    if action == "abort" { w.a.interrupt.force_stop = true; return }
+    if action == "choose" { choose_side(mut w,mut d) }
+    if !available(d) {
+        if action == "hide" || action == "close" || action == "widen" || action == "narrow" { w.a.hint = "No side chat here    /side Start one" }
+        return
+    }
+    if action == "attention" { to_waiting_side(mut d) }
+    else if action == "toggle" { d.focused = !d.focused; d.visible = true }
+    else if action == "hide" { d.visible = false; d.focused = false }
+    else if action == "widen" || action == "narrow" { resize_side(mut w,mut d,action == "widen") }
+    else if action == "close" || action == "discard" { close_side_chat(mut d,action == "close") }
+}
+
+// Preserve the attempted question in its own composer when returning
+// it to main would overwrite or attach files to a different draft.
+priv fn keep_failed(mut chat: Workspace) {
+    let question = chat.a.side.question.clone()
+    let error = chat.a.side.error.clone()
+    session.notice(mut chat.a,"Side chat failed: $error\nUnsent question: $question")
+    chat.a.side.phase = .Open
+    chat.a.thread_id = ""
+    chat.a.offline = true
+    if chat.prompt.is_empty() { chat.prompt.set_text(question) }
+}
+priv fn drop_side(mut w: Workspace,mut d: Sides,i: u64,failed: bool) {
+    let gone = d.chats.remove(i) ?? { return }
+    for line in gone.a.outbox { w.a.outbox.push(line.clone()) }
+    if i == d.current {
+        d.focused = false
+        d.visible = false
+        latest_side(mut d)
+    } else if d.current > i { d.current -= 1 }
+    if !failed { return }
+    w.a.hint = "Side chat failed: ${gone.a.side.error}"
+    if gone.a.side.question.is_empty() { return }
+    let draft = "/side ${gone.a.side.question}"
+    w.prompt.set_text(draft)
+    for image in gone.a.attachments { w.a.attachments.push(image.clone()) }
+    for skill in gone.a.mentioned { w.a.mentioned.push(skill.clone()) }
+}
+priv fn has_unsent(w: Workspace) -> bool { !w.prompt.is_empty() || !w.a.attachments.is_empty() || !w.a.mentioned.is_empty() }
+priv fn sync_side(mut w: Workspace,mut d: Sides,i: u64) {
+    if w.a.offline && !d.chats[i].a.offline { session.disconnected(mut d.chats[i].a) }
+    let phase = d.chats[i].a.side.phase
+    if phase == .Failed && (d.chats[i].a.side.parent != w.a.thread_id || has_unsent(w) || !d.chats[i].prompt.is_empty()) { keep_failed(mut d.chats[i]) }
+    else if phase == .Closed || phase == .Failed { drop_side(mut w,mut d,i,phase == .Failed) }
+    else {
+        // In a narrow window only one of the two chats is on screen.
+        let shown = d.visible && available(d) && i == d.current && (d.divider > 0 || d.focused)
+        sync(mut d.chats[i],shown)
+    }
+}
+// What the main conversation and the side chat each say about the other.
+priv fn tell_peers(mut w: Workspace,mut d: Sides) {
+    w.peer = ""
+    if !available(d) { return }
+    let state = status(d.chats[d.current])
+    w.peer = if state == "Waiting for you" { "Side needs input" } else { "Side  $state" }
+    let waiting = ""
+    for chat in d.chats {
+        if chat.a.side.parent != d.parent || !session.waiting(chat.a) { continue }
+        w.peer = "Side ${chat.a.side.serial} needs input"
+        if chat.a.side.serial != d.chats[d.current].a.side.serial { waiting = w.peer.clone(); break }
+    }
+    d.chats[d.current].peer = if session.waiting(w.a) { "Main needs input" } else if !waiting.is_empty() { waiting.clone() } else if session.voice_on(w.a) { "Main  Voice on" }
+        // The microphone is open until the helper lets go of it.
+        else if w.a.voice.open { "Main  Ending voice" } else { "Main  ${status(w)}" }
+}
+pub fn sync_sides(mut w: Workspace,mut d: Sides) {
+    sync_threads(mut w,mut d)
+    if d.parent != w.a.thread_id {
+        d.parent = w.a.thread_id.clone()
+        d.focused = false
+        d.visible = false
+        latest_side(mut d)
+    }
+    for chat in mut d.chats { keep_usage(mut chat) }
+    if w.side_launch { launch(mut w,mut d) }
+    let i = d.chats.len()
+    while i > 0 {
+        i -= 1
+        sync_side(mut w,mut d,i)
+    }
+    tell_peers(mut w,mut d)
+}

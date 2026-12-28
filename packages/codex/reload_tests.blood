@@ -1,0 +1,27 @@
+namespace engine
+
+// The conversation is read again after another window dropped its newest turn.
+priv const HISTORY: str = "{\"thread\":{\"id\":\"t\",\"turns\":[{\"id\":\"one\",\"status\":\"completed\",\"items\":[{\"type\":\"userMessage\",\"id\":\"u\",\"content\":[{\"type\":\"text\",\"text\":\"Go\"}]},{\"type\":\"agentMessage\",\"id\":\"m\",\"text\":\"Which colour?\",\"delivery\":\"async\",\"questions\":[{\"title\":\"Which colour?\"}]}ANSWER]}]}}"
+priv const REPLY: str = ",{\"type\":\"userMessage\",\"id\":\"r\",\"content\":[{\"type\":\"text\",\"text\":\"<send_user_message_question_reply>[{\\\"answer\\\":\\\"red\\\",\\\"question\\\":\\\"Which colour?\\\",\\\"questionItemId\\\":\\\"q\\\"}]</send_user_message_question_reply>\"}]}"
+
+test "a half-written answer survives when the conversation is read again" {
+    for answered in [false,true] {
+        let a = session.App { ready:true,thread_id:"t" }
+        a.entries.push(session.Entry { role:.User,text:"Go",turn:"one" })
+        let q = session.Pending { id:"q",title:"",details:"",deferred:true,message_turn:"one",draft:"dark re",
+            questions:[session.Question { id:"q",question:"Which colour?",isSecret:.None,options:.None }] }
+        session.record_questions(mut a,mut q,"one")
+        a.inbox.push(move q)
+        a.entries.push(session.Entry { role:.User,text:"More",turn:"two" })
+        // Also one that is open for typing at that moment.
+        open_question(mut a,"q")
+        receive(mut a,"{\"method\":\"thread/reverted\",\"params\":{\"threadId\":\"t\"}}")
+        let id = a.rpc[a.rpc.len()-1].id.clone()
+        receive(mut a,"{\"id\":$id,\"result\":${HISTORY.replace("ANSWER",if answered { REPLY } else { "" })}}")
+        assert a.ready && a.inbox.len() == (if answered { 0u64 } else { 1u64 })
+        if answered { continue }
+        assert a.inbox[0].draft == "dark re" && !a.inbox[0].expired
+        let i = a.inbox[0].entry ?? 99
+        assert i < a.entries.len() && a.entries[i].role == .Questions && a.entries[i].question_key == "q"
+    }
+}

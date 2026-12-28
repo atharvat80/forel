@@ -1,0 +1,479 @@
+namespace desk
+
+priv fn tree(mut w: Workspace,mut d: Sides,cols: u64 = 160,rows: u64 = 36) -> paint.Scene {
+    // The first frame adopts the conversation and closes what was open.
+    let _ = windows(mut w,mut d,cols,rows)
+    if !w.team.open { open_team(mut w) }
+    windows(mut w,mut d,cols,rows)
+}
+priv fn lay(w: Workspace,s: paint.Scene) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in w.history.rows { if r.action == .ShowAgents || r.action == .ShowAgent { out.push(paint.row_text(r)) } }
+    let _ = s
+    out
+}
+
+test "agents are a tree in the conversation, with Main first and nested ones below their parent" {
+    let w = fixture()
+    let d = Sides {}
+    w.a.info.agents.push(session.Agent { id:"kid",parent:"atlas",name:"Echo",state:.Running,action:"Reading retry.ts" })
+    w.a.info.agents_version += 1
+    let s = tree(mut w,mut d)
+    let rows = lay(w,s)
+    assert rows.len() == 5 && rows[0].starts_with("Main  4 agents") && rows[0].contains("2 working, 1 failed, 1 done")
+    assert rows[1].contains("Atlas") && rows[2].starts_with("└ ● Echo") && rows[2].contains("Reading retry.ts")
+    // Everything around it stays: the panes, the conversation and the draft.
+    assert has(s,"Inspector") && has(s,"Inspecting the event cursor") && has(s,"Ask Codex") && w.team.id == "atlas"
+    assert reads(s,"↵ Open") && hit_of(s,.Team(.Stop)).w > 0 && hit_of(s,.Team(.Message)).w > 0
+    dispatch_key(mut w,mut d,s,terminal.KEY_DOWN)
+    assert w.team.id == "kid"
+    dispatch_key(mut w,mut d,s,terminal.KEY_END)
+    assert w.team.id == "vega"
+    let last = tree(mut w,mut d)
+    // Vega finished, so there is nothing to stop.
+    assert hit_of(last,.Team(.Stop)).w == 0 && hit_of(last,.Team(.Message)).w > 0
+    let narrow = tree(mut w,mut d,60,24)
+    assert has(narrow,"Atlas") && reads(narrow,"Main  4 agents")
+    dispatch_key(mut w,mut d,narrow,terminal.KEY_ESCAPE)
+    assert !w.team.open
+}
+
+test "leaving the tree returns to the same place in the conversation" {
+    let w = fixture()
+    let d = Sides {}
+    for i in 0..60 { w.a.entries.push(session.Entry { role:.Assistant,text:"Later message $i" }) }
+    w.a.version += 1
+    let _ = windows(mut w,mut d,120,30)
+    w.a.following = false
+    w.a.scroll = 40
+    let before = windows(mut w,mut d,120,30)
+    assert w.a.scroll == 40 && !has(before,"Atlas  ")
+    let s = tree(mut w,mut d,120,30)
+    assert w.a.scroll != 40 && team_row(w) >= w.a.scroll && team_row(w) < w.a.scroll+w.chat_height
+    dispatch_key(mut w,mut d,s,terminal.KEY_ENTER)
+    let read = windows(mut w,mut d,120,30)
+    assert d.panes.reader && has(read,"‹ Main")
+    dispatch_key(mut w,mut d,read,terminal.KEY_ESCAPE)
+    let back = windows(mut w,mut d,120,30)
+    assert !d.panes.reader && w.team.open && w.team.id == "atlas"
+    dispatch_key(mut w,mut d,back,terminal.KEY_ESCAPE)
+    let _ = windows(mut w,mut d,120,30)
+    assert w.a.scroll == 40 && !w.a.following
+}
+
+test "stopping an agent needs a confirmation and a working agent" {
+    let w = fixture()
+    let d = Sides {}
+    let s = tree(mut w,mut d)
+    let i = session.agent_index(w.a,"atlas")
+    w.a.info.agents[i].turn = "child-turn"
+    w.a.demo = false
+    w.a.ready = true
+    w.a.outbox.clear()
+    dispatch_key(mut w,mut d,s,'i')
+    assert has(tree(mut w,mut d),"Stop Atlas?")
+    dispatch_key(mut w,mut d,s,terminal.KEY_ENTER)
+    assert w.team.confirm.is_empty() && w.a.outbox.is_empty()
+    dispatch_key(mut w,mut d,s,'i')
+    dispatch_key(mut w,mut d,s,'y')
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("turn/interrupt") && w.a.outbox[0].contains("child-turn")
+    w.team.id = "nova"
+    dispatch_key(mut w,mut d,s,'i')
+    assert w.team.confirm.is_empty()
+}
+
+test "an agent's row offers Stop and Message to the pointer" {
+    let w = fixture()
+    let d = Sides {}
+    let s = windows(mut w,mut d,100,36)
+    let row = hit_of(s,.ShowAgent)
+    mouse(mut w,s,terminal.MOUSE_MOVE,0,row.x+4,row.y)
+    let over = windows(mut w,mut d,100,36)
+    let stop = hit_of(over,.Team(.Stop))
+    assert stop.y == row.y && hit_of(over,.Team(.Message)).x > stop.x && !w.team.open
+    mouse(mut w,over,terminal.MOUSE_PRESS,0,stop.x,stop.y)
+    let ask = windows(mut w,mut d,100,36)
+    assert has(ask,"Stop Atlas?") && w.team.open
+    let keep = hit_of(ask,.Team(.Keep))
+    mouse(mut w,ask,terminal.MOUSE_PRESS,0,keep.x,keep.y)
+    assert w.team.confirm.is_empty()
+    let next = windows(mut w,mut d,100,36)
+    let message = hit_of(next,.Team(.Message))
+    mouse(mut w,next,terminal.MOUSE_PRESS,0,message.x,message.y)
+    assert w.team.writing && reads(windows(mut w,mut d,100,36),"To Atlas")
+    // The row itself opens the transcript, and pressing elsewhere lets go.
+    mouse(mut w,next,terminal.MOUSE_PRESS,0,row.x+4,row.y)
+    assert w.pane_action == "agent"
+    mouse(mut w,next,terminal.MOUSE_PRESS,0,4,w.chat_top)
+    assert !w.team.open && !w.team.writing
+}
+
+test "a message to a newer agent becomes a draft and never replaces one" {
+    let w = fixture()
+    let d = Sides {}
+    w.prompt.set_text("unsent")
+    let s = tree(mut w,mut d)
+    dispatch_key(mut w,mut d,s,'m')
+    let word: Vec<u32> = ['h','i']
+    for c in word { dispatch_key(mut w,mut d,s,c) }
+    dispatch_key(mut w,mut d,s,terminal.KEY_ENTER)
+    assert w.team.open && w.prompt.text() == "unsent" && w.team.message.text() == "hi"
+    w.prompt.clear()
+    dispatch_key(mut w,mut d,s,terminal.KEY_ENTER)
+    assert !w.team.open && w.prompt.text() == "Tell Atlas: hi" && w.a.outbox.is_empty()
+}
+
+test "an agent's request is answered above the composer, from the tree or its transcript" {
+    for reading in [false,true] {
+        let w = fixture()
+        let d = Sides {}
+        let ask = approval("7",false)
+        ask.thread = "vega"
+        ask.agent = "Vega"
+        w.a.requests.push(ask)
+        sync(mut w)
+        let s = tree(mut w,mut d)
+        // The agent that needs you is selected first.
+        assert w.team.id == "vega" && has(s,"pnpm test --all")
+        if reading {
+            dispatch_key(mut w,mut d,s,terminal.KEY_ENTER)
+            s = windows(mut w,mut d,160,36)
+            assert d.panes.reader && has(s,"‹ Main") && has(s,"pnpm test --all")
+        }
+        dispatch_key(mut w,mut d,s,'y')
+        assert w.a.requests.is_empty() && w.a.outbox[w.a.outbox.len()-1].contains("accept")
+        assert d.panes.reader == reading && w.team.open
+    }
+    // Another agent's transcript only says who waits.
+    let w = fixture()
+    let d = Sides {}
+    let ask = approval("7",false)
+    ask.thread = "vega"
+    ask.agent = "Vega"
+    w.a.requests.push(ask)
+    sync(mut w)
+    let _ = tree(mut w,mut d)
+    w.agent_target = "atlas"
+    open_reader(mut w,mut d.panes)
+    let s = windows(mut w,mut d,160,36)
+    assert has(s,"Vega needs you") && !has(s,"pnpm test --all")
+    dispatch_key(mut w,mut d,s,'y')
+    assert w.a.requests.len() == 1
+}
+
+test "an agent whose instructions are encrypted still says what it is working on" {
+    let w = fixture()
+    let d = Sides {}
+    w.a.demo = false
+    w.a.ready = true
+    // Found by asking Codex, so no message here started it.
+    w.a.info.agents.push(session.Agent { id:"boole",parent:w.a.thread_id.clone(),name:"Boole",path:"/root/draw_animals",state:.Interrupted })
+    w.agent_target = "boole"
+    let found = tree(mut w,mut d)
+    assert w.team.id == "boole" && has(found,"Boole") && reads(found,"draw animals")
+    w.agent_target = "boole"
+    open_reader(mut w,mut d.panes)
+    let call = w.a.info.reads[w.a.info.reads.len()-1].id.clone()
+    let edit = "{\"turnId\":\"t\",\"item\":{\"type\":\"fileChange\",\"id\":\"f\",\"status\":\"completed\",\"changes\":[{\"path\":\"${w.a.project}/src/pet.ts\",\"kind\":{\"type\":\"add\"},\"diff\":\"one\"}]}}"
+    engine.receive(mut w.a,"{\"id\":$call,\"result\":{\"data\":[$edit]}}")
+    let s = windows(mut w,mut d,160,40)
+    assert has(s,"Boole") && has(s,"draw animals") && has(s,"Stopped") && has(s,"Codex encrypts what it tells this agent")
+    assert has(s,"src/pet.ts") && !has(s,"${w.a.project}/src")
+    // Reading it again does not repeat the note.
+    engine.agent_page(mut w.a,false)
+    let again = w.a.info.reads[w.a.info.reads.len()-1].id.clone()
+    engine.receive(mut w.a,"{\"id\":$again,\"result\":{\"data\":[$edit]}}")
+    assert w.a.info.transcript.len() == 2 && w.a.info.transcript[0].key == "sealed"
+}
+
+test "without agents the tree says so, and opens once Codex finds one" {
+    let b = idle_bench()
+    b.w.pane_action = "agents"
+    pane_actions(mut b.w,mut b.d)
+    assert !b.w.team.open && b.w.team.pending && has(b.draw(),"Looking for agents")
+    let id = b.w.a.info.reads[b.w.a.info.reads.len()-1].id.clone()
+    engine.receive(mut b.w.a,"{\"id\":$id,\"result\":{\"data\":[]}}")
+    let _ = tick_panes(mut b.w,mut b.d,b.now)
+    assert !b.w.team.pending && b.w.a.hint.contains("No agents yet")
+    b.w.team.pending = true
+    b.w.a.info.agents.push(session.Agent { id:"one",name:"Scout",parent:"t",state:.Running })
+    let _ = tick_panes(mut b.w,mut b.d,b.now)
+    assert b.w.team.open && has(b.draw(),"Scout")
+}
+
+test "finished work opens at its prompt and running work at its latest step until the user scrolls" {
+    let w = fixture()
+    let d = Sides {}
+    let _ = windows(mut w,mut d,160,36)
+    for (id,start) in [("nova",true),("atlas",false)] {
+        w.agent_target = id.clone()
+        open_reader(mut w,mut d.panes)
+        for i in 0..60 { w.a.info.transcript.push(session.Entry { key:"more$i",role:.Assistant,text:"Step $i" }) }
+        w.a.info.transcript_version += 1
+        let _ = windows(mut w,mut d,160,36)
+        assert (d.panes.agent.top == 0) == start && d.panes.agent.end > 0
+        // Older history arrives above what is on screen.
+        for i in 0..5 { w.a.info.transcript.insert(0,session.Entry { key:"old$i",role:.Assistant,text:"Older $i" }) ?? { return } }
+        w.a.info.transcript_version += 1
+        let s = windows(mut w,mut d,160,36)
+        assert (d.panes.agent.top == 0) == start && (d.panes.agent.top == d.panes.agent.end) != start
+        dispatch_key(mut w,mut d,s,terminal.KEY_PAGE_UP)
+        dispatch_key(mut w,mut d,s,terminal.KEY_PAGE_DOWN)
+        assert d.panes.agent.hold.is_empty()
+    }
+}
+
+test "the side panes stay beside a transcript and keep working" {
+    let w = fixture()
+    let d = Sides {}
+    let _ = windows(mut w,mut d,172,36)
+    w.agent_target = "nova"
+    open_reader(mut w,mut d.panes)
+    let s = windows(mut w,mut d,172,36)
+    assert d.panes.dock_left > 0 && d.panes.dock_right > 0 && d.panes.right.title == "Nova"
+    assert has(s,"Test duplicate events")
+    assert !has(s,"Ask Codex")
+    // Text is selected where the pointer is, not beside it.
+    let row = for j in 0..d.panes.agent.cache.rows.len() { if !d.panes.agent.cache.rows[j].spacer { break j } } else { 0u64 }
+    let y = d.panes.agent.y+row
+    let text = paint.row_text(d.panes.agent.cache.rows[row])
+    for (kind,col) in [(terminal.MOUSE_PRESS,0u64),(terminal.MOUSE_DRAG,6),(terminal.MOUSE_RELEASE,6)] {
+        let x = d.panes.dock_left+d.panes.agent.x+2+col
+        let ev = terminal.Event.Mouse { kind,button:0,col:x.to_u32(),row:y.to_u32(),mods:0,sub_x:0,sub_y:0 }
+        dispatch(mut w,mut d,s,ev,std.bytes.Bytes.new())
+    }
+    assert !w.copying().is_empty() && text.contains(w.copying()) && d.panes.agent.start_col == 2
+    // Keys go to a pane once it is pressed, and Esc there keeps the transcript.
+    d.panes.focus = "right"
+    dispatch_key(mut w,mut d,s,terminal.KEY_ESCAPE)
+    assert d.panes.reader && d.panes.focus.is_empty()
+    // Another agent in the Inspector replaces this one.
+    inspector_action(mut w,mut d.panes,PaneRow { label:"",action:"agent",value:"vega" })
+    assert d.panes.reader && w.a.info.selected == "vega"
+}
+
+// A row of the Inspector, at a column of the pane counted from its right edge.
+priv fn on_right(mut b: Bench,kind: u8,row: u64,back: u64) -> paint.Scene {
+    let s = b.draw()
+    let _ = panel_mouse(mut b.w,mut b.d,s,kind,0,b.cols-back,s.header_height+1+row-b.d.panes.right.top)
+    b.draw()
+}
+priv fn agents_bench(cols: u64 = 160,rows: u64 = 48) -> Bench {
+    let b = quiet_bench(cols,rows)
+    b.w.a.info.agents.push(session.Agent { id:"one",name:"Scout",parent:"t",state:.Running,action:"Reading panes" })
+    let _ = b.draw()
+    b
+}
+
+test "refresh shows on the Agents heading only while that section is in use" {
+    assert paint.width(paint.REFRESH) == 1
+    let b = agents_bench()
+    let head = pane_row(b.d.panes.right,"section","agents")
+    let scout = pane_row(b.d.panes.right,"agent","one")
+    let access = pane_row(b.d.panes.right,"section","access")
+    let count = paint.row_text(b.d.panes.right.lines[head].visual)
+    assert !has(b.draw(),paint.REFRESH) && count.ends_with(" 1") && !has(b.draw(),"Refresh agents")
+    for row in [head,scout] { assert has(on_right(mut b,terminal.MOUSE_MOVE,row,20),paint.REFRESH) }
+    let s = on_right(mut b,terminal.MOUSE_MOVE,head,20)
+    // It leaves the count where it was, with room between the two.
+    let icon = for r in s.runs { if r.text == paint.REFRESH { break r.x } } else { 0u64 }
+    assert paint.row_text(b.d.panes.right.lines[head].visual) == count && icon == b.cols-6
+    for row in [scout+1,access,access+1] { assert !has(on_right(mut b,terminal.MOUSE_MOVE,row,20),paint.REFRESH) }
+    let _ = on_right(mut b,terminal.MOUSE_MOVE,head,20)
+    assert !has(on_right(mut b,terminal.MOUSE_LEAVE,head,20),paint.REFRESH)
+    // The keyboard brings it out as well.
+    b.d.panes.focus = "right"
+    b.d.panes.right.cursor = scout
+    assert has(b.draw(),paint.REFRESH)
+    b.d.panes.right.cursor = access
+    assert !has(b.draw(),paint.REFRESH)
+    // A click leaves the keyboard with the composer, so it goes with the pointer.
+    let _ = on_right(mut b,terminal.MOUSE_PRESS,head,6)
+    assert !has(on_right(mut b,terminal.MOUSE_MOVE,access,20),paint.REFRESH) && b.d.panes.focus == "right"
+}
+
+test "the refresh button asks Codex for the agents and the rest of the heading folds" {
+    for agents in [true,false] {
+        let b = agents_bench()
+        if !agents { b.w.a.info.agents.clear(); let _ = b.draw() }
+        let head = pane_row(b.d.panes.right,"section","agents")
+        let sent = b.w.a.outbox.len()
+        let back = if agents { 6u64 } else { 3u64 }
+        let _ = on_right(mut b,terminal.MOUSE_PRESS,head,back)
+        assert b.w.a.outbox.len() == sent+1 && b.w.a.outbox[sent].contains("thread/loaded/list")
+        assert !b.d.panes.right.collapsed.contains("agents") && b.d.panes.right.lines[head].icon == "…"
+        reply_list(mut b,"{\"data\":[]}")
+        assert b.d.panes.right.lines[head].icon == paint.REFRESH
+        let _ = on_right(mut b,terminal.MOUSE_PRESS,head,20)
+        assert b.d.panes.right.collapsed.contains("agents") && b.w.a.outbox.len() == sent+1
+        // Folded, it refreshes without opening the section.
+        let _ = on_right(mut b,terminal.MOUSE_PRESS,head,back)
+        assert b.d.panes.right.collapsed.contains("agents") && b.w.a.outbox.len() == sent+2
+        reply_list(mut b,"{\"data\":[]}")
+        b.tap('r',terminal.MOD_CTRL)
+        assert b.w.a.outbox.len() == sent+3 && b.w.a.outbox[sent+2].contains("thread/loaded/list")
+    }
+    // The replay has nobody to ask.
+    let w = fixture()
+    let d = Sides {}
+    let _ = windows(mut w,mut d,160,48)
+    assert d.panes.right.lines[pane_row(d.panes.right,"section","agents")].icon.is_empty()
+}
+
+test "Main is always the first agent, and only a request adds a line to one" {
+    let b = quiet_bench(160,48)
+    let _ = b.draw()
+    let at = pane_row(b.d.panes.right,"section","agents")
+    assert b.d.panes.right.lines[at].label == "Agents" && b.d.panes.right.lines[at+1].action == "main"
+    assert paint.row_text(b.d.panes.right.lines[at+1].visual) == "${paint.IDLE} Main" && !shows(b.d.panes.right,"No agents")
+    b.w.a.busy = true
+    b.w.a.now_ms = 90_000
+    b.w.a.turn_ms = 48_000
+    b.w.a.entries.push(session.Entry { role:.Tool,title:"make test",kind:.CommandExecution,running:true })
+    b.w.a.info.agents.push(session.Agent { id:"one",name:"Scout",parent:"t",state:.Running })
+    let _ = b.draw()
+    let main = pane_row(b.d.panes.right,"main")
+    let row = b.d.panes.right.lines[main].visual
+    assert paint.row_text(row) == "${paint.RUNNING} Main" && row.trailing == "42s"
+    assert b.d.panes.right.lines[main+1].value == "one" && b.d.panes.right.lines[main+2].spacer && paint.row_text(b.d.panes.right.lines[at].visual).ends_with(" 1")
+    // An agent's request is not Main's.
+    let ask = approval("7",false)
+    ask.thread = "one"
+    ask.agent = "Scout"
+    b.w.a.requests.push(ask)
+    let _ = b.draw()
+    assert shows(b.d.panes.right,"${paint.RUNNING} Main") && shows(b.d.panes.right,"! Scout")
+    b.w.a.requests[0].thread = ""
+    b.w.a.requests[0].agent = ""
+    let _ = b.draw()
+    assert shows(b.d.panes.right,"! Main") && shows(b.d.panes.right,"Wants to run") && !shows(b.d.panes.right,"! Scout")
+    // A side chat is not Main, and its breadcrumb calls it the same.
+    b.w.a.side.serial = 2
+    assert shows(inspector_panel(b.w,b.d,40),"Side 2")
+}
+
+test "choosing Main goes back to the conversation, also from a transcript" {
+    for reading in [false,true] {
+        for by_key in [false,true] {
+            let b = agents_bench()
+            if reading { b.w.agent_target = "one"; open_reader(mut b.w,mut b.d.panes); let _ = b.draw(); assert b.d.panes.reader }
+            let main = pane_row(b.d.panes.right,"main")
+            if by_key { b.d.panes.focus = "right"; b.d.panes.right.cursor = main; b.tap(terminal.KEY_ENTER) }
+            else { let _ = on_right(mut b,terminal.MOUSE_PRESS,main,20) }
+            assert !b.d.panes.reader && b.d.panes.focus.is_empty() && b.w.menu.is_empty()
+            b.write("hi")
+            assert b.w.prompt.text() == "hi"
+        }
+    }
+    // The tree in the conversation lets go of the keyboard too.
+    let b = agents_bench()
+    b.w.a.entries.push(session.Entry { role:.Agents,agents:["one"] })
+    b.w.a.version += 1
+    let _ = b.draw()
+    open_team(mut b.w)
+    assert b.w.team.open
+    let main = pane_row(b.d.panes.right,"main")
+    let _ = on_right(mut b,terminal.MOUSE_PRESS,main,20)
+    assert !b.w.team.open
+}
+
+test "the Inspector is about the subagent whose transcript is open" {
+    let w = fixture()
+    let d = Sides {}
+    let before = windows(mut w,mut d,160,54)
+    assert has(before,"Inspector") && shows(d.panes.right,"12.4k of 128k") && shows(d.panes.right,"Fast mode") && !shows(d.panes.right,"Atlas ›")
+    w.agent_target = "atlas"
+    w.pane_action = "agent"
+    pane_actions(mut w,mut d)
+    let _ = windows(mut w,mut d,160,54)
+    assert d.panes.reader && d.panes.right.title == "Atlas"
+    assert shows(d.panes.right,"14.3k of 128k") && shows(d.panes.right,"18.2k") && shows(d.panes.right,"gpt-5.4-mini") && shows(d.panes.right,"Atlas ›")
+    // Nothing of the conversation stands in for what is not known about it.
+    for text in ["12.4k","Fast mode","Goal","Permissions","Steps","Changed files","Thread actions"] { assert !shows(d.panes.right,text) }
+    // Its page is about it as well, and Esc goes back to its transcript.
+    let row = d.panes.right.lines[pane_row(d.panes.right,"usage")].clone()
+    d.panes.focus = "right"
+    activate(mut w,mut d,row)
+    pane_actions(mut w,mut d)
+    let page = windows(mut w,mut d,120,40)
+    assert w.a.focus == .Usage && w.page.agent == "atlas" && has(page,"18,200") && !has(page,"14,726")
+    close_doc(mut w)
+    pane_actions(mut w,mut d)
+    let _ = windows(mut w,mut d,160,54)
+    assert d.panes.reader && w.page.agent.is_empty() && shows(d.panes.right,"14.3k of 128k")
+    // So does the key, from the transcript itself.
+    execute(mut w,"usage")
+    pane_actions(mut w,mut d)
+    assert w.page.agent == "atlas" && !d.panes.reader
+    close_doc(mut w)
+    pane_actions(mut w,mut d)
+    // One that finished earlier has nothing to show, and says so.
+    d.panes.focus = "right"
+    activate(mut w,mut d,PaneRow { label:"",action:"agent",value:"nova" })
+    let _ = windows(mut w,mut d,160,54)
+    assert d.panes.right.title == "Nova" && shows(d.panes.right,"Codex did not report") && !shows(d.panes.right,"14.3k") && !shows(d.panes.right,"Details")
+    activate(mut w,mut d,PaneRow { label:"",action:"copy-id" })
+    assert w.copying() == "nova" && d.panes.reader
+    d.panes.focus = ""
+    let read = windows(mut w,mut d,160,54)
+    dispatch_key(mut w,mut d,read,terminal.KEY_ESCAPE)
+    let _ = windows(mut w,mut d,160,54)
+    assert !d.panes.reader && d.panes.right.title.is_empty() && shows(d.panes.right,"12.4k of 128k")
+}
+
+test "a subagent's events fill its own Inspector and never the conversation's" {
+    let b = bench(160,54)
+    b.w.a.info.agents.push(session.Agent { id:"kid",parent:"t",name:"Scout",state:.Running })
+    b.w.agent_target = "kid"
+    open_reader(mut b.w,mut b.d.panes)
+    b.ask("{\"method\":\"turn/started\",\"params\":{\"threadId\":\"kid\",\"turn\":{\"id\":\"k1\",\"status\":\"inProgress\"}}}")
+    b.ask("{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"kid\",\"tokenUsage\":{\"last\":{\"totalTokens\":800},\"total\":{\"totalTokens\":2500},\"modelContextWindow\":1000}}}")
+    b.ask("{\"method\":\"turn/plan/updated\",\"params\":{\"threadId\":\"kid\",\"turnId\":\"k1\",\"plan\":[{\"step\":\"Read the parser\",\"status\":\"inProgress\"}]}}")
+    b.ask("{\"method\":\"turn/diff/updated\",\"params\":{\"threadId\":\"kid\",\"turnId\":\"k1\",\"diff\":\"diff --git a/src/one.ts b/src/one.ts\\n--- a/src/one.ts\\n+++ b/src/one.ts\\n@@ -1 +1,2 @@\\n+a\\n+b\\n-c\"}}")
+    b.ask("{\"method\":\"thread/settings/updated\",\"params\":{\"threadId\":\"kid\",\"threadSettings\":{\"model\":\"gpt-5.4-mini\",\"effort\":\"low\",\"cwd\":\"/tmp/tree\",\"approvalPolicy\":\"never\",\"approvalsReviewer\":\"user\",\"sandboxPolicy\":{\"type\":\"readOnly\"}}}}")
+    b.ask("{\"method\":\"item/started\",\"params\":{\"threadId\":\"kid\",\"turnId\":\"k1\",\"item\":{\"id\":\"c1\",\"type\":\"commandExecution\",\"command\":\"make check\",\"status\":\"inProgress\"}}}")
+    b.ask("{\"method\":\"item/commandExecution/outputDelta\",\"params\":{\"threadId\":\"kid\",\"turnId\":\"k1\",\"itemId\":\"c1\",\"delta\":\"ok: nearly\"}}")
+    expand_section(mut b.d.panes.right,"details",true)
+    let _ = b.draw()
+    let p = b.d.panes.right
+    for text in ["80%","800 of 1k","2.5k","Read the parser","src/one.ts","+2","−1","Nothing","Never","gpt-5.4-mini","/tmp/tree"] { assert shows(p,text) }
+    // What it runs is in its transcript, where it moves nothing in the pane.
+    assert !shows(p,"make check") && !shows(p,"nearly")
+    // Only the conversation itself can be compacted from here.
+    assert !shows(p,"Compact") && !shows(p,"Who approves")
+    // A file is found in the transcript, which stays open.
+    b.ask("{\"method\":\"item/completed\",\"params\":{\"threadId\":\"kid\",\"turnId\":\"k1\",\"item\":{\"id\":\"f1\",\"type\":\"fileChange\",\"status\":\"completed\",\"changes\":[{\"path\":\"src/one.ts\",\"kind\":{\"type\":\"update\"},\"diff\":\"@@ -1 +1,2 @@\\n+a\\n+b\\n-c\"}]}}}")
+    let _ = b.draw()
+    b.d.panes.focus = "right"
+    let row = b.d.panes.right.lines[pane_row(b.d.panes.right,"agent-file")].clone()
+    activate(mut b.w,mut b.d,row)
+    assert b.d.panes.reader && b.d.panes.agent.target > 0 && b.w.agent_feedback.is_empty()
+    close_reader(mut b.d.panes)
+    let _ = b.draw()
+    for text in ["800 of 1k","src/one.ts","gpt-5.4-mini"] { assert !shows(b.d.panes.right,text) }
+    assert b.w.a.usage.context is .None && b.w.a.model != "gpt-5.4-mini"
+    b.ask("{\"method\":\"thread/compacted\",\"params\":{\"threadId\":\"kid\",\"turnId\":\"k1\"}}")
+    b.ask("{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"kid\",\"turn\":{\"id\":\"k1\",\"status\":\"completed\"}}}")
+    assert b.w.a.info.agents[0].usage.context is .None && b.w.a.info.agents[0].growth.is_empty()
+}
+
+test "the usage key follows the open transcript in a window of any width" {
+    for cols in [60u64,140,240] {
+        let w = fixture()
+        let d = Sides {}
+        let _ = windows(mut w,mut d,cols,32)
+        w.agent_target = "atlas"
+        w.pane_action = "agent"
+        pane_actions(mut w,mut d)
+        let s = windows(mut w,mut d,cols,32)
+        assert d.panes.reader && w.a.info.selected == "atlas"
+        dispatch_key(mut w,mut d,s,'x',terminal.MOD_CTRL)
+        s = windows(mut w,mut d,cols,32)
+        dispatch_key(mut w,mut d,s,'u')
+        s = windows(mut w,mut d,cols,32)
+        assert w.page.agent == "atlas" && has(s,"Usage of Atlas") && has(s,"18,200")
+        dispatch_key(mut w,mut d,s,terminal.KEY_ESCAPE)
+        let _ = windows(mut w,mut d,cols,32)
+        assert d.panes.reader && w.page.agent.is_empty()
+    }
+}

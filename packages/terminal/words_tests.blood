@@ -1,0 +1,55 @@
+namespace platform
+
+priv fn terms_of(text: str) -> Set<str> {
+    let words: Set<str> = Set.new<str>()
+    add_terms(mut words,text)
+    words
+}
+
+test "a term list gives plain words without comments and marks" {
+    let words = terms_of("# About kittens\nkubectl # the client\nnode-gyp\n*Auth*\n!teh\n@scope/pkgname\nlodash.isequal\nasync\nES\nTurborepo\r\n")
+    for word in ["kubectl","node","gyp","auth","turborepo","async"] { assert words.contains(word) }
+    for word in ["kittens","client","teh","pkgname","isequal","es"] { assert !words.contains(word) }
+    for word in ["Kubectl","kubectl's","kubectl’s","turborepos"] { assert is_term(words,word) }
+    assert !is_term(words,"kubect") && !is_term(words,"s")
+}
+
+test "only something like the old list replaces it" {
+    let old = "# Terms\nalpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\n"
+    let long = "$old# and a comment that makes the file long enough to be real\niota\n"
+    assert plausible(long,old) && plausible(long,"")
+    assert !plausible("alpha\n",old)
+    assert !plausible("$long<html>\n",old)
+    assert !plausible(long[0..long.len()-1],old)
+    assert !plausible("# only comments here, although there are plenty of them to read\n# x\n",old)
+    assert !plausible("$old# long enough, but far shorter than the list before it was\n","$old$old$old$old")
+    assert !plausible("$long\u{0}\n",old)
+}
+
+test "an etag goes back only as one plain token" {
+    assert safe_etag("\"517a4bfc\"") && safe_etag("W/\"517a\"")
+    for bad in ["","\"\"x","517a","\"a\" b\"","\"a\r\nX: y\"","\"é\""] { assert !safe_etag(bad) }
+}
+
+test "the word list leaves contractions alone, which it does not have" {
+    let d = Dictionary {}
+    add_words(mut d.words,"does\nis\nwould\nit\nhe\nthe\nship\nready\nand\n")
+    let report = session.Spelling { source:"Dictionary" }
+    let text = "It doesn't ship, isn’t ready, can't, won't and he'll. Teh xbox's dont"
+    scan(d,text,mut report)
+    let found = ""
+    for one in report.issues { assert text[one.offset..one.offset+one.word.len()] == one.word; found.push("${one.word} ") }
+    assert found == "Teh dont "
+}
+
+test "terms and overlapping advice leave the report" {
+    let d = Dictionary {}
+    let _ = d.terms.insert("nginx")
+    let report = session.Spelling { source:"AppKit",issues:[
+        session.Typo { word:"nginx pods has eror",offset:0,grammar:true },
+        session.Typo { word:"nginx",offset:0 },
+        session.Typo { word:"has",offset:11,grammar:true },
+        session.Typo { word:"eror",offset:15 }] }
+    let kept = sift(d,report)
+    assert kept.issues.len() == 2 && kept.issues[0].word == "has" && kept.issues[1].word == "eror"
+}

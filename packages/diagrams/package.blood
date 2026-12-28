@@ -1,0 +1,9 @@
+Package {
+    name: "diagrams"
+    caps: [.Env]
+    deps: [
+        Dep { name: "mermaid" }
+        Dep { name: "paint", caps: [.Env] }
+        Dep { name: "ui.tokens" }
+    ]
+}

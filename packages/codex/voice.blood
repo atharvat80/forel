@@ -1,0 +1,150 @@
+namespace engine
+
+// Codex signals the call and runs what you ask for. Sound goes straight
+// between the voice helper and OpenAI, and never through this process.
+pub fn start_voice(mut a: session.App,muted: bool) {
+    if a.voice.stage == .Stopping { a.hint = "Voice is still stopping"; return }
+    if session.voice_on(a) { return }
+    session.voice_off(mut a)
+    a.voice.stage = .Starting
+    a.voice.muted = muted
+}
+
+// The helper is ready to connect. The app server places the call with the
+// login it already has, so no token is needed here.
+pub fn voice_offer(mut a: session.App,sdp: str) {
+    if a.voice.stage != .Starting { return }
+    let params = "{\"threadId\":${std.json.encode(a.thread_id)},\"outputModality\":\"audio\",\"version\":\"v3\",\"includeStartupContext\":false,\"transport\":{\"type\":\"webrtc\",\"sdp\":${std.json.encode(sdp)}}}"
+    request(mut a,"thread/realtime/start",params,"${a.voice.serial}")
+    a.voice.asked = true
+}
+pub fn voice_live(mut a: session.App) { if a.voice.stage == .Starting { a.voice.stage = .Live } }
+
+pub fn stop_voice(mut a: session.App) {
+    if !session.voice_on(a) { return }
+    let asked = a.voice.asked
+    a.voice.mic = 0
+    a.voice.speaker = 0
+    a.voice.mic_peak = 0
+    a.voice.speaker_peak = 0
+    a.voice.hearing = false
+    a.voice.speaking = false
+    if !asked || a.offline || !a.ready { session.voice_off(mut a); return }
+    a.voice.stage = .Stopping
+    request(mut a,"thread/realtime/stop","{\"threadId\":${std.json.encode(a.thread_id)}}","${a.voice.serial}")
+}
+
+// A call can fail once while it connects without anyone having to know.
+pub fn voice_failed(mut a: session.App,why: str,retry: bool = false) {
+    if !session.voice_on(a) { return }
+    let again = retry && a.voice.stage == .Starting && !a.voice.retried
+    stop_voice(mut a)
+    if again {
+        if a.voice.stage == .Off { restart_voice(mut a) } else { a.voice.again = true }
+        return
+    }
+    session.notice(mut a,why)
+    a.hint = "Voice ended"
+}
+priv fn restart_voice(mut a: session.App) {
+    let muted = a.voice.muted
+    session.voice_off(mut a)
+    a.voice.stage = .Starting
+    a.voice.muted = muted
+    a.voice.retried = true
+}
+
+// Codex confirms the end of a call. Without that, stop waiting for it.
+pub fn check_voice(mut a: session.App,now: u64) -> bool {
+    if a.voice.stage != .Stopping { return false }
+    if a.voice.stop_at == 0 { a.voice.stop_at = now }
+    if !a.offline && now < a.voice.stop_at+15_000_000_000 { return false }
+    session.voice_off(mut a)
+    true
+}
+
+// A typed message replaces the answer that is being spoken.
+pub fn hush_voice(mut a: session.App) { if a.voice.stage == .Live { a.voice.quiet = true } }
+
+priv fn voice_reply(mut a: session.App,method: str,context: str,result: std.json.Value,err: std.json.Value) {
+    let problem = field(err,"message")
+    if method == "account/voiceSettings/read" {
+        a.voice.updated = true
+        a.voice.issue = problem.clone()
+        if !problem.is_empty() { return }
+        a.voice.voice = field(result,"selected")
+        a.voice.voices.clear()
+        let list = result.get("voices") ?? .Null
+        for i in 0..list.len() {
+            let one = list.at(i) ?? .Null
+            let about = field(one,"description")
+            let accent = field(one,"accent")
+            if about.is_empty() { about = move accent }
+            let id = field(one,"voice")
+            a.voice.voices.push(session.Choice { label:field(one,"name"),description:move about,current:id == a.voice.voice,value:move id })
+        }
+    } else if method == "account/voiceSettings/write" {
+        if !problem.is_empty() { a.hint = "Voice not changed. $problem"; return }
+        a.voice.voice = context.clone()
+        for one in mut a.voice.voices { one.current = one.value == context }
+        a.voice.updated = true
+        a.hint = if session.voice_on(a) { "Your next voice conversation uses this voice" } else { "Voice changed" }
+    } else if method == "thread/realtime/start" {
+        // The call this belongs to can be over already.
+        if problem.is_empty() || context != "${a.voice.serial}" || a.voice.stage != .Starting { return }
+        a.voice.asked = false
+        voice_failed(mut a,"Voice could not start. $problem")
+    } else if !problem.is_empty() && context == "${a.voice.serial}" && a.voice.stage == .Stopping { session.voice_off(mut a) }
+}
+
+pub fn read_voices(mut a: session.App) { if a.ready && !a.demo { request(mut a,"account/voiceSettings/read") } }
+pub fn pick_voice(mut a: session.App,id: str) { request(mut a,"account/voiceSettings/write","{\"voice\":${std.json.encode(id)}}",id) }
+
+// Codex names only the thread in these events, not the call. So this depends on
+// their order: Codex refuses a new call until it has sent `closed` for the one
+// before, and sends `started` before anything else of the new one. Until then
+// captions and `closed` belong to the earlier call. An `error` can also mean that
+// the new call could not start, so it always ends the call.
+priv fn voice_event(mut a: session.App,name: str,line: str) {
+    let event = std.json.Value.parse(line) ?? .Null
+    let p = event.get("params") ?? .Null
+    if field(p,"threadId") != a.thread_id { return }
+    if name == "transcript/delta" || name == "transcript/done" {
+        if a.voice.stage == .Off || !a.voice.begun { return }
+        let mine = field(p,"role") == "user"
+        let done = name == "transcript/done"
+        let text = field(p,if done { "text" } else { "delta" })
+        if mine && !text.trim().is_empty() { a.voice.quiet = false }
+        session.caption(mut a,if mine { .User } else { .Assistant },text,done)
+        a.version += 1
+    } else if name == "started" { if a.voice.stage == .Starting && a.voice.asked { a.voice.begun = true } }
+    else if name == "sdp" { if a.voice.stage == .Starting && a.voice.begun { a.voice.answer = field(p,"sdp") } }
+    else if name == "error" { voice_failed(mut a,"Voice ended. ${field(p,"message")}"); a.version += 1 }
+    else if name == "closed" { voice_closed(mut a,field(p,"reason")); a.version += 1 }
+}
+
+priv fn voice_closed(mut a: session.App,reason: str) {
+    let stage = a.voice.stage
+    if stage == .Off { return }
+    if stage == .Stopping {
+        if a.voice.again { restart_voice(mut a) } else { session.voice_off(mut a) }
+        return
+    }
+    // The end of the call before this one can arrive late, even after its own
+    // `started` was taken for this one's. Nobody has asked this call to end.
+    if stage == .Starting && (!a.voice.begun || reason == "requested") { a.voice.begun = false; a.voice.answer = ""; return }
+    if stage == .Starting && reason == "transport_closed" && !a.voice.retried { restart_voice(mut a); return }
+    session.voice_off(mut a)
+    a.hint = "Voice ended"
+    if reason != "requested" { session.notice(mut a,"Voice ended. ${if reason == "transport_closed" { "The connection was lost." } else { reason.replace("_"," ") }}") }
+}
+
+// The request that opened a turn Codex started, when it was spoken.
+priv fn spoken_turn(mut a: session.App,item: Item) {
+    let raw = content_text(item.content ?? .Null)
+    let words = session.spoken_text(raw) ?? { return }
+    if a.turn_start < a.entries.len() && a.entries[a.turn_start].role == .User || session.claim_words(mut a) { return }
+    // Captions already show it. After the call, only this message does.
+    if session.voice_on(a) || words.is_empty() || a.turn_start != a.entries.len() || raw.contains("<source>transcript_tail_flush</source>") { return }
+    a.entries.push(session.Entry { role:.User,spoken:true,text:move words,started:a.turn_ms,turn:a.turn_id.clone() })
+}

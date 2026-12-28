@@ -1,0 +1,64 @@
+namespace engine
+
+// A call that Codex never confirmed the end of, and the next one after it.
+priv fn after_timeout() -> session.App {
+    let a = calling()
+    told(mut a,"started","")
+    voice_live(mut a)
+    stop_voice(mut a)
+    let _ = check_voice(mut a,1)
+    assert check_voice(mut a,16_000_000_000) && a.voice.stage == .Off
+    start_voice(mut a,false)
+    voice_offer(mut a,"offer")
+    a
+}
+priv fn connected(mut a: session.App) {
+    told(mut a,"started","")
+    told(mut a,"sdp",",\"sdp\":\"answer\"")
+    assert a.voice.answer == "answer"
+    voice_live(mut a)
+}
+
+test "a late stop error of one call does not end the next" {
+    let a = after_timeout()
+    let late = ""
+    for call in a.rpc { if call.method == "thread/realtime/stop" { late = call.id.clone() } }
+    assert !late.is_empty()
+    connected(mut a)
+    stop_voice(mut a)
+    receive(mut a,"{\"id\":$late,\"error\":{\"message\":\"conversation is not running\"}}")
+    assert a.voice.stage == .Stopping
+    // Its own does.
+    receive(mut a,"{\"id\":${a.sequence},\"error\":{\"message\":\"conversation is not running\"}}")
+    assert a.voice.stage == .Off
+}
+
+test "late captions and the late end of one call leave the next alone" {
+    for reason in ["requested","transport_closed","error"] {
+        let a = after_timeout()
+        let serial = a.voice.serial
+        told(mut a,"transcript/delta",",\"role\":\"user\",\"delta\":\"old\"")
+        told(mut a,"transcript/done",",\"role\":\"assistant\",\"text\":\"old words\"")
+        told(mut a,"sdp",",\"sdp\":\"old\"")
+        told(mut a,"closed",",\"reason\":\"$reason\"")
+        assert a.voice.stage == .Starting && a.voice.serial == serial && a.entries.is_empty() && a.voice.answer.is_empty()
+        connected(mut a)
+        told(mut a,"transcript/delta",",\"role\":\"user\",\"delta\":\"new\"")
+        assert a.voice.stage == .Live && a.entries.len() == 1 && a.entries[0].text == "new"
+    }
+}
+
+test "everything a slow call still had to say can arrive before the next one starts" {
+    let a = calling()
+    stop_voice(mut a)
+    let _ = check_voice(mut a,1)
+    assert check_voice(mut a,16_000_000_000)
+    start_voice(mut a,false)
+    voice_offer(mut a,"offer")
+    told(mut a,"started","")
+    told(mut a,"sdp",",\"sdp\":\"old\"")
+    told(mut a,"closed",",\"reason\":\"requested\"")
+    assert a.voice.stage == .Starting && a.voice.answer.is_empty()
+    connected(mut a)
+    assert a.voice.stage == .Live
+}

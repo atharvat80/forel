@@ -1,0 +1,144 @@
+namespace engine
+
+priv fn aiming() -> session.App { session.App { ready:true,thread_id:"t",codex_home:"/home/.codex",now_ms:1000000 } }
+priv fn goal_sent(a: session.App) -> str { a.outbox[a.outbox.len()-1].clone() }
+priv fn goal_answer(mut a: session.App,body: str) {
+    let id = a.rpc[a.rpc.len()-1].id.clone()
+    receive(mut a,"{\"id\":$id,$body}")
+}
+priv fn goal_done(mut a: session.App) { goal_answer(mut a,"\"result\":{}") }
+priv fn objective_sent(a: session.App) -> str {
+    let params = (std.json.Value.parse(goal_sent(a)) ?? .Null).get("params") ?? .Null
+    field(params,"objective")
+}
+priv fn long_text(n: u64,one: str = "x") -> str { let out = ""; for _ in 0..n { out.push(one) }; out }
+priv fn methods(a: session.App) -> str {
+    let out: Vec<str> = []
+    for line in a.outbox { out.push(field(std.json.Value.parse(line) ?? .Null,"method")) }
+    std.text.join(out," ")
+}
+
+test "a goal of 4,000 characters goes out as it is, whatever their size" {
+    for one in ["x","é","界"] {
+        let a = aiming()
+        new_goal(mut a,long_text(4000,one))
+        goal_answer(mut a,"\"result\":{\"goal\":null}")
+        assert methods(a) == "thread/goal/get thread/goal/set" && objective_sent(a) == long_text(4000,one)
+    }
+}
+
+test "a longer goal is in its file before the goal there is gets cleared" {
+    let a = aiming()
+    let text = long_text(4001,"é")
+    new_goal(mut a,text)
+    goal_answer(mut a,"\"result\":{\"goal\":{\"objective\":\"Old\",\"status\":\"complete\"}}")
+    assert methods(a) == "thread/goal/get fs/createDirectory" && goal_pending(a)
+    goal_done(mut a)
+    assert goal_sent(a).contains("fs/writeFile") && goal_sent(a).contains(std.enc.base64_str(text,.Standard)) && goal_pending(a)
+    goal_done(mut a)
+    assert goal_sent(a).contains("thread/goal/clear") && goal_pending(a)
+    goal_answer(mut a,"\"result\":{\"cleared\":true}")
+    let name = objective_sent(a)
+    assert methods(a) == "thread/goal/get fs/createDirectory fs/writeFile thread/goal/clear thread/goal/set"
+    assert name.starts_with("Read the Codex goal objective file at /home/.codex/attachments/") && goal_path(a,name) != ""
+    goal_answer(mut a,"\"result\":{\"goal\":{\"objective\":${std.json.encode(name)},\"status\":\"active\"}}")
+    assert !goal_pending(a) && a.goal.draft.is_empty() && a.goal.files.dir.is_empty() && a.hint == "Goal updated"
+    // To change it, you get the text back.
+    request(mut a,"thread/goal/get","{}","edit")
+    goal_answer(mut a,"\"result\":{\"goal\":{\"objective\":${std.json.encode(name)},\"status\":\"active\"}}")
+    assert goal_sent(a).contains("fs/readFile") && !a.goal.edit
+    goal_answer(mut a,"\"result\":{\"dataBase64\":\"${std.enc.base64_str(text,.Standard)}\"}")
+    assert a.goal.edit && a.goal.draft == "/goal $text"
+}
+
+test "a goal whose files fail leaves the old one alone and comes back whole" {
+    let text = long_text(4001)
+    for step in [0u64,1] {
+        let a = aiming()
+        a.attachments = ["/tmp/a.png"]
+        new_goal(mut a,text)
+        goal_answer(mut a,"\"result\":{\"goal\":{\"objective\":\"Old\",\"status\":\"complete\"}}")
+        for _ in 0..step { goal_done(mut a) }
+        goal_answer(mut a,"\"error\":{\"message\":\"disk full\"}")
+        assert a.goal.draft == "/goal $text" && a.goal.images == ["/tmp/a.png"] && a.hint.contains("disk full") && !goal_pending(a)
+        assert !methods(a).contains("thread/goal/clear") && !methods(a).contains("thread/goal/set") && goal_sent(a).contains("fs/remove")
+    }
+    // Codex that does not say where its files are cannot keep one.
+    let a = aiming()
+    a.codex_home = ""
+    new_goal(mut a,text)
+    goal_answer(mut a,"\"result\":{\"goal\":{\"objective\":\"Old\",\"status\":\"complete\"}}")
+    assert methods(a) == "thread/goal/get" && a.goal.draft == "/goal $text"
+}
+
+test "pictures go along with a goal, and files of a refused one are removed" {
+    let a = aiming()
+    a.attachments = ["/tmp/a b.jpeg","/tmp/none"]
+    new_goal(mut a,"Match these")
+    assert a.attachments.is_empty()
+    goal_answer(mut a,"\"result\":{\"goal\":null}")
+    for _ in 0..3 { goal_done(mut a) }
+    assert methods(a) == "thread/goal/get fs/createDirectory fs/copy fs/copy thread/goal/set"
+    let sent = objective_sent(a)
+    assert sent.starts_with("Match these\n\nReferenced image files:\n- [Image #1]: /home/.codex/attachments/") && sent.contains("/image-1.jpeg\n") && sent.ends_with("/image-2.png")
+    goal_answer(mut a,"\"error\":{\"message\":\"no\"}")
+    assert a.goal.draft == "/goal Match these" && a.goal.images.len() == 2 && goal_sent(a).contains("fs/remove")
+}
+
+test "a long change to a goal is saved first and keeps its state" {
+    let a = aiming()
+    edit_goal(mut a,long_text(4001))
+    goal_done(mut a)
+    goal_done(mut a)
+    assert methods(a) == "fs/createDirectory fs/writeFile thread/goal/set" && objective_sent(a).ends_with("goal-objective.md before continuing.")
+    assert !goal_sent(a).contains("\"status\"")
+}
+
+test "only files in a goal folder of Codex are opened" {
+    let a = aiming()
+    let id = "0190a0b0-0000-7000-8000-000000000000"
+    assert goal_path(a,goal_reference("/home/.codex/attachments/$id/goal-objective.md")) == "/home/.codex/attachments/$id/goal-objective.md"
+    for path in ["/etc/passwd","/home/.codex/attachments/../auth.json/goal-objective.md","/home/.codex/attachments/goal-objective.md","/other/attachments/$id/goal-objective.md"] {
+        assert goal_path(a,goal_reference(path)).is_empty()
+    }
+}
+
+test "a conversation is deleted only with side chats of this account, all of them" {
+    let a = aiming()
+    delete_thread(mut a)
+    assert goal_sent(a).contains("\"currentAccountOnly\":true") && goal_sent(a).contains("\"archived\":false")
+    goal_answer(mut a,"\"result\":{\"data\":[{\"id\":\"s1\"}],\"nextCursor\":\"c1\"}")
+    goal_answer(mut a,"\"result\":{\"data\":[{\"id\":\"s2\"}]}")
+    assert goal_sent(a).contains("\"currentAccountOnly\":true") && goal_sent(a).contains("\"archived\":true")
+    // The archived list has pages of its own, which can be named alike.
+    goal_answer(mut a,"\"result\":{\"data\":[],\"nextCursor\":\"c1\"}")
+    goal_answer(mut a,"\"result\":{\"data\":[]}")
+    assert goal_sent(a).contains("thread/delete") && goal_sent(a).contains("[\"s1\",\"s2\"]")
+    goal_answer(mut a,"\"error\":{\"message\":\"another chat is attached\"}")
+    assert a.ready && a.hint == "Not deleted. another chat is attached"
+    // Pages that go round and round are no complete list.
+    let b = aiming()
+    delete_thread(mut b)
+    for cursor in ["c1","c2","c1"] { goal_answer(mut b,"\"result\":{\"data\":[],\"nextCursor\":\"$cursor\"}") }
+    assert b.ready && b.doomed.id.is_empty() && !methods(b).contains("thread/delete") && b.hint.starts_with("Not deleted.")
+}
+
+test "diagnostics are saved in the feedback folder of Codex, once it is there" {
+    let a = aiming()
+    save_diagnostics(mut a)
+    assert methods(a) == "fs/createDirectory" && goal_sent(a).contains("\"path\":\"/home/.codex/feedback\"") && a.hint == "Saving diagnostics…"
+    goal_done(mut a)
+    assert methods(a) == "fs/createDirectory feedback/save"
+    assert goal_sent(a).contains("\"savePath\":\"/home/.codex/feedback/codex-diagnostics-1000000.zip\"") && goal_sent(a).contains("\"threadId\":\"t\"")
+    goal_answer(mut a,"\"result\":{\"savedPath\":\"/home/.codex/feedback/codex-diagnostics-1000000.zip\"}")
+    assert a.hint == "Diagnostics saved to /home/.codex/feedback/codex-diagnostics-1000000.zip"
+    // A folder that can't be made, or a server that names no home, saves nothing.
+    let b = aiming()
+    save_diagnostics(mut b)
+    goal_answer(mut b,"\"error\":{\"message\":\"Read-only\"}")
+    assert methods(b) == "fs/createDirectory" && b.hint == "Could not create the feedback folder. Read-only"
+    let c = aiming()
+    c.codex_home = ""
+    save_diagnostics(mut c)
+    assert c.outbox.is_empty() && c.hint == "Codex did not say where it keeps its files"
+}

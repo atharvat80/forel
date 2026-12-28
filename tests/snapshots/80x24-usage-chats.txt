@@ -1,0 +1,24 @@
+  ‹ Back  Usage
+
+    release-notes  ████████████████████████    238
+    pdf            █████████▌                   94
+    Google Drive   ███▊                         37
+
+    Recent chats   estimated credits
+    Fix reconnect handling     █████████████████████████     38.80    now
+    Draft the release notes    ███████████▌                  17.80    now
+    Review the retry policy    ███████                       10.80    now
+    Move the parser tests      ████▊                          7.30     1m
+    Explain the event cursor   ███▍                           5.20     1m
+    Trim the changelog         ██▌                            3.80     1m
+    Upgrade the build image    █▊                             2.80     2m
+    Find the slow query        █▍                             2.05     2m
+    Rename the transport       █                              1.47     2m
+    Plan the next release      ▋                              1.00     3m
+    c Show all 12
+    1 more chat has no usage to show.                                        ▌
+    Your chats of the last 30 days, without their subagents.                 ▌
+                                                                             ▌
+
+  r Refresh   d 30 days   g By model   a Daily                     ← → Sections
+  Code   ▷ Replay   OpenAI gpt-5.4 high   10% context

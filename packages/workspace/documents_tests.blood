@@ -1,0 +1,382 @@
+namespace desk
+
+// Plans, diffs and the comments on them.
+priv fn doc_bench(cols: u64 = 100,text: str = STEPS) -> Bench {
+    let b = idle_bench(cols)
+    b.w.a.entries.push(session.Entry { role:.User,text:"Plan it",turn:"t" })
+    b.w.a.entries.push(session.Entry { role:.Plan,status:.Completed,key:"plan/t/p",text:text.clone(),original:text.clone(),turn:"t" })
+    b.w.a.version += 1
+    b
+}
+priv fn page(mut b: Bench) { let i = session.latest(b.w.a,.Plan); open_plan(mut b.w,i); let _ = b.draw() }
+pub fn Bench.note(mut b: Bench,row: u64,text: str) {
+    b.w.view.cursor = row
+    b.tap('c')
+    assert b.w.feedback.writing == "Comment"
+    b.write(text)
+    b.tap(terminal.KEY_ENTER)
+}
+priv const TWO_FILES: str = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -8,3 +8,3 @@\n keep\n-old line\n+new line\n tail\ndiff --git a/b.ts b/b.ts\n--- a/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n-one\n+two\n"
+priv fn diff_bench(cols: u64,layout: str,patch: str = TWO_FILES,lines: str = "Wrap") -> Bench {
+    let b = idle_bench(cols)
+    b.w.prefs.set(.Diff,layout)
+    b.w.prefs.set(.DiffLines,lines)
+    b.w.a.entries.push(session.Entry { role:.Changes,key:"diff/t",text:patch.clone(),turn:"t",status:.Completed })
+    b.w.a.version += 1
+    let i = session.latest(b.w.a,.Changes)
+    open_diff(mut b.w,i)
+    let _ = b.draw()
+    b
+}
+priv fn row_of(b: Bench,text: str) -> u64 {
+    for i in 0..b.w.view.doc.rows.len() { if paint.row_text(b.w.view.doc.rows[i]).contains(text) { return i } }
+    assert text == ""
+    0
+}
+
+test "implementing a plan asks about its unsent comments first" {
+    let b = doc_bench()
+    page(mut b)
+    b.note(5,"Keep it")
+    b.tap('a')
+    assert b.w.a.outbox.is_empty() && b.w.menu == NOTES_FIRST && has(b.draw(),"Send comment")
+    b.tap(terminal.KEY_ESCAPE)
+    assert b.w.a.outbox.is_empty() && b.w.a.focus == .Plan
+    b.tap('a')
+    b.tap(terminal.KEY_DOWN)
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("Keep it") && b.w.a.sending
+    let c = doc_bench()
+    page(mut c)
+    c.note(5,"Keep it")
+    c.tap('a')
+    c.tap(terminal.KEY_DOWN)
+    c.tap(terminal.KEY_DOWN)
+    c.tap(terminal.KEY_ENTER)
+    assert c.w.a.outbox.len() == 1 && c.w.a.outbox[0].contains("Implement the following plan")
+}
+
+test "instructions belong to the code or the plan they were written for" {
+    let b = doc_bench()
+    b.w.a.book.comments.push(session.Comment { key:"diff/t",side:"new",path:"a.ts",position:3,quote:"+x",body:"Code note" })
+    feedback(mut b.w)
+    b.w.a.book.comments[0].outdated = false
+    b.w.a.book.comments[0].checked = true
+    b.tap('i')
+    b.write("Only for code")
+    b.tap(terminal.KEY_ENTER)
+    assert reads(b.draw(),"Only for code")
+    b.tap(terminal.KEY_ESCAPE)
+    page(mut b)
+    b.note(5,"Keep it")
+    b.tap('s')
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("Keep it") && !b.w.a.outbox[0].contains("Only for code")
+    session.complete_turn(mut b.w.a,true)
+    session.finish_turn(mut b.w.a)
+    let _ = b.draw()
+    b.tap('x',CTRL)
+    feedback(mut b.w)
+    b.w.a.prefix = false
+    b.w.feedback.selected = 0
+    assert reads(b.draw(),"Only for code")
+}
+
+test "a plan that arrives while you read an older one says so and n opens it" {
+    let b = doc_bench()
+    page(mut b)
+    assert !reads(b.draw(),"is ready")
+    amend(mut b.w,"${STEPS}\n\nAnd more","v")
+    assert reads(b.draw(),"Proposal 2 is ready")
+    b.tap('n')
+    assert b.w.view.key == "plan/v/p" && !reads(b.draw(),"is ready")
+}
+
+test "comments that lost their line stay counted above the composer" {
+    let b = doc_bench()
+    page(mut b)
+    b.note(5,"Keep it")
+    b.tap(terminal.KEY_ESCAPE)
+    assert !reads(b.draw(),"on an earlier plan")
+    page(mut b)
+    b.tap('e')
+    b.w.draft.set_text(STEPS.replace("Keep the last id","Drop ids"))
+    b.tap('s',CTRL)
+    assert b.w.a.book.comments[0].outdated && b.w.a.hint.contains("1 comment lost its line")
+    b.tap(terminal.KEY_ESCAPE)
+    let s = b.draw()
+    assert reads(s,"1 unsent comment on an earlier plan")
+    let c = doc_bench()
+    page(mut c)
+    c.note(5,"Keep it")
+    c.tap(terminal.KEY_ESCAPE)
+    amend(mut c.w,"${STEPS}\n\nAnd more","v")
+    assert reads(c.draw(),"1 unsent comment on an earlier plan")
+}
+
+test "a failed read of the working tree changes no comment" {
+    let b = idle_bench()
+    b.w.a.working_diff = TWO_FILES
+    b.w.a.book.comments.push(session.Comment { key:"worktree",side:"new",path:"a.ts",position:9,quote:"+new line",body:"Why",context:"@@ -8,3 +8,3 @@" })
+    revalidate(mut b.w)
+    assert b.w.a.book.comments[0].checked && !b.w.a.book.comments[0].outdated
+    b.w.a.working_diff = ""
+    b.w.a.working_issue = "Could not read working tree"
+    revalidate(mut b.w)
+    assert b.w.a.book.comments[0].checked && !b.w.a.book.comments[0].outdated
+    // Nothing unverified is sent either.
+    preview_feedback(mut b.w,true)
+    assert b.w.a.focus != .Confirm && b.w.load.diff
+}
+
+test "only the comments being sent are locked" {
+    let b = doc_bench()
+    page(mut b)
+    b.note(5,"Keep it")
+    b.tap('s')
+    assert b.w.a.sending
+    b.w.a.busy = true
+    b.w.a.entries.push(session.Entry { role:.Changes,key:"diff/t",text:TWO_FILES,turn:"t",status:.Completed })
+    b.w.a.version += 1
+    let i = session.latest(b.w.a,.Changes)
+    open_diff(mut b.w,i)
+    let at = 0u64
+    let _ = b.draw()
+    at = row_of(b,"new line")
+    b.note(at,"And this")
+    assert b.w.a.book.comments.len() == 2
+    b.tap('f')
+    assert b.w.feedback.open && reads(b.draw(),"Sent")
+    b.w.feedback.selected = 0
+    b.tap('e')
+    assert b.w.feedback.writing.is_empty()
+    b.w.feedback.selected = 1
+    b.tap('e')
+    assert b.w.feedback.writing == "Comment"
+    b.tap(terminal.KEY_ESCAPE)
+    session.complete_turn(mut b.w.a,true)
+    session.finish_turn(mut b.w.a)
+    assert b.w.a.book.comments[0].resolved && !b.w.a.book.comments[1].resolved
+}
+
+test "copying from a diff takes the source of one side" {
+    let long = "${paint.repeat("word ",60)}end"
+    let patch = TWO_FILES.replace("+new line","+  new $long")
+    for layout in ["Unified","Split"] {
+        let b = diff_bench(100,layout,patch,"Scroll")
+        let at = row_of(b,"  new")
+        b.w.doc_select.start_row = at-1
+        b.w.doc_select.end_row = at+1
+        if layout == "Split" { b.w.doc_select.start_row = at-1; b.w.doc_select.end_row = at+1 }
+        b.w.doc_select.start_col = 0
+        b.w.doc_select.end_col = 99
+        b.w.doc_select.selected = true
+        b.w.view.left = false
+        copy(mut b.w)
+        let want = if layout == "Split" { "keep\n  new $long\ntail" } else { "old line\n  new $long\ntail" }
+        assert b.w.copying() == want
+    }
+    let b = diff_bench(100,"Split")
+    let at = row_of(b,"old line")
+    let s = b.draw()
+    let y = at-b.w.view.top+2
+    mouse(mut b.w,s,terminal.MOUSE_PRESS,0,b.w.doc_left+4+11,y)
+    mouse(mut b.w,s,terminal.MOUSE_DRAG,0,90,y)
+    mouse(mut b.w,s,terminal.MOUSE_RELEASE,0,90,y)
+    copy(mut b.w)
+    assert b.w.copying() == "line"
+    let (text,_) = selected(b.w,at,true)
+    assert !text.contains("new") && !text.contains("│")
+}
+
+test "the sign of a changed line stays when the diff is panned" {
+    let long = "${paint.repeat("word ",60)}end"
+    for layout in ["Unified","Split"] {
+        let b = diff_bench(100,layout,TWO_FILES.replace("new line",long).replace("old line","old $long"),"Scroll")
+        for _ in 0..3 { b.tap(terminal.KEY_RIGHT) }
+        assert b.w.view.pan == 15
+        let row = paint.row_text(b.w.view.doc.rows[row_of(b,"   9 ")])
+        assert row.contains("9 -") && (layout == "Unified" || row.contains("9 +"))
+        for _ in 0..80 { b.tap(terminal.KEY_RIGHT) }
+        assert reads(b.draw(),"word end")
+    }
+}
+
+test "a turn diff opened early shows the patch when it arrives" {
+    let b = idle_bench()
+    b.tap('x',CTRL)
+    b.tap('d')
+    let s = b.draw()
+    assert reads(s,"No recorded turn changes") && hit_of(s,.Next).w == 0 && hit_of(s,.Comment).w == 0 && hit_of(s,.FilesList).w == 0
+    b.w.a.entries.push(session.Entry { role:.Changes,key:"diff/t",text:TWO_FILES,turn:"t",status:.Completed })
+    b.w.a.version += 1
+    assert reads(b.draw(),"new line")
+}
+
+test "a document beside the chat is easy to get back to" {
+    let b = doc_bench(170,"${paint.repeat("- one step\n",80)}- the end")
+    page(mut b)
+    b.w.view.cursor = 40
+    let _ = b.draw()
+    b.tap(terminal.KEY_TAB)
+    b.write("half")
+    b.tap(terminal.KEY_TAB)
+    assert b.w.a.focus == .Plan && b.w.view.cursor == 40
+    b.tap(terminal.KEY_TAB)
+    b.tap('x',CTRL)
+    b.tap('p')
+    assert b.w.a.focus == .Plan && b.w.view.cursor == 40
+    b.tap(terminal.KEY_TAB)
+    b.cols = 120
+    let _ = b.draw()
+    assert !beside(b.w)
+    b.tap('x',CTRL)
+    b.tap('p')
+    assert b.w.a.focus == .Plan && b.w.view.cursor == 40
+    b.cols = 170
+    let _ = b.draw()
+    b.tap(terminal.KEY_TAB)
+    b.cols = 120
+    let _ = b.draw()
+    b.cols = 170
+    let _ = b.draw()
+    assert beside(b.w) && b.w.view.cursor == 40
+    // While Codex works, Tab still queues a draft.
+    b.w.a.busy = true
+    b.w.a.turn_id = "u"
+    b.tap(terminal.KEY_TAB)
+    assert b.w.a.focus == .Chat && b.w.a.queued.len() == 1
+}
+
+test "clicks beside an open comment say why nothing happens" {
+    let b = doc_bench(170)
+    page(mut b)
+    b.tap('c')
+    b.write("wait")
+    b.click(.Focus)
+    assert b.w.a.hint.contains("comment first") && b.w.note.text() == "wait" && b.w.feedback.writing == "Comment"
+}
+
+test "versions count per plan and mark the one on screen" {
+    let b = doc_bench()
+    page(mut b)
+    for n in 0..2 {
+        b.tap('e')
+        b.w.draft.set_text("$STEPS $n")
+        b.tap('s',CTRL)
+    }
+    amend(mut b.w,"Another idea","v")
+    page(mut b)
+    b.tap('e')
+    b.w.draft.set_text("Another idea now")
+    b.tap('s',CTRL)
+    assert reads(b.draw(),"Proposal 2  Revision 1")
+    b.tap('v')
+    let s = b.draw()
+    assert !reads(s,"Revision 3") && reads(s,"Proposal 1  Revision 2")
+    b.tap(terminal.KEY_DOWN)
+    b.tap(terminal.KEY_DOWN)
+    b.tap(terminal.KEY_ENTER)
+    let key = b.w.view.revision
+    assert b.w.view.key == "plan/t/p" && key == 2
+    b.tap('v')
+    assert b.w.items[b.w.order[b.w.selected]].value.ends_with("/2") && has(b.draw(),"Proposal 1  Revision 2 ✓")
+}
+
+test "a split diff marks the side a comment would go to" {
+    let b = diff_bench(100,"Split")
+    b.w.view.cursor = row_of(b,"old line")
+    let s = b.draw()
+    let right = 0u64
+    for r in s.runs { if r.text == paint.FOCUS && r.x > 40 { right = r.x } }
+    assert right > 0
+    b.tap(terminal.KEY_TAB)
+    for r in b.draw().runs { assert r.text != paint.FOCUS || r.x < 40 || r.y > 25 }
+}
+
+// The rule between chat and document is one straight line in one color.
+priv fn rule_ink(s: paint.Scene,x: u64) -> paint.Ink {
+    let ink: paint.Ink = .Base
+    let n = 0u64
+    for r in s.runs {
+        if r.x != x || r.text != "│" { continue }
+        assert n == 0 || r.fg == ink
+        ink = r.fg
+        n += 1
+    }
+    assert n == s.rows
+    ink
+}
+priv fn place_mark(s: paint.Scene,x: u64) -> Option<(paint.Ink,paint.Ink)> {
+    for r in s.runs { if r.x > x && r.text == paint.FOCUS && r.y > 1 { return .Some((r.fg,r.bg)) } }
+    .None
+}
+
+test "a document beside the chat yields focus without losing its place" {
+    let b = doc_bench(170)
+    page(mut b)
+    b.w.view.cursor = 1
+    let s = b.draw()
+    let x = b.d.panes.dock_left+b.w.divider
+    assert rule_ink(s,x) == .Accent && place_mark(s,x) == .Some((paint.Ink.Bright,paint.Ink.Select))
+    b.tap(terminal.KEY_TAB)
+    let chat = b.draw()
+    assert rule_ink(chat,x) == .Edge && place_mark(chat,x) == .Some((paint.Ink.Edge,paint.Ink.Base))
+    b.tap(terminal.KEY_TAB)
+    palette(mut b.w)
+    let menu = b.draw()
+    assert menu.modal && rule_ink(menu,x) == .Edge
+    b.tap(terminal.KEY_ESCAPE)
+    assert rule_ink(b.draw(),x) == .Accent && b.w.view.cursor == 1
+    b.cols = 100
+    let _ = b.draw()
+    assert b.w.divider == 0
+    b.cols = 170
+    assert rule_ink(b.draw(),x) == .Accent
+}
+
+test "focused diff lines keep their numbers, signs and changed words" {
+    for layout in ["Unified","Split"] {
+        let b = diff_bench(100,layout)
+        b.w.view.cursor = row_of(b,"new line")
+        let s = b.draw()
+        let y = b.w.view.cursor-b.w.view.top+2
+        let marker = false
+        let number = false
+        let added = false
+        let removed = false
+        for r in s.runs {
+            if r.text == "old" && r.bg == .RemovedWord { removed = true }
+            if r.y != y { continue }
+            if r.text == paint.FOCUS && r.bg == .Select { marker = true }
+            if r.text.trim() == "9" && r.fg == .Muted { number = true }
+            if r.text == "new" && r.bg == .AddedWord { added = true }
+            if layout == "Unified" && r.text == "+ " { assert r.bg == .Added && r.fg == .Green }
+        }
+        assert marker && number && added && removed
+    }
+}
+
+test "a comment whose line is gone says it was saved" {
+    let b = diff_bench(100,"Unified")
+    b.w.view.cursor = row_of(b,"new line")
+    b.tap('c')
+    b.write("why")
+    let i = b.w.view.entry
+    b.w.a.entries[i].text = TWO_FILES.replace("new line","other")
+    b.w.a.version += 1
+    let _ = b.draw()
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.book.comments.len() == 1 && b.w.a.book.comments[0].outdated && reads(b.draw(),"Comment saved. Its line has changed")
+}
+
+test "the file list starts at the file on screen and /diff tree works" {
+    let b = diff_bench(100,"Unified")
+    b.w.view.cursor = row_of(b,"two")
+    b.tap('g')
+    assert b.w.selected == 1
+    b.tap(terminal.KEY_ESCAPE)
+    b.tap(terminal.KEY_ESCAPE)
+    b.write("/diff tree")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.view.key == "worktree" && b.w.prompt.is_empty()
+}

@@ -1,0 +1,188 @@
+namespace desk
+
+priv fn pet_picker(mut w: Workspace) {
+    let current = w.prefs.value(.Pet)
+    let choices: Vec<session.Choice> = []
+    let selected = 0u64
+    for name in w.prefs.options(.Pet) {
+        if name == current { selected = choices.len() }
+        let label = prefs.display(name)
+        let id = std.text.lower(label).replace(" ","-")
+        if custom_pet(w,name) is .Some(i) {
+            label = w.pets.custom[i].name.clone()
+            // The short name may also belong to a built-in pet.
+            if w.prefs.pet(id) != name { id = name.clone() }
+        }
+        let detail = "/pets $id"
+        choices.push(session.Choice { label,description:detail,value:name.clone() })
+    }
+    open(mut w,PETS_MENU,move choices)
+    w.selected = selected
+    reveal(mut w)
+}
+
+// Its art is loaded. Until then its place stays empty.
+priv fn pet_ready(w: Workspace,name: str) -> bool {
+    if custom_pet(w,name) is .Some(i) { return w.pets.custom[i].ready }
+    w.pets.bundled.contains(name)
+}
+// Its art can't be loaded, so nothing waits for it.
+priv fn pet_missing(w: Workspace,name: str) -> bool {
+    if custom_pet(w,name) is .Some(i) { return !w.pets.custom[i].issue.is_empty() }
+    name == "Off" || w.pets.missing.contains(name) || !critters.names().contains(name)
+}
+
+// An empty conversation has room for the large picture. The pet waits there
+// and takes its place beside the composer with the first message.
+priv fn pet_home(w: Workspace,cols: u64) -> (u64,u64) {
+    if w.a.side.serial != 0 || !w.a.entries.is_empty() || pet_missing(w,w.prefs.value(.Pet)) { return (0,0) }
+    let size = preview_size(w,w.a.rows)
+    if cols < size.0+8 { (0,0) } else { size }
+}
+
+// One short remark at the moments worth noticing. It only repeats what the
+// app already knows.
+priv fn pet_line(w: Workspace) -> str {
+    if !w.prefs.on(.PetMessages) || w.prefs.value(.Pet) == "Off" || w.a.offline { return "" }
+    if w.pet.pose == .Love { return "Hi there!" }
+    // A prompt already says that it waits, and the transcript has the time.
+    if w.pet.hush == 0 || w.a.busy || session.waiting(w.a) { return "" }
+    if w.a.info.failed { "That one failed" } else { "All done" }
+}
+
+// Eight columns beside the composer, where the terminal draws real pictures.
+priv fn pet_width(w: Workspace, cols: u64) -> u64 {
+    if w.a.side.serial != 0 || cols < 64 || w.a.rows < 20 || !w.pets.pixels || pet_missing(w,w.prefs.value(.Pet)) { 0 } else { 8 }
+}
+
+// Eight columns by four rows gives Codex's nearly square frames room to
+// stand upright. Imported sheets keep three.
+priv fn pet_rows(w: Workspace,width: u64) -> u64 {
+    if width != 8 { return 1 }
+    if custom_pet(w,w.prefs.value(.Pet)) is .Some(_) { 3 } else { 4 }
+}
+
+priv struct PetClock {
+    pose: critters.Mood = .Idle
+    due: u64 = 0
+    completed: bool = false
+    until: u64 = 0
+    // When a remark about the last turn goes away.
+    hush: u64 = 0
+    // A click asks for a greeting, which lasts until `love`.
+    greet: bool = false
+    love: u64 = 0
+    // The picture frame, and when it changes next.
+    mood: critters.Mood = .Idle
+    since: u64 = 0
+    step: u64 = 0
+    wake: u64 = 0
+    shown: str = ""
+    opened: u64 = 0
+    // The pets with a place on the last screen, loaded or not.
+    placed: Vec<str> = []
+}
+
+pub fn pet_deadline(w: Workspace) -> u64 {
+    let out = 0u64
+    for at in [w.pet.due,w.pet.wake,w.pet.hush,w.motion.due,w.wave.due] { if at != 0 && (out == 0 || at < out) { out = at } }
+    out
+}
+priv fn update_pet(mut w: Workspace, now: u64, visible: bool) {
+    pose_pet(mut w,now,visible)
+    animate_pet(mut w,now,visible)
+    update_motion(mut w,now,visible)
+    update_wave(mut w,now)
+}
+
+// The runtime wakes only for expiring reactions here. Snapshot rendering
+// passes a zero clock.
+priv fn pose_pet(mut w: Workspace, now: u64, visible: bool) {
+    w.pet.due = 0
+    w.pet.pose = .Idle
+    if !w.a.info.completed { w.pet.until = 0; w.pet.hush = 0 }
+    else if !w.pet.completed && !w.a.info.interrupted {
+        w.pet.until = now+2_000_000_000
+        if now != 0 && w.prefs.on(.PetMessages) && w.prefs.value(.Pet) != "Off" { w.pet.hush = now+5_000_000_000 }
+    }
+    if now >= w.pet.hush { w.pet.hush = 0 }
+    w.pet.completed = w.a.info.completed
+    if !animated(w) || now == 0 { return }
+    let animate = visible && w.focused
+    if w.a.offline { w.pet.pose = .Sleep }
+    else if session.waiting(w.a) { w.pet.pose = .Waiting }
+    else if !animate { return }
+    else if w.a.voice.stage == .Live && (w.a.voice.speaking || w.a.voice.hearing) { w.pet.pose = if w.a.voice.speaking { .Talk } else { .Listen } }
+    else if w.a.busy || session.recapping(w.a) || w.replay.playing {
+        w.pet.pose = .Work
+    } else if now < w.pet.until {
+        w.pet.pose = if w.a.info.failed { .Sad } else { .Happy }
+        w.pet.due = w.pet.until
+    }
+}
+
+priv fn draw_pet(mut s: paint.Scene,w: Workspace,x: u64,y: u64,rows: u64,bg: paint.Ink) {
+    let frame = pet_frame(w,w.prefs.value(.Pet),false)
+    if frame == 0 { return }
+    for line in 0..rows { s.tile(x,y+line,paint.Tile { id:frame,line,cols:8,rows },bg) }
+}
+
+// A pet's name, and who it is or why there is no picture of it.
+priv fn pet_words(w: Workspace,name: str) -> (str,str) {
+    let title = prefs.display(name)
+    let hint = match name {
+        "Dewey" => "A bright blue water droplet"
+        "Fireball" => "A little bot crowned with fire"
+        "Rocky" => "A pebble with a sandstone face"
+        "Seedy" => "A bot with two green leaves"
+        "Stacky" => "Three little bots in a tower"
+        "BSOD" => "A blue screen with an antenna"
+        "Null Signal" => "A dark screen that reads NULL"
+        "Boba" => "A plum jelly cat with bright white eyes"
+        "Luma" => "A buttery crescent moon"
+        "Poppy" => "A raspberry bloom that bounces along"
+        _ => "A blue cloud bot with a terminal for a face"
+    }
+    if custom_pet(w,name) is .Some(i) {
+        let pet = w.pets.custom[i]
+        title = pet.name.clone()
+        hint = if !pet.issue.is_empty() { pet.issue.clone() } else if pet.about.is_empty() { "A custom pet" } else { pet.about.clone() }
+    } else if w.pets.missing.contains(name) { hint = "Its picture could not be loaded" }
+    if !w.pets.color { hint = if w.prefs.value(.Theme) == "Terminal" { "The Terminal theme has no pictures" } else { "This terminal cannot show pets" } }
+    (title,hint)
+}
+priv fn pet_preview(mut s: paint.Scene,w: Workspace,x: u64,y: u64,width: u64) {
+    if w.selected >= w.order.len() { return }
+    let name = w.items[w.order[w.selected]].value
+    if name == "Off" { s.put(x+3,y+1,width-6,"Hide the terminal pet",.Muted,.Panel); return }
+    let (title,hint) = pet_words(w,name)
+    let (cols,rows) = preview_size(w,s.rows)
+    let frame = pet_frame(w,name,cols > 0)
+    if cols > 0 {
+        let stacked = pet_preview_height(w,width,s.rows) > rows
+        let start = if stacked { x+(width-cols)/2 } else { x+3 }
+        if frame != 0 { for line in 0..rows { s.tile(start,y+line,paint.Tile { id:frame,line,cols,rows },.Panel) } }
+        if stacked { pet_caption(mut s,x+3,y+rows,width-6,2,title,hint) }
+        else { pet_caption(mut s,x+cols+5,y+rows/2-1,width-cols-7,rows/2,title,hint) }
+        return
+    }
+    let small = w.pets.pixels && frame != 0
+    if small { for line in 0u64..3 { s.tile(x+3,y+line,paint.Tile { id:frame,line,cols:8,rows:3 },.Panel) } }
+    let left = if small { 13u64 } else { 3u64 }
+    pet_caption(mut s,x+left,y,width-left-3,2,title,hint)
+}
+
+// On a tall, narrow terminal the name and two lines of description fit
+// below the picture. Reserve the same space as the selection changes.
+priv fn pet_preview_height(w: Workspace,width: u64,rows: u64) -> u64 {
+    let (wide,tall) = preview_size(w,rows)
+    if wide == 0 { return 3 }
+    if width < wide+7+16 { tall+3 } else { tall }
+}
+
+priv fn pet_caption(mut s: paint.Scene,x: u64,y: u64,width: u64,height: u64,title: str,hint: str) {
+    s.put(x,y,width,title,.Bright,.Panel,true)
+    let lines: Vec<paint.Row> = []
+    paint.block(mut lines,hint,width,.Muted)
+    paint.list(mut s,lines,0,x,y+1,width,paint.min(lines.len(),height),.Panel)
+}

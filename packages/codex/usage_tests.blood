@@ -1,0 +1,290 @@
+namespace engine
+
+test "a ledger keeps reported days apart from quiet ones" {
+    let r = session.Report { kind:"tokens" }
+    r.touch(12)
+    r.tally(10,"a",3.0)
+    r.tally(11,"b",9.0)
+    r.tally(10,"b",1.0)
+    assert r.days.len() == 3 && r.days[0].day == 10 && r.days[2].day == 12
+    assert r.total() == 13.0 && session.day_total(r.days[2]) == 0.0
+    let list = r.ranked()
+    assert list[0].0 == "b" && list[0].1 == 10.0 && list[1].1 == 3.0
+}
+test "dates and amounts read like the rest of the app" {
+    let day = session.parse_day("2026-12-21T04:00:00Z") ?? 0
+    assert session.day_key(day) == "2026-12-21" && session.day_name(day) == "Mon 21 Dec" && session.weekday(day) == 0
+    assert session.parse_day("soon") is .None && session.parse_day("") is .None
+    assert session.parse_moment("1970-01-02T00:00:00Z") is .Some(ms) && ms == session.DAY_MS
+    assert session.amount(1234.5) == "1,234.50" && session.amount(0.0) == "0.00" && session.amount(0.0042) == "0.004200" && session.amount(-3.0) == "−3.00"
+    assert session.plan_name("business") == "Business" && session.account_family("free") == "personal" && session.account_family("sci") == "team"
+    assert session.report_kinds("enterprise").len() == 4 && session.report_kinds("business")[4] == "chats" && session.report_kinds("unknown").is_empty()
+}
+test "a new conversation keeps the account and drops what was on its way" {
+    let l = session.Ledger { plan:"plus",totals_state:.Ready,limits_state:.Loading,cost_state:.Ready,cost:.Some(session.Cost {}) }
+    l.reports = [session.Report { kind:"plan",state:.Ready },session.Report { kind:"skills",state:.Loading }]
+    l.errands.push(session.Errand { token:"secret" })
+    session.new_ledger_thread(mut l)
+    assert l.plan == "plus" && l.totals_state == .Ready && l.limits_state == .Idle && l.cost is .None
+    assert l.reports.len() == 1 && l.errands.is_empty()
+    session.forget_account(mut l)
+    assert l.plan.is_empty() && l.reports.is_empty()
+}
+
+priv fn on_plan(plan: str) -> session.App {
+    let a = session.App { ready:true,thread_id:"t",now_ms:20443*session.DAY_MS }
+    load_usage(mut a,false)
+    reply_usage(mut a,"usage/who","\"result\":{\"account\":{\"type\":\"chatgpt\",\"planType\":\"$plan\"}}")
+    a
+}
+// A request has its token, so the runtime can take it.
+priv fn wants_errand(a: session.App) -> bool {
+    for e in a.ledger.errands { if !e.token.is_empty() { return true } }
+    false
+}
+priv fn pending(a: session.App,context: str) -> u64 {
+    let n = 0u64
+    for one in a.rpc { if one.context.starts_with(context) { n += 1 } }
+    n
+}
+// Answers the newest open request with this context.
+priv fn reply_usage(mut a: session.App,context: str,rest: str) {
+    let id = ""
+    for one in a.rpc { if one.context.starts_with(context) { id = one.id.clone() } }
+    assert !id.is_empty()
+    let whole = std.num.parse_u64(id) ?? 0
+    receive(mut a,"{\"id\":${if whole > 0 { id.clone() } else { std.json.encode(id) }},$rest}")
+}
+// A token whose middle part names the account.
+priv fn token_for(account: str) -> str {
+    let claims = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"$account\",\"chatgpt_user_id\":\"u\"}}"
+    "h.${std.enc.base64_str(claims,.UrlNoPad)}.s"
+}
+priv fn give_token(mut a: session.App,account: str) { reply_usage(mut a,"usage/token/","\"result\":{\"authMethod\":\"chatgpt\",\"authToken\":\"${token_for(account)}\"}") }
+priv fn fetch(mut a: session.App,kind: str,span: u64,by: str,body: str,status: u64 = 200) -> session.Report {
+    open_report(mut a,kind,span,by)
+    give_token(mut a,"acc")
+    let e = take_errand(mut a) ?? session.Errand {}
+    assert e.token == token_for("acc") && e.account == "acc" && !wants_errand(a)
+    errand_done(mut a,e.id,status,body)
+    a.ledger.reports[session.find_report(a.ledger,kind,span,by) ?? 99].clone()
+}
+
+test "the page asks once for each part and drops what belongs to another account" {
+    let a = session.App { ready:true,thread_id:"t" }
+    load_usage(mut a,false)
+    load_usage(mut a,false)
+    assert a.rpc.len() == 4 && a.outbox.len() == 4
+    reply_usage(mut a,"usage/thread","\"result\":{\"summary\":{},\"threadUsage\":{\"threadId\":\"t\",\"estimatedUsageCreditsMicros\":2500000,\"nativeUsageUsdMicros\":70000,\"groups\":[{\"model\":\"m\",\"estimatedUsageCreditsMicros\":-1000000,\"totalTokens\":9}]}}")
+    let cost = a.ledger.cost ?? session.Cost {}
+    assert cost.credits is .Some(c) && c == 2.5 && cost.usd is .Some(d) && d == 0.07 && cost.parts[0].credits is .Some(p) && p == -1.0
+    reply_usage(mut a,"usage/totals","\"result\":{\"summary\":{\"lifetimeTokens\":10,\"peakDailyTokens\":null},\"dailyUsageBuckets\":[{\"startDate\":\"2026-02-02\",\"tokens\":4},{\"startDate\":\"2026-02-01\",\"tokens\":6}]}")
+    assert a.ledger.totals.lifetime is .Some(n) && n == 10 && a.ledger.totals.peak is .None
+    let days = a.ledger.totals.days ?? []
+    assert days.len() == 2 && days[0].tokens == 6
+    let before = a.entries.len()
+    reply_usage(mut a,"usage/limits","\"error\":{\"code\":-1,\"message\":\"no\"}")
+    assert a.ledger.limits_state == .Failed && a.entries.len() == before && a.hint.is_empty()
+    // The login changes while the plan is still on its way.
+    assert pending(a,"usage/who") == 1
+    a.limits = [session.Limit { name:"5h",used:3 }]
+    receive(mut a,"{\"method\":\"account/updated\",\"params\":{\"authMode\":\"chatgpt\",\"planType\":\"plus\"}}")
+    assert pending(a,"usage/") == 0 && a.ledger.totals.lifetime is .None && a.ledger.cost is .None && a.limits.is_empty() && a.ledger.who == .Idle
+}
+
+test "limits come with their credits and a window that is gone goes away" {
+    let a = on_plan("business")
+    a.limits = [session.Limit { name:"5h",used:3 }]
+    reply_usage(mut a,"usage/limits","\"result\":{\"accountId\":\"acc\",\"rateLimits\":{\"limitId\":\"codex\",\"primary\":null,\"secondary\":{\"usedPercent\":40,\"windowDurationMins\":10080,\"resetsAt\":5},\"credits\":{\"hasCredits\":true,\"unlimited\":false,\"balance\":\"12.5\"},\"individualLimit\":{\"limit\":\"100\",\"used\":\"30\",\"unit\":\"usd\",\"remainingPercent\":70,\"resetsAt\":9}},\"rateLimitsByLimitId\":{\"codex\":{},\"mini\":{\"limitName\":\"Mini\",\"primary\":{\"usedPercent\":7,\"windowDurationMins\":300}}}}")
+    assert a.limits.len() == 1 && a.limits[0].name == "Weekly" && a.ledger.credits == "12.5" && a.ledger.extra.len() == 1 && a.ledger.extra[0].name == "Mini 5h"
+    assert a.ledger.allowance is .Some(own) && own.usd && own.percent == 30 && own.resets == 9000
+}
+
+test "a request leaves with its token, retries a refusal once and never shows what came back" {
+    let a = on_plan("business")
+    open_report(mut a,"tokens",7,"model")
+    open_report(mut a,"tokens",7,"model")
+    assert a.ledger.errands.len() == 1 && !wants_errand(a)
+    give_token(mut a,"acc")
+    let e = take_errand(mut a) ?? session.Errand {}
+    assert e.path.starts_with("usage/daily-workspace-user-token-usage-breakdown?start_date=2025-12-15&end_date=2025-12-21&")
+    for one in a.ledger.errands { assert one.token.is_empty() }
+    errand_done(mut a,e.id,401,"secret body")
+    assert pending(a,"usage/token/") == 1 && a.outbox[a.outbox.len()-1].contains("\"refreshToken\":true")
+    give_token(mut a,"acc")
+    let again = take_errand(mut a) ?? session.Errand {}
+    errand_done(mut a,again.id,401,"secret body")
+    assert a.ledger.reports[0].state == .Failed && a.ledger.reports[0].issue == "Sign in again to see this" && a.ledger.errands.is_empty()
+    // A failed one is only asked for again when the user says so.
+    open_report(mut a,"tokens",7,"model")
+    assert a.ledger.errands.is_empty()
+    open_report(mut a,"tokens",7,"model",true)
+    assert a.ledger.errands.len() == 1
+    // A token of someone else means everything here is out of date.
+    give_token(mut a,"other")
+    assert a.ledger.reports.is_empty() && a.ledger.errands.is_empty() && !wants_errand(a) && a.ledger.who == .Idle
+    errand_done(mut a,again.id,200,"{}")
+    assert a.ledger.reports.is_empty()
+}
+
+test "a sign-in without a token says so, and a token that could break a header is refused" {
+    for (reply,words) in [("{\"authMethod\":\"apikey\",\"authToken\":\"sk\"}","Sign in with ChatGPT"),("{\"authMethod\":\"personalAccessToken\",\"authToken\":null}","/codex"),
+        ("{\"authMethod\":\"chatgpt\",\"authToken\":\"a\\nb\"}","/codex"),("{\"authMethod\":null}","Sign in with ChatGPT")] {
+        let a = on_plan("plus")
+        open_report(mut a,"skills",7,"")
+        reply_usage(mut a,"usage/token/","\"result\":$reply")
+        assert a.ledger.reports[0].state == .Failed && a.ledger.reports[0].issue.contains(words) && !wants_errand(a)
+    }
+}
+
+test "each report reads the shape its plan gets" {
+    let a = on_plan("enterprise")
+    let tokens = "{\"data\":[{\"date\":\"2025-12-20\",\"groups\":[{\"dimensions\":{\"model\":\"m\"},\"uncached_text_input_tokens\":5,\"cached_text_input_tokens\":3,\"text_output_tokens\":2},{\"is_other\":true,\"text_output_tokens\":1}]},{\"date\":\"2025-12-01\",\"groups\":[]}]}"
+    let r = fetch(mut a,"tokens",7,"model",tokens)
+    assert r.state == .Ready && r.days.len() == 1 && r.ranked()[0].0 == "m" && r.ranked()[0].1 == 10.0 && r.ranked()[1].0 == "Other"
+    let r = fetch(mut a,"tokens",7,"type",tokens)
+    assert r.ranked()[0].0 == "Input" && r.total() == 11.0
+    let r = fetch(mut a,"credits",7,"surface","{\"data\":[{\"date\":\"2025-12-21\",\"values\":{\"cli\":2.5,\"x\":-1}}],\"series\":[{\"key\":\"x\",\"label\":\"Refunds\"}]}")
+    assert r.unit == "credits" && r.days.len() == 7 && r.total() == 1.5 && r.names[1] == "Refunds" && r.names[0] == "CLI"
+    let r = fetch(mut a,"plugins",7,"","{\"data\":[{\"date\":\"2025-12-21\",\"plugin_usage_overviews\":[{\"display_name\":\"github:github\",\"invocation_counts\":4}]}]}")
+    assert r.names[0] == "github" && r.total() == 4.0
+    // One bad row spoils the report, not the page.
+    let r = fetch(mut a,"skills",7,"","{\"data\":[{\"date\":\"2025-12-21\",\"skill_usage_overviews\":[{\"display_name\":\"a\",\"invocation_counts\":-4}]}]}")
+    assert r.state == .Failed && r.names.is_empty()
+    let r = fetch(mut a,"insights",0,"","{\"stats\":{\"total_threads\":12,\"most_used_reasoning_effort\":\"high\",\"most_used_reasoning_effort_percentage\":61.2,\"top_invocations\":[{\"type\":\"skill\",\"skill_name\":\"pdf\",\"usage_count\":1}]}}")
+    assert r.facts.len() == 3 && r.facts[1].1 == "high  61%" && r.facts[2].1 == "1 use"
+    let b = on_plan("team")
+    let r = fetch(mut b,"credits",7,"surface","{\"data\":[{\"date\":\"2025-12-21\",\"premium_usage_values\":{\"credit_usage_credits\":{\"desktop_app\":3}}}]}")
+    assert r.names[0] == "Desktop app" && r.total() == 3.0
+}
+
+test "a personal plan gets shares, messages and earlier windows" {
+    let a = on_plan("plus")
+    let r = fetch(mut a,"usage",7,"feature","{\"units\":\"percent\",\"data\":[{\"date\":\"2025-12-21\",\"attribution\":[{\"thread_source\":\"subagent\",\"model\":\"m\",\"value\":2},{\"thread_source\":\"user\",\"value\":6}]}]}")
+    assert r.unit == "share" && r.ways.len() == 4 && r.ranked()[0].0 == "Tasks"
+    let r = fetch(mut a,"usage",7,"surface","{\"data\":[{\"date\":\"2025-12-21\",\"product_surface_usage_values\":{\"work_web\":1,\"cli\":2,\"web\":1}}]}")
+    assert r.ways.len() == 2 && r.ranked()[0].0 == "Codex" && r.ranked()[0].1 == 3.0
+    let r = fetch(mut a,"messages",7,"surface","{\"data\":[{\"date\":\"2025-12-21\",\"totals\":{\"turns\":9},\"clients\":[{\"client_id\":\"CODEX_CLI\",\"turns\":7}]}]}")
+    assert r.total() == 9.0 && r.names[1] == "Other"
+    let r = fetch(mut a,"plan",0,"","{\"data_as_of\":\"2025-12-21T00:00:00Z\",\"periods\":[{\"window_minutes\":300,\"starts_at\":\"2025-12-20T00:00:00Z\",\"ends_at\":\"2025-12-20T05:00:00Z\",\"accounting_complete\":true,\"used_basis_points\":4250,\"breakdowns\":[{\"dimension\":\"model\",\"rows\":[{\"key\":\"m\",\"basis_points\":4000}]}]}]}")
+    assert r.periods.len() == 1 && r.periods[0].used is .Some(n) && n == 42.5 && r.periods[0].parts[0].share == 40.0
+    let b = on_plan("plus")
+    assert fetch(mut b,"plan",0,"","",404).state == .Ready
+}
+
+test "chats of a workspace come in batches and one that is not known stays unknown" {
+    let a = on_plan("business")
+    open_report(mut a,"chats",0,"")
+    let now = a.now_ms/1000
+    reply_usage(mut a,"usage/chats","\"error\":{\"code\":-32603,\"message\":\"index\"}")
+    assert a.outbox[a.outbox.len()-1].contains("\"useStateDbOnly\":false")
+    reply_usage(mut a,"usage/chats","\"result\":{\"data\":[{\"id\":\"one\",\"name\":\"One\",\"updatedAt\":$now},{\"id\":\"two\",\"preview\":\"Two\\nlines\",\"updatedAt\":$now},{\"id\":\"kid\",\"parentThreadId\":\"one\",\"updatedAt\":$now},{\"id\":\"old\",\"updatedAt\":5}],\"nextCursor\":\"more\"}")
+    assert pending(a,"usage/chats") == 0 && a.ledger.errands.len() == 1 && a.listing.id.is_empty()
+    give_token(mut a,"acc")
+    let e = take_errand(mut a) ?? session.Errand {}
+    assert e.path == "usage/thread_usage/query" && e.body == "{\"thread_ids\":[\"one\",\"two\"]}"
+    errand_done(mut a,e.id,200,"{\"threads\":[{\"thread_id\":\"two\",\"estimated_usage_credits_micros\":1500000},{\"thread_id\":\"stranger\",\"estimated_usage_credits_micros\":9}]}")
+    let r = a.ledger.reports[0]
+    assert r.state == .Ready && r.chats.len() == 2 && !r.chats[0].known && r.chats[1].known && r.chats[1].title == "Two lines" && r.chats[1].credits is .Some(n) && n == 1.5
+}
+
+test "chats of a personal plan are asked for with all of their subagents" {
+    let a = on_plan("plus")
+    open_report(mut a,"chats",0,"")
+    let now = a.now_ms/1000
+    reply_usage(mut a,"usage/chats","\"result\":{\"data\":[{\"id\":\"one\",\"name\":\"One\",\"createdAt\":1766188800,\"updatedAt\":$now},{\"id\":\"two\",\"name\":\"Two\",\"createdAt\":1766188800,\"updatedAt\":$now}],\"nextCursor\":null}")
+    assert pending(a,"usage/kin/") == 4
+    reply_usage(mut a,"usage/kin/0","\"result\":{\"data\":[{\"id\":\"kid\",\"parentThreadId\":\"one\"}],\"nextCursor\":null}")
+    reply_usage(mut a,"usage/kin/0","\"result\":{\"data\":[],\"nextCursor\":null}")
+    // One list of the second chat is missing, so its number would be too low.
+    reply_usage(mut a,"usage/kin/1","\"error\":{\"code\":1,\"message\":\"no\"}")
+    assert a.ledger.errands.is_empty()
+    reply_usage(mut a,"usage/kin/1","\"result\":{\"data\":[],\"nextCursor\":null}")
+    give_token(mut a,"acc")
+    let e = take_errand(mut a) ?? session.Errand {}
+    assert e.path == "usage/thread_usage/query_v2" && e.body == "{\"threads\":[{\"thread_id\":\"one\",\"created_at\":\"2025-12-20T00:00:00Z\",\"descendant_thread_ids\":[\"kid\"]}]}"
+    errand_done(mut a,e.id,200,"{\"threads\":[{\"thread_id\":\"one\",\"data_status\":\"available\",\"weekly_limit_percent\":3.5,\"balance_usage_credits\":\"0.25\"}]}")
+    let r = a.ledger.reports[0]
+    assert r.state == .Ready && r.chats[0].known && r.chats[0].weekly is .Some(n) && n == 3.5 && r.chats[0].credits is .Some(c) && c == 0.25 && !r.chats[1].known
+}
+
+test "reports go out one after another and stay for five minutes" {
+    let a = on_plan("business")
+    for kind in ["insights","plugins","skills"] { open_report(mut a,kind,if kind == "insights" { 0 } else { 30 },"") }
+    assert pending(a,"usage/token/") == 1 && a.ledger.errands.len() == 3
+    give_token(mut a,"acc")
+    let e = take_errand(mut a) ?? session.Errand {}
+    assert e.kind == "insights" && pending(a,"usage/token/") == 0
+    errand_done(mut a,e.id,200,"{\"stats\":{\"total_threads\":4}}")
+    assert pending(a,"usage/token/") == 1
+    give_token(mut a,"acc")
+    e = take_errand(mut a) ?? session.Errand {}
+    assert e.kind == "plugins"
+    errand_done(mut a,e.id,500,"")
+    // The page closes while one is still out. What was read is kept.
+    leave_usage(mut a)
+    assert a.ledger.errands.is_empty() && pending(a,"usage/token/") == 0 && a.ledger.reports.len() == 2
+    a.now_ms += 299_999
+    renew_reports(mut a)
+    assert a.ledger.reports.len() == 1 && a.ledger.reports[0].kind == "insights"
+    a.now_ms += 1
+    renew_reports(mut a)
+    assert a.ledger.reports.is_empty()
+}
+
+test "a sign-in that is refused ends the other requests too, unless it worked before" {
+    for works in [false,true] {
+        let a = on_plan("business")
+        for kind in ["insights","plugins","skills"] { open_report(mut a,kind,if kind == "insights" { 0 } else { 30 },"") }
+        if works {
+            give_token(mut a,"acc")
+            let e = take_errand(mut a) ?? session.Errand {}
+            errand_done(mut a,e.id,200,"{\"stats\":{\"total_threads\":4}}")
+        }
+        for _ in 0..2u64 {
+            give_token(mut a,"acc")
+            let e = take_errand(mut a) ?? session.Errand {}
+            errand_done(mut a,e.id,401,"")
+        }
+        assert a.ledger.reports[1].state == .Failed
+        assert a.ledger.errands.len() == (if works { 1u64 } else { 0u64 })
+        assert (a.ledger.reports[2].state == .Failed) == !works
+    }
+}
+
+test "another account leaves no sessions or status of the last one" {
+    let a = session.App { ready:true,thread_id:"t",project:"/work/a" }
+    let row = "{\"id\":\"old\",\"name\":\"Old\",\"cwd\":\"/work/a\",\"updatedAt\":5}"
+    let page = "\"result\":{\"data\":[$row],\"nextCursor\":\"next\"}"
+    recent(mut a,"All","",false)
+    let first = a.info.reads[0].id.clone()
+    receive(mut a,"{\"id\":$first,$page}")
+    assert a.info.recent.len() == 1 && a.info.recent_known
+    recent(mut a,"All","",true)
+    let more = a.info.reads[0].id.clone()
+    list_sessions(mut a,"All","fix",false)
+    let listed = a.listing.id.clone()
+    receive(mut a,"{\"id\":$listed,$page}")
+    a.picker = ""
+    list_sessions(mut a,"All","fix",true)
+    let next = a.listing.id.clone()
+    request(mut a,"account/read")
+    let who = a.rpc[a.rpc.len()-1].id.clone()
+    let sent = a.outbox.len()
+    receive(mut a,"{\"method\":\"account/updated\",\"params\":{\"authMode\":\"chatgpt\",\"planType\":\"plus\"}}")
+    assert a.info.recent.is_empty() && !a.info.recent_known && !a.info.recent_loaded && a.info.recent_cursor.is_empty() && !reading(a,"recent")
+    // The open list starts over, with its search and without the old page.
+    assert a.picker == "Resume" && a.listing.results.is_empty() && !a.listing.more && a.listing.query == "fix"
+    let again = a.outbox[a.outbox.len()-1].clone()
+    assert again.contains("thread/list") && again.contains("\"searchTerm\":\"fix\"") && !again.contains("cursor") && a.outbox.len() == sent+2
+    for id in [more,next,listed] { receive(mut a,"{\"id\":$id,$page}") }
+    receive(mut a,"{\"id\":$who,\"result\":{\"account\":{\"type\":\"chatgpt\",\"planType\":\"old\"}}}")
+    assert a.info.recent.is_empty() && a.listing.results.is_empty() && a.account.is_empty() && a.entries.is_empty()
+    // Only what this account answers counts.
+    let fresh = for call in a.rpc { if call.method == "account/read" { break call.id.clone() } } else { "" }
+    receive(mut a,"{\"id\":$fresh,\"result\":{\"account\":{\"type\":\"apiKey\"}}}")
+    assert a.entries.len() == 1 && a.entries[0].text.contains("apiKey")
+    let quiet = session.App { ready:true,thread_id:"t" }
+    receive(mut quiet,"{\"method\":\"account/updated\",\"params\":{}}")
+    assert quiet.outbox.is_empty() && quiet.picker.is_empty()
+}

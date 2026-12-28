@@ -1,0 +1,91 @@
+namespace paint
+
+// How a line was wrapped before the ends were remembered between rows. It
+// searched the rest of the text for every row, and is right by definition.
+priv fn plain_wrapped_line(text: str,w: u64,mut at: u64) -> ui.tokens.TextLine {
+    let from = at
+    if from >= text.len() || w == 0 { return ui.tokens.next_wrapped_line(text,w,mut at) }
+    let end = std.bytes.find_byte(text,from,text.len(),'\n')
+    if std.bytes.find_byte(text,from,end,'\t') == end { return ui.tokens.next_wrapped_line(text,w,mut at) }
+    let stop = min(end,std.text.floor_char_boundary(text,min(text.len(),from+8*w+64)))
+    let line = expanded_line(text,from,stop,w,mut at)
+    if at < stop || stop == end { return line }
+    at = from
+    expanded_line(text,from,end,w,mut at)
+}
+priv fn same_wrap(text: str,w: u64) -> bool {
+    let a = 0u64
+    let b = 0u64
+    let scan = Scan {}
+    while a <= text.len() {
+        let old = plain_wrapped_line(text,w,mut a)
+        let new = wrapped_line(text,w,mut b,mut scan)
+        if a != b || old.start != new.start || old.end != new.end || old.cols != new.cols { return false }
+    }
+    true
+}
+priv fn dice(mut seed: u64,n: u64) -> u64 {
+    seed = (seed*1103515245+12345) % 2147483648
+    seed/65536 % n
+}
+priv fn invented(mut seed: u64,parts: Vec<str>,n: u64) -> str {
+    let out = ""
+    for _ in 0..n { let i = dice(mut seed,parts.len()); out.push(parts[i]) }
+    out
+}
+
+test "wrapping gives the same rows as searching the whole line each time" {
+    let kinds: Vec<Vec<str>> = [
+        ["a","word","longer-word"," ","  ","\t","\n","\r\n","\r","日","本語","e\u{301}","\u{301}","👨‍👩‍👧","🇫🇷","❤\u{fe0f}","\u{200d}","،","⌚\u{fe0e}"],
+        ["a","b","c","0123456789","\t"],
+        ["日","本","語","한","\t"," "],
+        ["👨‍👩‍👧‍👦","👩🏽‍🚀","\t"," ","x"],
+        ["e\u{301}\u{302}\u{303}\u{304}\u{305}\u{306}\u{307}","\u{301}\u{301}\u{301}\u{301}","\t","ab"],
+        ["a","👨‍👩‍👧‍👦👨‍👩‍👧‍👦👨‍👩‍👧‍👦👨‍👩‍👧‍👦"," "],
+        [" ","\t"],
+    ]
+    let seed = 7u64
+    let widths: Vec<u64> = [0,1,2,3,4,5,7,8,11,20,33,80]
+    let checked = 0u64
+    for round in 0..24 {
+        for parts in kinds {
+            let n = 1+dice(mut seed,60*(1+round/6))
+            let text = invented(mut seed,parts,n)
+            // A tab far behind must not change how the rows before it break.
+            if round % 3 == 0 { text.push("\tend") }
+            for w in widths { assert same_wrap(text,w); checked += 1 }
+        }
+    }
+    assert checked == 2016
+}
+
+test "a tab behind very wide clusters still gives the same rows" {
+    let seed = 99u64
+    for w in [6u64,40] {
+        for n in [1u64,20,400] {
+            let text = "${invented(mut seed,["a ","👨‍👩‍👧‍👦","e\u{301}\u{302}\u{303}\u{304}\u{305}\u{306}\u{307}\u{308}\u{309}"],n)}\t${invented(mut seed,["b","👨‍👩‍👧‍👦"," "],n)}"
+            assert same_wrap(text,w)
+        }
+    }
+}
+
+priv fn searched(text: str,w: u64) -> u64 {
+    let at = 0u64
+    let scan = Scan {}
+    while at <= text.len() { let _ = wrapped_line(text,w,mut at,mut scan) }
+    scan.looked
+}
+
+test "the search for the end of a long line grows with its length and not its square" {
+    let size = 65536u64
+    while size <= 1048576 {
+        // The newline and the tab are each looked for once.
+        assert searched(repeat("abcdefgh",size/8),80) <= 2*size
+        assert searched("${repeat("abcdefgh",size/8)}\t",80) <= 2*size+2
+        assert searched(repeat("abcdef\t",size/7),80) <= 2*size
+        size *= 2
+    }
+    // One column can take hundreds of bytes.
+    let dense = repeat("a${repeat("\u{301}",200)}",400)
+    assert searched("$dense\t",10) <= 12*dense.len()
+}

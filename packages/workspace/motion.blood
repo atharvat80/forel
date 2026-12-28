@@ -1,0 +1,77 @@
+namespace desk
+
+// Two short effects mark a change: a tint crosses the composer when the mode
+// changes, and the pet walks from the welcome screen to its place beside the
+// composer. Neither moves the layout or delays a key, and both end by themselves.
+const SWEEP_MS: u64 = 420
+const WALK_MS: u64 = 760
+
+priv struct Motion {
+    sweep: bool = false
+    sweep_at: u64 = 0
+    // Milliseconds since the start plus one, or zero while nothing moves.
+    sweep_ms: u64 = 0
+    walk_at: u64 = 0
+    walk_ms: u64 = 0
+    due: u64 = 0
+    // Where the welcome screen last drew the large pet. No width means nowhere.
+    home_x: u64 = 0
+    home_y: u64 = 0
+    home_w: u64 = 0
+}
+
+pub fn animated(w: Workspace) -> bool { w.prefs.on(.Effects) && !w.term.still }
+priv fn about_setting(w: Workspace,key: prefs.Key) -> str {
+    if key == .Effects && w.term.still && w.prefs.on(.Effects) { return "Off for now, because your system asks for less motion." }
+    let text = prefs.about(key)
+    if key != .VoiceStart { return text }
+    let mute = key_for(w,"chat.toggle_voice_mute")
+    if mute.is_empty() { "Muted waits until you turn the microphone on." } else { text.replace("F9",mute) }
+}
+
+// Milliseconds into an effect plus one. Zero once it is over.
+priv fn progress_ms(start: u64,now: u64,length: u64) -> u64 {
+    if start == 0 || now < start { return 0 }
+    let ms = (now-start)/1_000_000
+    if ms >= length { 0 } else { ms+1 }
+}
+// Slow at both ends, in thousandths.
+priv fn eased(ms: u64,length: u64) -> u64 {
+    let t = paint.min(1000,ms*1000/length)
+    t*t*(3000-2*t)/1_000_000
+}
+
+// A zero clock belongs to snapshots, where nothing may move.
+priv fn update_motion(mut w: Workspace,now: u64,pet: bool) {
+    let live = animated(w) && now != 0 && w.focused
+    let leaving = w.motion.home_w > 0 && !w.a.entries.is_empty()
+    if w.motion.sweep { w.motion.sweep = false; w.motion.sweep_at = if live { now } else { 0 } }
+    if leaving { w.motion.walk_at = if live && pet && w.a.entries[0].role == .User { now } else { 0 } }
+    // The place to leave from stays until the walk is over.
+    w.motion.sweep_ms = if live { progress_ms(w.motion.sweep_at,now,SWEEP_MS) } else { 0 }
+    w.motion.walk_ms = if live && pet { progress_ms(w.motion.walk_at,now,WALK_MS) } else { 0 }
+    if w.motion.sweep_ms == 0 { w.motion.sweep_at = 0 }
+    if w.motion.walk_ms == 0 { w.motion.walk_at = 0 }
+    if !w.a.entries.is_empty() { w.motion.home_w = 0 }
+    w.motion.due = if w.motion.sweep_ms+w.motion.walk_ms > 0 { now+33_000_000 } else { 0 }
+}
+
+priv fn draw_sweep(mut s: paint.Scene,w: Workspace,x: u64,y: u64,width: u64,h: u64) {
+    if w.motion.sweep_ms == 0 { return }
+    let tail = paint.max(8,width/3)
+    let head = eased(w.motion.sweep_ms,SWEEP_MS)*(width+tail)/1000
+    let from = paint.sub(head,tail)
+    let to = paint.min(head,width)
+    if to > from { s.wash(x+from,y,to-from,h,mode_ink(w),paint.sub(tail,head)*100/tail,(tail+to-head)*100/tail) }
+}
+
+// The pet drops to the floor first, then hurries over to the composer.
+priv fn walk_place(w: Workspace,x: u64,y: u64) -> (u64,u64) {
+    let t = eased(w.motion.walk_ms,WALK_MS)
+    let fall = paint.min(1000,t*5/2)
+    let run = paint.sub(t,150)*1000/850
+    let from = w.motion.home_x
+    let across = if from > x { from-(from-x)*run/1000 } else { from+(x-from)*run/1000 }
+    let down = if y > w.motion.home_y { w.motion.home_y+(y-w.motion.home_y)*fall/1000 } else { y }
+    (across,down)
+}

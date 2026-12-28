@@ -1,0 +1,26 @@
+
+  relay                    Fix reconnect handling
+                 ╭─ Settings ───────────────────────────────────────────────────────── ✕ ─╮
+                 │                                                                        │
+                 │  Appearance   Input   Sessions   Notifications   Workspace             │
+                 │                                                                        │
+                 │   Search all settings…                                                 │
+                 │                                                                        │
+                 │ › Writing assistance                                           Live  ▌ │
+                 │   Spelling                                                       On  ▌ │
+                 │   Grammar                                                        On  ▌ │
+                 │   Writing language                                      Automatic ↗  ▌ │
+                 │   Update word lists                                       Automatic    │
+                 │                                                                        │
+                 │   Keyboard shortcuts                                       Change ↗    │
+                 │   Start in Vim mode                                             Off    │
+                 │   Show large paste notice                                        On    │
+                 │   Mouse scroll speed                                              3    │
+                 │   Mouse tracking                                                 On    │
+                 │                                                                        │
+                 │  Check your writing as you type, on request or never.                  │
+                 │                                                                        │
+                 │ ← → or ↵ Change    Tab Group    Esc Close                              │
+                 ╰─────────────────────────────────────────────────────────── ↓ 11 more ──╯
+  Settings   Shortcuts     Code   ▷ Replay   gpt-5.4 high   10% context   Shift-Tab mode   Ctrl-P commands
+

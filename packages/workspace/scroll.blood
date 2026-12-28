@@ -1,0 +1,47 @@
+namespace desk
+
+priv fn seek(mut w: Workspace, t: paint.Track, to: u64) {
+    let first = paint.min(t.end,to)
+    if t.owner == "history" {
+        w.a.scroll = first
+        w.a.following = first == t.end
+    } else if t.owner == "document" {
+        show_doc(mut w,first)
+    } else if t.owner == "request" {
+        w.a.request_scroll = first
+    } else if t.owner == "prompt" { w.prompt.look(first) }
+    else if t.owner == "instructions" { w.picker.description_top = first }
+    else if t.owner == "picker" { scroll_picker(mut w,first) }
+    else if t.owner == "chart" { w.diagrams.scroll = first }
+    else if t.owner == "feedback" { w.feedback.scroll = first }
+    else if t.owner == "detail" { w.browser.scroll = first }
+}
+
+priv fn scroll_pointer(mut w: Workspace,s: paint.Scene,hit: paint.Hit,kind: u8,button: u8,y: u64) -> bool {
+    if kind == terminal.MOUSE_LEAVE || kind == terminal.MOUSE_RELEASE {
+        w.drag_track = ""
+        return false
+    }
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        w.drag_track = ""
+        if !(hit.action is .Scroll(_)) || hit.index >= s.tracks.len() { return false }
+        let track = s.tracks[hit.index]
+        w.select.selecting = false
+        if y < track.top { seek(mut w,track,paint.sub(track.first,track.height-1)) }
+        else if y >= track.top+track.thumb { seek(mut w,track,track.first+track.height-1) }
+        else { w.drag_track = track.owner.clone(); w.grab = y-track.top }
+        return true
+    }
+    if kind == terminal.MOUSE_DRAG && !w.drag_track.is_empty() {
+        for t in s.tracks {
+            if t.owner == w.drag_track {
+                let top = t.position(y,w.grab)
+                seek(mut w,t,top)
+                return true
+            }
+        }
+        w.drag_track = ""
+        return true
+    }
+    false
+}

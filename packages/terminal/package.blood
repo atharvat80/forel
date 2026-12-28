@@ -1,0 +1,6 @@
+Package {
+    caps: [.Env, .Fs, .Process, .Clock, .Stdio]
+    name: "platform"
+    deps: [Dep { name: "session" }]
+    ffi: Ffi {}
+}

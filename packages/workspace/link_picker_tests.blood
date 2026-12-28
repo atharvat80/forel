@@ -1,0 +1,74 @@
+namespace desk
+
+priv fn linked() -> Workspace {
+    let w = live_composer()
+    w.a.entries.push(session.Entry { role:.Assistant,text:"Read [the guide](https://example.com/guide) and src/app.ts:47.\n\nThen https://example.com/guide again, or [mail](mailto:a@example.com)." })
+    let _ = frame(mut w,108,30)
+    w
+}
+
+priv fn revealing(w: Workspace) -> str {
+    for e in w.effects { if e is .Reveal(link) { return link.clone() } }
+    ""
+}
+
+test "the link picker lists each link once, newest first, and searches names and addresses" {
+    let w = linked()
+    let links = conversation_links(w)
+    assert links.len() == 3
+    assert links[0].label == "mail   mailto:a@example.com" && links[2].label == "src/app.ts:47"
+    show_links(mut w,move links)
+    let s = frame(mut w,108,30)
+    assert has(s,"Links    1 / 3") && reads(s,"Ctrl-Y Copy")
+    paste(mut w,"app.ts")
+    assert w.order.len() == 1
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu.is_empty() && paint.target(w.link()).line == 47
+}
+
+test "links can be copied or shown in a folder without opening them" {
+    let w = linked()
+    show_links(mut w,conversation_links(w))
+    key(mut w,tui.KeyEvent { code:'y',mods:terminal.MOD_CTRL })
+    assert w.copying() == "mailto:a@example.com" && w.menu.is_empty() && w.link().is_empty()
+    show_links(mut w,conversation_links(w))
+    key(mut w,tui.KeyEvent { code:'r',mods:terminal.MOD_CTRL })
+    assert w.menu == LINKS_MENU && w.a.hint.contains("Only files") && w.effects.len() == 1
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_DOWN)
+    key(mut w,tui.KeyEvent { code:'r',mods:terminal.MOD_CTRL })
+    assert w.menu.is_empty() && paint.target(revealing(w)).path == "src/app.ts"
+}
+
+test "a conversation without links says so and the shortcut asks for the list" {
+    let w = live_composer()
+    show_links(mut w,[])
+    assert w.menu.is_empty() && w.a.hint == "No links in this conversation"
+    prefix_action(mut w,'l')
+    assert w.asks(.Links)
+}
+
+test "alerts and tab progress describe the turn without quoting it" {
+    let w = live_composer()
+    let (idle,_) = turn_state(w)
+    assert idle == .Idle
+    w.a.busy = true
+    w.a.turn_start = w.a.entries.len()
+    w.a.entries.push(session.Entry { role:.Progress,text:"",steps:[session.ProgressStep { step:"a",status:"completed" },session.ProgressStep { step:"b",status:"inProgress" }] })
+    let (working,done) = turn_state(w)
+    assert working == .Working && done == 50
+    w.a.requests.push(session.Pending { id:"1",title:"Run secret-command",details:"" })
+    let (waiting,_) = turn_state(w)
+    assert waiting == .Waiting && alert(w) == "Codex needs your approval"
+    w.a.requests.clear()
+    w.a.busy = false
+    w.a.info.completed = true
+    assert alert(w) == "Codex finished"
+    w.a.info.failed = true
+    assert alert(w) == "Codex stopped with a problem"
+    w.focused = false
+    let (failed,_) = turn_state(w)
+    assert failed == .Failed
+    w.a.info.interrupted = true
+    assert alert(w).is_empty()
+}

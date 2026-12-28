@@ -1,0 +1,496 @@
+namespace desk
+
+// A transcript stays open while a request waits in the conversation.
+priv fn only_request(w: Workspace) -> bool {
+    !w.a.requests.is_empty() && w.menu.is_empty() && w.a.focus != .Confirm && !viewing(w) && !full_page(w) && w.feedback.writing.is_empty()
+}
+priv fn pane_modal(w: Workspace,d: Sides) -> bool {
+    if d.panes.reader {
+        if only_request(if d.focused && available(d) { d.chats[d.current] } else { w }) { return false }
+    }
+    if d.focused && available(d) { return overlay(d.chats[d.current]) }
+    overlay(w)
+}
+
+// Columns for each pane, with its edge. Automatic panes share whatever the
+// conversation cannot use for reading. A width the user dragged stays put.
+priv fn pane_widths(prefs: prefs.Preferences,cols: u64) -> (u64,u64) {
+    let spare = paint.sub(cols,28+32+paint.MEASURE+8)
+    let left = std.num.parse_u64(prefs.value(.SessionsWidth)) ?? (27+paint.min(13,spare/3))
+    let right = std.num.parse_u64(prefs.value(.InspectorWidth)) ?? (31+paint.min(29,spare*2/3))
+    (left+1,right+1)
+}
+
+// A tall window opens what a short one keeps folded.
+priv fn fold_for(mut p: Panes,rows: u64) {
+    let tall = rows >= 44
+    let short = rows < 30
+    if short != p.short {
+        p.short = short
+        for key in ["progress","access"] { if !p.right.touched.contains(key) { expand_section(mut p.right,key,!short) } }
+    }
+    if tall != p.tall {
+        p.tall = tall
+        if !p.right.touched.contains("details") { expand_section(mut p.right,"details",tall) }
+    }
+}
+priv fn mode_shows(p: Panes,name: str) -> bool { !p.solo && (p.mode == "Auto" || p.mode == "Both" || p.mode == name) }
+priv fn needs_drawer(p: Panes) -> bool { p.focus == "left" && p.dock_left == 0 || p.focus == "right" && p.dock_right == 0 }
+priv fn give_up(width: u64,least: u64,spare: u64) -> u64 { paint.max(paint.min(width,least),paint.min(width,spare)) }
+// Saved widths are maximums. Panes give up columns before the chat does.
+priv fn shared_widths(widths: (u64,u64),show_left: bool,show_right: bool,spare: u64,chat: u64,cols: u64) -> (u64,u64) {
+    let (left,right) = widths
+    // A pane that has no room takes none from the one that does.
+    let least = paint.min(left,25)+paint.min(right,27)
+    if show_left && show_right && cols >= chat+least {
+        if left+right <= spare { return (left,right) }
+        let total = paint.max(spare,least)
+        let share = paint.max(paint.min(left,25),left*total/(left+right))
+        return (paint.min(left,share),paint.max(paint.min(right,27),paint.min(right,paint.sub(total,share))))
+    }
+    (if show_left { give_up(left,25,spare) } else { left },if show_right { give_up(right,27,spare) } else { right })
+}
+priv fn geometry(mut p: Panes,prefs: prefs.Preferences,cols: u64,rows: u64,side: bool,page: bool,doc: bool = false) {
+    p.width = cols
+    if p.height != rows { p.left.pinned = false; p.right.pinned = false }
+    p.height = rows
+    p.dock_left = 0
+    p.dock_right = 0
+    p.drawer = false
+    let mode = prefs.value(.Panes)
+    if mode != p.mode {
+        p.mode = mode.clone()
+        if p.focus.is_empty() { p.preferred = "" }
+        p.solo = false
+        // Closing Settings should not reopen a pane just hidden there.
+        if p.return_focus is .Some(saved) && !mode_shows(p,if saved.0 == "left" { "Sessions" } else { "Inspector" }) { p.return_focus = .None }
+    }
+    fold_for(mut p,rows)
+    if page || rows < 13 || cols < 36 { p.focus = ""; p.reader = false; p.resize = ""; p.capture = ""; return }
+    let (left,right) = pane_widths(prefs,cols)
+    let show_left = mode_shows(p,"Sessions")
+    let show_right = mode_shows(p,"Inspector")
+    // A document takes the inspector's place, then the sessions' too.
+    if doc {
+        if show_left && cols >= BESIDE+left { p.dock_left = left }
+        if show_right && cols >= p.dock_left+right+BESIDE+20 { p.dock_right = right }
+        p.drawer = needs_drawer(p)
+        p.width = cols-p.dock_left-p.dock_right
+        return
+    }
+    if side { show_right = false }
+    let min_chat = if mode == "Auto" { 80u64 } else { 64u64 }
+    let spare = paint.sub(cols,if side { 100 } else { 90 })
+    let (l,r) = shared_widths((left,right),show_left,show_right,spare,min_chat,cols)
+    let both = cols >= min_chat+l+r
+    if show_left && cols >= l+(if side { 100u64 } else { min_chat }) && (both || !show_right || p.preferred != "right") {
+        p.dock_left = l
+    }
+    if show_right && cols >= p.dock_left+r+min_chat { p.dock_right = r }
+    else if show_right && p.dock_left == 0 && cols >= 108 { p.dock_right = cols-80 }
+    p.drawer = needs_drawer(p)
+    p.width = cols-p.dock_left-p.dock_right
+}
+
+// The cursor indexes a logical item, not its decoration or line wraps.
+priv fn item_at(p: Panel,row: u64) -> u64 {
+    let at = p.top+row
+    if at >= p.lines.len() || p.lines[at].spacer || p.lines[at].title { return at }
+    while at > 0 && (p.lines[at].continuation || p.lines[at].spacer) { at -= 1 }
+    at
+}
+
+priv fn pane_cursor(p: Panel,index: u64,up: bool) -> u64 {
+    if p.lines.is_empty() { return 0 }
+    let i = paint.min(index,p.lines.len()-1)
+    if !up {
+        while i+1 < p.lines.len() && (p.lines[i].spacer || p.lines[i].title || p.lines[i].continuation) { i += 1 }
+    }
+    while i > 0 && (p.lines[i].spacer || p.lines[i].title || p.lines[i].continuation) { i -= 1 }
+    i
+}
+
+// The section a line belongs to. Finished is a part of Agents.
+priv fn section_of(p: Panel,line: u64) -> str {
+    let at = line
+    // A blank row goes with the heading below it.
+    while at < p.lines.len() && p.lines[at].spacer { at += 1 }
+    if at >= p.lines.len() { return "" }
+    while at > 0 && (!p.lines[at].heading || p.lines[at].value == "completed") { at -= 1 }
+    p.lines[at].value.clone()
+}
+// Whether the pointer or the keyboard is in the section of this heading.
+priv fn section_used(p: Panel,key: str,keys: bool) -> bool {
+    p.pointer > 0 && section_of(p,p.pointer-1) == key || keys && section_of(p,p.cursor) == key
+}
+
+priv fn same_item(a: PaneRow,b: PaneRow) -> bool {
+    !b.continuation && !b.spacer && !b.title && a.action == b.action && a.value == b.value && a.field == b.field
+}
+
+priv fn find_same(p: Panel,rows: Vec<PaneRow>) -> u64 {
+    let old = p.lines[p.cursor]
+    // Some controls repeat, e.g. queued prompts and window/thread counts.
+    let prior = 0u64
+    for i in 0..p.cursor { if same_item(old,p.lines[i]) { prior += 1 } }
+    for i in 0..rows.len() {
+        if !same_item(old,rows[i]) { continue }
+        if prior == 0 { break i }
+        prior -= 1
+    } else { rows.len() }
+}
+priv fn follow_heading(mut p: Panel,rows: Vec<PaneRow>) {
+    let j = p.cursor
+    p.cursor = 0
+    p.pinned = false
+    while j > 0 && !p.lines[j].heading { j -= 1 }
+    if !p.lines[j].heading { return }
+    for i in 0..rows.len() {
+        if rows[i].heading && rows[i].value == p.lines[j].value { p.cursor = i; return }
+    }
+}
+// Reconcile focus against the last displayed frame before replacing it.
+// If an action vanished, prefer its heading over a different nearby action.
+priv fn follow_cursor(mut p: Panel,rows: Vec<PaneRow>) {
+    if p.cursor >= p.lines.len() || !p.seek.is_empty() { return }
+    if p.lines[p.cursor].action.is_empty() && p.lines[p.cursor].field.is_empty() { return }
+    let found = find_same(p,rows)
+    if found < rows.len() {
+        if found != p.cursor && p.pinned { p.top = paint.sub(found,paint.sub(p.cursor,p.top)) }
+        p.cursor = found
+        return
+    }
+    // After "Load more" the cursor stays, now on the first new row.
+    if p.lines[p.cursor].action != "more" { follow_heading(mut p,rows) }
+}
+priv fn replace_rows(mut p: Panel,move rows: Vec<PaneRow>) {
+    follow_cursor(mut p,rows)
+    p.lines = move rows
+}
+priv fn visible_row(mut panel: Panel,height: u64) {
+    panel.cursor = pane_cursor(panel,panel.cursor,false)
+    if !panel.seek.is_empty() {
+        for i in 0..panel.lines.len() {
+            if !panel.lines[i].heading || panel.lines[i].value != panel.seek { continue }
+            panel.cursor = i
+            panel.top = i
+            break
+        }
+        panel.seek = ""
+        panel.pinned = false
+    }
+    // A collapse near the bottom may leave fewer than a page of rows. Keep
+    // the disclosure under the pointer until the user navigates away.
+    if !panel.pinned { panel.top = paint.min(panel.top,paint.sub(panel.lines.len(),height)) }
+    if panel.cursor < panel.top { panel.top = panel.cursor }
+    let last = panel.cursor
+    while last+1 < panel.lines.len() && last+1 < panel.cursor+height && panel.lines[last+1].continuation { last += 1 }
+    if last >= panel.top+height { panel.top = last+1-height }
+}
+// Whether all of Steps is on the first screen. Where the pane is scrolled to
+// does not count, so scrolling it never moves the conversation.
+priv fn steps_fit(p: Panel,height: u64) -> bool {
+    let at = for i in 0..p.lines.len() { if p.lines[i].heading && p.lines[i].value == "progress" { break i } } else { return false }
+    let end = at+1
+    while end < p.lines.len() && !p.lines[end].heading && !p.lines[end].spacer { end += 1 }
+    end <= height
+}
+priv fn panel_extent(p: Panel,h: u64) -> u64 { paint.max(p.lines.len(),p.top+h) }
+// Always in the same corner, whatever the list above them holds.
+priv fn foot_buttons() -> Vec<(str,str)> { [("Settings","settings"),("Shortcuts","help")] }
+priv fn foot_button(x: u64) -> u64 {
+    let at = 2u64
+    let names = foot_buttons()
+    for i in 0..names.len() {
+        let n = paint.width(names[i].0)
+        if x >= at && x < at+n { return i+1 }
+        at += n+3
+    }
+    0
+}
+// The column in a pane of the control at the end of a row. One cell before and
+// one after it, and one more on the left, take clicks as well.
+priv fn icon_column(r: PaneRow,width: u64) -> u64 { paint.sub(width,3+r.icon_inset) }
+priv fn on_icon(r: PaneRow,width: u64,x: u64) -> bool {
+    let at = icon_column(r,width)
+    !r.icon.is_empty() && x+2 >= at && x <= at+1
+}
+priv fn paint_icon(mut s: paint.Scene,sign: str,x: u64,y: u64,over: bool,active: bool,bg: paint.Ink) {
+    let on = paint.surface(over,if active { .Select } else { bg })
+    if over { s.fill(x-2,y,4,1,on) }
+    s.put(x,y,1,sign,if over || active { .Bright } else { .Muted },on,over)
+}
+priv fn paint_line(mut s: paint.Scene,panel: Panel,j: u64,x: u64,width: u64,focus: bool,keys: bool) {
+    let i = j+panel.top
+    let r = panel.lines[i]
+    if r.spacer { return }
+    let y = s.header_height+1+j
+    let owner = item_at(panel,j)
+    let active = focus && panel.cursor == owner
+    let hover = !panel.lines[owner].action.is_empty() && panel.hover == owner+1
+    // Below a heading, bars and swatches need their own colors.
+    let icon = hover && panel.over_icon
+    let tint = i == owner || !panel.lines[owner].heading
+    let bg = paint.surface(tint && hover && !icon,if tint && active { .Select } else { .Panel })
+    if bg != .Panel { s.fill(x,y,width-1,1,bg) }
+    if active && i == owner { s.put(x,y,1,paint.FOCUS,.Bright,bg,true) }
+    // A heading keeps clear of its control by itself.
+    let room = if r.icon.is_empty() || r.heading { width-4 } else { width-7 }
+    if r.visual.parts.is_empty() { s.put(x+2,y,room,r.label,r.ink,bg,r.heading || r.current || r.title) }
+    else { paint.row(mut s,r.visual,x+2,y,room,bg) }
+    if !r.icon.is_empty() && (!r.heading || section_used(panel,r.value,keys)) {
+        paint_icon(mut s,r.icon,x+icon_column(r,width),y,icon,active,bg)
+    }
+}
+priv fn paint_foot(mut s: paint.Scene,over_foot: u64,x: u64,width: u64) {
+    let at = x+2
+    let names = foot_buttons()
+    for i in 0..names.len() {
+        let n = paint.width(names[i].0)
+        if at+n > x+width { break }
+        let over = over_foot == i+1
+        s.put(at,s.rows-1,n,names[i].0,if over { .Bright } else { .Text },paint.surface(over,.Panel))
+        at += n+3
+    }
+}
+// A pane is a tint. Its controls show while it has focus or the pointer.
+priv fn paint_panel(mut s: paint.Scene,mut panel: Panel,x: u64,width: u64,left: bool,focus: bool,drawer: bool,keys: bool = false) {
+    let origin = s.header_height+1
+    let h = s.rows-origin-1
+    let live = focus || drawer || panel.hover > 0 || panel.over_back
+    s.fill(x,0,width,s.rows,.Panel)
+    let title_width = if drawer { width-13 } else { width-10 }
+    s.put(x+2,0,title_width,if panel.title.is_empty() { "Inspector" } else { panel.title.clone() },if focus { .Accent } else { .Bright },.Panel,true)
+    if live {
+        let back = if drawer { " Esc Back " } else { " Hide " }
+        let n = paint.width(back)
+        s.put(x+width-n-1,0,n,back,if panel.over_back { .Bright } else { .Muted },paint.surface(panel.over_back,.Panel))
+    }
+    let (start,height) = paint.thumb(h,panel_extent(panel,h),panel.top)
+    // A permanent scrollbar gutter prevents reflow when a thumb appears.
+    let text_width = width-4
+    for j in 0..paint.min(h,paint.sub(panel.lines.len(),panel.top)) { paint_line(mut s,panel,j,x,width,focus,keys) }
+    for y in 0..height { s.put(x+width-1,origin+start+y,1,"▌",.Edge,.Panel) }
+    if !panel.note.is_empty() { s.put(x+2,s.header_height,text_width,ui.tokens.fit(panel.note,text_width,.Right),.Soft,.Panel) }
+    if left { paint_foot(mut s,panel.over_foot,x,width) }
+}
+pub fn windows(mut w: Workspace,mut d: Sides,cols: u64,rows: u64,now: u64 = 0) -> paint.Scene {
+    each_mut(mut w,mut d) { one => one.guard.drawn = false }
+    let s = draw_windows(mut w,mut d,cols,rows,now)
+    each_mut(mut w,mut d) { one => pause_guard(mut one) }
+    s
+}
+// Another conversation starts with an inspector of its own.
+priv fn change_owner(mut w: Workspace,mut d: Sides,side: bool) {
+    let owner = if side { d.chats[d.current].a.thread_id.clone() } else { w.a.thread_id.clone() }
+    if owner == d.panes.owner || w.menu == QUIT_MENU { return }
+    d.panes.return_focus = .None
+    d.panes.owner = move owner
+    front_and_sides(mut w,mut d) { one => close_team(mut one) }
+    d.panes.reader = false
+    d.panes.agent = AgentReader {}
+    d.panes.right.lines.clear()
+    d.panes.right.pinned = false
+    d.panes.right.cursor = 0
+    d.panes.right.top = 0
+}
+// Whether all of Steps can be seen in it.
+priv fn fill_inspector(mut w: Workspace,mut d: Sides,side: bool,width: u64,height: u64) -> bool {
+    let next = if side { inspector_panel(d.chats[d.current],d,width) } else { inspector_panel(w,d,width) }
+    d.panes.right.title = move next.title
+    replace_rows(mut d.panes.right,move next.lines)
+    visible_row(mut d.panes.right,height)
+    let top = d.panes.right.top
+    for i in top..paint.min(top+height,d.panes.right.lines.len()) {
+        if d.panes.right.lines[i].heading && d.panes.right.lines[i].value == "tokens" { w.usage_visible = true }
+    }
+    steps_fit(d.panes.right,height)
+}
+// Only of the conversation it is about. An open transcript covers that, and
+// the steps in the pane are then those of a subagent.
+priv fn tell_steps(mut w: Workspace,mut d: Sides,side: bool,seen: bool) {
+    w.steps_visible = !side && seen
+    for i in 0..d.chats.len() { d.chats[i].steps_visible = side && i == d.current && seen }
+}
+priv fn room_for_pet(w: Workspace,p: Panes,side: bool) -> bool {
+    !p.reader && !p.drawer && (!side || p.width >= 100) && pet_width(w,p.width) > 0
+}
+priv fn draw_windows(mut w: Workspace,mut d: Sides,cols: u64,rows: u64,now: u64) -> paint.Scene {
+    let side = d.focused && available(d)
+    place_threads(mut w,mut d)
+    w.pet.placed.clear()
+    tell_all(mut w,mut d,now)
+    w.room = if available(d) && d.visible || rows < 13 { 0 } else { cols }
+    let page = if side { full_page(d.chats[d.current]) } else { full_page(w) }
+    let doc = !side && beside(w)
+    let modal = pane_modal(w,d)
+    change_owner(mut w,mut d,side)
+    if modal {
+        if page { leave_pane(mut d.panes) }
+        else if !d.panes.focus.is_empty() {
+            let saved = (d.panes.focus.clone(),d.panes.clicked,d.panes.search)
+            leave_pane(mut d.panes)
+            d.panes.return_focus = .Some(move saved)
+            front_and_sides(mut w,mut d) { one => one.chose = false }
+        } else { close_reader(mut d.panes) }
+        leave_panel(mut d.panes.left)
+        leave_panel(mut d.panes.right)
+        d.panes.resize = ""
+        d.panes.capture = ""
+        d.resizing = false
+    } else if d.panes.return_focus is .Some(saved) {
+        // After a choice the next words belong to the conversation.
+        let chose = if side { d.chats[d.current].chose } else { w.chose }
+        if d.panes.focus.is_empty() && !chose {
+            d.panes.focus = saved.0.clone()
+            d.panes.clicked = saved.1
+            d.panes.search = saved.2
+        }
+        d.panes.return_focus = .None
+    }
+    geometry(mut d.panes,w.prefs,cols,rows,available(d) && d.visible,page,doc)
+    let left = d.panes.dock_left
+    let right = d.panes.dock_right
+    let width = d.panes.width
+    let show_pet = !modal && rows >= 13 && room_for_pet(w,d.panes,side)
+    update_pet(mut w,now,show_pet)
+    let docked = right > 0 && !d.panes.drawer
+    w.usage_visible = false
+    let steps = false
+    if docked || d.panes.drawer && d.panes.focus == "right" {
+        let n = if right > 0 { right-1 } else { cols }
+        steps = fill_inspector(mut w,mut d,side,n-2,paint.sub(rows,3))
+    }
+    if !docked || !d.panes.reader { tell_steps(mut w,mut d,side,docked && steps) }
+    let held = !d.panes.focus.is_empty()
+    front_and_sides(mut w,mut d) { one => one.pane_focus = held }
+    // A drawer owns the whole screen. Keep request geometry current, but
+    // don't lay out hidden transcripts or mark hidden approvals as drawn.
+    if d.panes.drawer {
+        w.a.cols = width
+        w.a.rows = rows
+        w.passive = true
+        w.sessions_visible = false
+        if available(d) && d.visible {
+            d.chats[d.current].a.cols = width
+            d.chats[d.current].a.rows = rows
+            d.chats[d.current].passive = true
+        }
+        d.divider = 0
+        let s = paint.Scene { cols,rows,theme:theme(w) }
+        if d.panes.focus == "left" {
+            fill_sessions(mut w,mut d,cols,rows-s.header_height-2)
+            paint_panel(mut s,mut d.panes.left,0,cols,true,true,true)
+        } else { paint_panel(mut s,mut d.panes.right,0,cols,false,true,true,!d.panes.clicked) }
+        drawer_note(mut s,if side { d.chats[d.current] } else { w })
+        return s
+    }
+    let s = conversations(mut w,mut d,width,rows,page)
+    if cols < 36 || rows < 13 { return s }
+    if !page { dock_panels(mut s,mut w,mut d,cols,rows,left,right) }
+    if d.panes.reader { return s }
+    if side { dialogs(mut s,mut d.chats[d.current]) }
+    else { dialogs(mut s,mut w) }
+    s
+}
+
+priv fn paint_edges(mut s: paint.Scene,resize: str,left: u64,right: u64) {
+    if left > 0 {
+        for run in mut s.runs { run.x += left }
+        s.fill(left-1,0,1,s.rows,.Panel)
+        if resize == "left" { for y in 0..s.rows { s.put(left-1,y,1,"▕",.Accent,.Panel) } }
+    }
+    if right > 0 {
+        s.fill(s.cols-right,0,1,s.rows,.Panel)
+        if resize == "right" { for y in 0..s.rows { s.put(s.cols-right,y,1,"▏",.Accent,.Panel) } }
+    }
+}
+priv fn fill_sessions(mut w: Workspace,mut d: Sides,width: u64,height: u64) {
+    let next = sessions_panel(w,d,width)
+    d.panes.left.title = move next.title
+    d.panes.left.note = move next.note
+    replace_rows(mut d.panes.left,move next.lines)
+    // The cursor stays on this row afterwards, one step from the results.
+    if d.panes.search {
+        for i in 0..d.panes.left.lines.len() {
+            if d.panes.left.lines[i].action == "search" { d.panes.left.cursor = i; break }
+        }
+    }
+    visible_row(mut d.panes.left,height)
+}
+// A drawer covers the conversation, which shows its keys and messages otherwise.
+priv fn drawer_note(mut s: paint.Scene,w: Workspace) {
+    let note = if w.a.prefix { prefix_hint(w,s.cols) }
+        else if !w.a.hint.is_empty() { w.a.hint.clone() }
+        else if !w.a.requests.is_empty() { "Needs input   Esc Back" }
+        else { return }
+    s.fill(0,s.header_height,s.cols,1,.Panel)
+    s.put(2,s.header_height,s.cols-4,ui.tokens.fit(note,s.cols-4,.Right),.Gold,.Panel)
+}
+priv fn dock_panels(mut s: paint.Scene,mut w: Workspace,mut d: Sides,cols: u64,rows: u64,left: u64,right: u64) {
+    // Hit targets remain local to the main and side conversation.
+    s.cols = cols
+    paint_edges(mut s,d.panes.resize,left,right)
+    let focus = d.panes.focus.clone()
+    if left > 0 {
+        let n = left-1
+        fill_sessions(mut w,mut d,n,rows-s.header_height-2)
+        paint_panel(mut s,mut d.panes.left,0,n,true,focus == "left",false)
+    }
+    if right > 0 {
+        let n = right-1
+        // After a click the keyboard still belongs to the composer.
+        paint_panel(mut s,mut d.panes.right,cols-n,n,false,focus == "right",false,focus == "right" && !d.panes.clicked)
+    }
+    if left > 0 { full_name(mut s,d.panes.left,focus == "left",left,cols-right) }
+}
+// The whole name of the session under the pointer, when its row cut it short.
+// It takes the bottom line of the conversation, as a link's destination does.
+priv fn full_name(mut s: paint.Scene,p: Panel,focus: bool,from: u64,to: u64) {
+    let i = if p.hover > 0 { p.hover-1 } else if focus { p.cursor } else { p.lines.len() }
+    if i >= p.lines.len() || p.lines[i].full.is_empty() || to < from+12 { return }
+    s.fill(from,s.rows-1,to-from,1,.Base)
+    s.hit(0,s.rows-1,to-from,.SessionName)
+    s.put(from+2,s.rows-1,to-from-4,ui.tokens.fit(p.lines[i].full,to-from-4,.Right),.Bright)
+}
+
+// Each conversation can have a choice of its own to wait for.
+priv fn tick_choices(mut w: Workspace,mut d: Sides,now: u64) -> bool {
+    any_mut(mut w,mut d) { one => engine.check_choice(mut one.a,now) }
+}
+priv fn tick_opening(mut w: Workspace,now: u64) -> bool {
+    if !opening(w) || w.slow_open { return false }
+    if w.open_since == 0 { w.open_since = now }
+    w.slow_open = now >= w.open_since+400_000_000
+    w.slow_open
+}
+// The recent sessions, a moment after what they are searched for changed.
+priv fn tick_recent(mut w: Workspace,mut d: Sides,now: u64) -> bool {
+    if !w.a.ready || w.a.demo || !w.prefs.on(.Recent) && d.panes.query.is_empty() || d.panes.left.collapsed.contains("recent") { return false }
+    if d.panes.dock_left == 0 && d.panes.focus != "left" { return false }
+    let scope = w.prefs.value(.Scope)
+    if w.a.info.recent_loaded && scope == w.a.info.recent_scope && d.panes.query.text() == w.a.info.recent_query { return false }
+    if d.panes.search_at == 0 { d.panes.search_at = now+200_000_000 }
+    if now < d.panes.search_at { return false }
+    engine.recent(mut w.a,scope,d.panes.query.text(),false)
+    d.panes.search_at = 0
+    true
+}
+pub fn tick_panes(mut w: Workspace,mut d: Sides,now: u64) -> bool {
+    let show = d.panes.dock_right > 0 || d.panes.focus == "right" || w.team.open
+    let dirty = engine.tick_panels(mut w.a,now,show && !d.focused && !d.panes.reader)
+    if tick_choices(mut w,mut d,now) { dirty = true }
+    engine.load_models(mut w.a)
+    engine.load_keys(mut w.a)
+    if sync_keys(mut w) { dirty = true; let keys = w.prefs.keys.clone(); for chat in mut d.chats { set_keys(mut chat,keys) } }
+    if tick_opening(mut w,now) { dirty = true }
+    if tick_team(mut w) { dirty = true }
+    for chat in mut d.chats { if tick_team(mut chat) { dirty = true } }
+    if tick_resume(mut w,now) { dirty = true }
+    for other in mut d.mains { if engine.tick_panels(mut other.a,now,false) { dirty = true } }
+    for i in 0..d.chats.len() {
+        if engine.tick_panels(mut d.chats[i].a,now,show && d.focused && i == d.current && !d.panes.reader) { dirty = true }
+    }
+    if tick_recent(mut w,mut d,now) { dirty = true }
+    dirty
+}

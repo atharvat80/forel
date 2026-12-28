@@ -1,0 +1,160 @@
+namespace transcript
+
+priv fn same_row(a: paint.Row,b: paint.Row) -> bool {
+    if a.parts.len() != b.parts.len() { return false }
+    for i in 0..a.parts.len() {
+        let p = a.parts[i]
+        let q = b.parts[i]
+        if p.text != q.text || p.fg != q.fg || p.bold != q.bold || p.decoration != q.decoration || p.link != q.link || p.on != q.on { return false }
+    }
+    a.mark == b.mark && a.mark_ink == b.mark_ink && a.trailing == b.trailing && a.surface == b.surface && a.action == b.action &&
+        a.index == b.index && a.start == b.start && a.end == b.end && a.anchor == b.anchor && a.offset == b.offset &&
+        a.spacer == b.spacer && a.joined == b.joined && a.link == b.link && a.indent == b.indent && a.inset == b.inset &&
+        a.quote == b.quote && a.wrapped == b.wrapped && a.lead == b.lead && a.label == b.label && a.source == b.source &&
+        a.overflow == b.overflow && a.tile.id == b.tile.id && a.tile.line == b.tile.line && a.tile.cols == b.tile.cols && a.tile.rows == b.tile.rows
+}
+// Where two layouts differ, or nothing when they are the same.
+priv fn difference(live: Vec<paint.Row>,whole: Vec<paint.Row>) -> str {
+    for i in 0..paint.min(live.len(),whole.len()) {
+        if !same_row(live[i],whole[i]) { return "row $i: kept '${paint.row_text(live[i])}' whole '${paint.row_text(whole[i])}'" }
+    }
+    if live.len() != whole.len() { return "${live.len()} rows kept, ${whole.len()} whole" }
+    ""
+}
+
+priv struct Grown {
+    // Layouts that continued a reply, and how many of them kept rows of it.
+    resumes: u64 = 0
+    kept: u64 = 0
+    // The first step where keeping rows gave another result.
+    wrong: str = ""
+}
+// Adds `text` to a reply in pieces of about `step` bytes. After each piece
+// the rows must be the ones that laying out the whole conversation gives.
+priv fn stream_reply(text: str,step: u64,w: u64,reader: bool = false) -> Grown {
+    let a = session.App {}
+    let layout = Layout { collapsed:true,times:true,metrics:paint.Metrics { gap:1,pad:1,air:0,lines:3 } }
+    let entries: Vec<session.Entry> = [session.Entry { role:.User,turn:"u",text:"Go on.",time:"10:00" },session.Entry { role:.Assistant,turn:"u",id:"m",text:"",time:"10:01",spoken:step%2 == 0 }]
+    if reader { a.info.transcript = move entries } else { a.entries = move entries }
+    let live = Cache {}
+    let book = Diagrams {}
+    let out = Grown {}
+    let at = 0u64
+    while at < text.len() {
+        let end = paint.min(text.len(),at+step)
+        while end < text.len() && text.byte(end) >= 0x80 && text.byte(end) < 0xC0 { end += 1 }
+        let whole = Cache {}
+        let other = Diagrams {}
+        if reader {
+            a.info.transcript[1].text.push(text[at..end])
+            a.info.deltas.extend(a.info.transcript_version)
+            a.info.transcript_version += 1
+            agent_history(mut live,a,w,layout,mut book)
+            agent_history(mut whole,a,w,layout,mut other)
+        } else {
+            a.entries[1].text.push(text[at..end])
+            a.deltas.extend(a.version)
+            a.version += 1
+            refresh(mut live,a,w,layout,mut book)
+            refresh(mut whole,a,w,layout,mut other)
+        }
+        if live.kept.bytes > 0 { out.kept += 1 }
+        let why = difference(live.rows,whole.rows)
+        if !why.is_empty() && out.wrong.is_empty() { out.wrong = "after ${end} bytes, step $step, width $w: $why" }
+        at = end
+    }
+    out.resumes = live.resumes
+    out
+}
+priv fn grows_alike(text: str) -> Grown {
+    let all = Grown {}
+    for (step,w) in [(1u64,60u64),(2,24),(5,80),(13,40),(64,100)] {
+        let got = stream_reply(text,step,w)
+        all.resumes += got.resumes
+        all.kept += got.kept
+        if all.wrong.is_empty() { all.wrong = got.wrong.clone() }
+    }
+    all
+}
+
+const FENCE: str = "\x60\x60\x60"
+
+test "a growing reply keeps the rows of finished blocks and lays out the rest as the whole would" {
+    let plain = grows_alike("# Title\n\nThe **first** paragraph has `code`, a [link](https://example.com/a) and enough words to wrap over more than one line at most widths.\nIts second line joins it.\n\n## Next\n\nAnother paragraph.\n\nSetext\n======\n\nSmaller\n-------\n\nThe end, for now.\n\n---\n\nAfter the rule.\n")
+    assert plain.wrong == ""
+    assert plain.resumes > 0 && plain.kept > 0
+
+    let code = grows_alike("Before.\n\n${FENCE}rust\nfn main() {\n\n    let x = 1;\n\n# not a heading\n\nnor this\n}\n${FENCE}\n\nBetween.\n\n~~~python\ndef f():\n    return 1\n\n${FENCE}\nstill code\n~~~\n\n${FENCE}${FENCE}\nfour ticks\n${FENCE}\nstill inside\n${FENCE}${FENCE}\n\nText.\n\n    indented code\n\n    more of it\n\nAfter.\n\n${FENCE}ts\nconst open = 1\n\nnever closed\n")
+    assert code.wrong == ""
+    assert code.kept > 0
+}
+
+test "a growing reply with lists, quotes and tables matches the whole at every step" {
+    let lists = grows_alike("Steps:\n\n- one\n- two\n  - nested\n  - again\n\n    with a paragraph\n\n- three\n\n  continued here\n\n-not a list\n\n1. first\n2. second\n\n   ${FENCE}sh\n   make check\n\n   make test\n   ${FENCE}\n\n3. third\n\nDone.\n\n- [x] done\n- [ ] open\n\n* other marker\n\n+ and another\n\n10. ten\n\nEnd.\n")
+    assert lists.wrong == ""
+    assert lists.kept > 0
+
+    let quotes = grows_alike("Said:\n\n> a quote\n> over lines\n\n> another quote\n>\n> with a gap\nand a lazy line\n\nPlain.\n\n> - listed\n> - in a quote\n>\n> ${FENCE}\n> code\n>\n> more\n> ${FENCE}\n\n> > nested\n\nOut again.\n")
+    assert quotes.wrong == ""
+    assert quotes.kept > 0
+
+    let tables = grows_alike("Table:\n\n| File | Result |\n|---|---:|\n| a.ts | ok |\n| b.ts | a much longer result that wraps in narrow panes |\ntrailing words\n\nNot yet a table\n| A | B |\n|---|---|\n| 1 | 2 |\n\n| Lone | Header |\n\nText.\n\n| X |\n|---|\n\nEnd.\n")
+    assert tables.wrong == ""
+    assert tables.kept > 0
+}
+
+test "a growing reply whose last line changes what it is matches the whole at every step" {
+    let turns = grows_alike("foo\n#bar\n\nfoo\n\n#\n\n#bar\n\n***\n\n***bold***\n\ntext\n***\ntext\n---\n\n-\n\n- x\n\n-y\n\n1.\n\n1.x\n\n=\n\n= x\n\na\n=\n\n<div\n\n<div>\n\nin html\n\n</div>\n\n<pre>\n\nkept as is\n\n</pre>\n\n<!--\n\nhidden\n\n-->\n\nAfter.\n\n  \n \t\nIndented by none.\n\n   three spaces\n\n\ttab\n\nEnd.\n")
+    assert turns.wrong == ""
+    assert turns.kept > 0
+
+    let endings = grows_alike("One\r\n\r\nTwo\r\n\r\n${FENCE}\r\ncode\r\n\r\nmore\r\n${FENCE}\r\n\r\nThree\r\n\r\nFour\rFive\r\rSix\n\n界の文字 and 🙂 emoji\n\n（fullwidth start\n\n\u{feff}mark at a line start\n\nLast.\n")
+    assert endings.wrong == ""
+}
+
+test "a reply that defines a link, draws a chart or shows a picture is laid out whole" {
+    let links = grows_alike("See [docs] and [the guide][g] and [^1].\n\nMore text in between.\n\nAnd more.\n\n[docs]: https://example.com/docs\n\nLater [docs] again.\n\n[g]: https://example.com/guide\n\n[^1]: A note.\n\nEnd [g].\n")
+    assert links.wrong == ""
+
+    let late = stream_reply("One.\n\nTwo with [docs].\n\nThree.\n\nFour.\n\n[docs]: https://example.com/docs\n\nFive.\n\nSix.\n",3,60)
+    assert late.wrong == ""
+    // Rows are kept until the definition arrives, and never after.
+    assert late.kept > 0 && late.kept < 12
+
+    let charts = grows_alike("Before.\n\n${FENCE}mermaid\nflowchart LR\nA[Read] --> B[Write]\n${FENCE}\n\nAfter the chart.\n\nAnd more.\n\n${FENCE}mermaid\nflowchart LR\nC --> D\n${FENCE}\n\nEnd.\n")
+    assert charts.wrong == ""
+
+    let first = grows_alike("${FENCE}mermaid\nflowchart LR\nA --> B\n${FENCE}\n\nAfter.\n\nMore.\n")
+    assert first.wrong == ""
+
+    let shots = grows_alike("Before.\n\n![shot](/tmp/a.png)\n\nAfter the picture.\n\nwords ![two](/tmp/b.png) words\n\nEnd.\n")
+    assert shots.wrong == ""
+}
+
+test "the reader of an agent keeps rows of a growing reply too" {
+    let got = stream_reply("# Title\n\nA paragraph.\n\n- one\n- two\n\n${FENCE}rust\nfn main() {}\n${FENCE}\n\nEnd of it.\n\nAnd more.\n",3,50,true)
+    assert got.wrong == ""
+    assert got.resumes > 0 && got.kept > 0
+}
+
+test "each piece of a long reply costs what its last block costs" {
+    let text = ""
+    for i in 0..60 { text.push("Paragraph $i has a few words in it.\n\n${FENCE}rust\nfn f$i() {}\n${FENCE}\n\n") }
+    let a = session.App {}
+    a.entries = [session.Entry { role:.User,turn:"u",text:"Go on." },session.Entry { role:.Assistant,turn:"u",id:"m",text:"" }]
+    let layout = Layout { collapsed:true,times:false,metrics:paint.Metrics { gap:1,pad:1,air:0,lines:3 } }
+    let cache = Cache {}
+    let book = Diagrams {}
+    let at = 0u64
+    while at < text.len() {
+        let end = paint.min(text.len(),at+16)
+        a.entries[1].text.push(text[at..end])
+        a.deltas.extend(a.version)
+        a.version += 1
+        refresh(mut cache,a,80,layout,mut book)
+        at = end
+    }
+    // Without the kept rows this is half the text for every piece.
+    assert cache.resumes > 200
+    assert cache.resumed_bytes < 120*cache.resumes && cache.resumed_rows < 12*cache.resumes
+}

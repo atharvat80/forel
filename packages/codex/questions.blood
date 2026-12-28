@@ -1,0 +1,484 @@
+namespace engine
+
+pub fn asking(a: session.App) -> bool {
+    !a.requests.is_empty() && !a.requests[0].questions.is_empty()
+}
+
+// A number is a shortcut only for a question that actually supplies choices.
+// The preview, keyboard, pointer and final RPC use the same resolution.
+pub fn option_index(q: session.Question,answer: str) -> Option<u64> {
+    let options = q.options ?? { return .None }
+    if options.is_empty() { return .None }
+    let text = answer.trim()
+    if text.is_empty() { return .None }
+    for i in 0..options.len() {
+        let label = choice_label(options[i])
+        if label == text || text.starts_with("$label$NOTE") { return .Some(i) }
+    }
+    let n = std.num.parse_u64(text) ?? 0
+    if n > 0 && n <= options.len() { return .Some(n-1) }
+    .None
+}
+
+// What was added to a chosen option. The answer is a single line, so the note
+// follows the option there.
+pub const NOTE: str = " — note:"
+pub fn note_of(q: session.Question,answer: str) -> Option<str> {
+    let options = q.options ?? { return .None }
+    for option in options {
+        let label = "${choice_label(option)}$NOTE"
+        if answer.starts_with(label) { return .Some(answer[label.len()..].trim().clone()) }
+    }
+    .None
+}
+// Codex reads a note next to an option, and takes a tool's questions in part.
+priv fn from_tool(q: session.Pending) -> bool { q.message_turn.is_empty() && q.form.is_empty() }
+pub fn takes_note(a: session.App,answer: str) -> bool {
+    asking(a) && !a.requests[0].expired && from_tool(a.requests[0]) && option_index(a.requests[0].questions[a.answers.len()],answer) is .Some(_)
+}
+pub fn missing_answers(a: session.App,answer: str) -> u64 {
+    if !asking(a) || !from_tool(a.requests[0]) { return 0 }
+    let n = if answer.trim().is_empty() { 1u64 } else { 0u64 }
+    for one in a.answers { if one.is_empty() { n += 1 } }
+    n
+}
+// As Codex's own terminal sends them.
+priv fn tool_answer(q: session.Question,answer: str) -> str {
+    if answer.is_empty() { return "[]" }
+    let options = q.options ?? { return "[${std.json.encode(answer)}]" }
+    let i = option_index(q,answer) ?? { return "[${std.json.encode(answer)}]" }
+    let list: Vec<str> = [if options[i].label.trim().is_empty() { choice_label(options[i]) } else { options[i].label.clone() }]
+    let note = note_of(q,answer) ?? ""
+    if !note.is_empty() { list.push("user_note: $note") }
+    std.json.encode(list)
+}
+
+pub fn invalid_choice(q: session.Question,answer: str) -> bool {
+    let options = q.options ?? { return false }
+    if options.is_empty() || option_index(q,answer) is .Some(_) { return false }
+    let n: Option<u64> = try std.num.parse_u64(answer.trim())
+    n is .Some(_)
+}
+
+// A form field takes only what its server can read back.
+pub fn answer_issue(pending: session.Pending,index: u64,answer: str) -> str {
+    if index >= pending.questions.len() || answer.trim().is_empty() { return "" }
+    let q = pending.questions[index]
+    if index >= pending.form.len() {
+        let count = if q.options is .Some(options) { options.len() } else { 0u64 }
+        return if invalid_choice(q,answer) { "Choose 1–$count or type text" } else { "" }
+    }
+    if note_of(q,answer.trim()) is .Some(_) { return "Choose one of the options" }
+    let kind = pending.form[index].kind
+    if kind == "boolean" { return if option_index(q,yes_or_no(answer)) is .Some(_) { "" } else { "Choose Yes or No" } }
+    if kind == "number" || kind == "integer" {
+        let n: Option<f64> = try std.json.decode<f64>(answer.trim())
+        let whole: Option<i64> = try std.json.decode<i64>(answer.trim())
+        let large: Option<u64> = try std.json.decode<u64>(answer.trim())
+        if n is .None || !(n ?? 0.0).is_finite() { return "Type a number" }
+        if kind == "integer" && whole is .None && large is .None { return "Type a whole number" }
+        return limit_issue(pending.form[index],answer.trim())
+    }
+    if q.options is .Some(options) && !options.is_empty() { return if option_index(q,answer) is .None { "Choose one of the options" } else { "" } }
+    limit_issue(pending.form[index],answer.trim())
+}
+// An optional form field can be left empty, and so can one of several questions.
+pub fn can_answer(a: session.App,answer: str) -> bool {
+    if !asking(a) { return false }
+    let index = a.answers.len()
+    if answer.trim().is_empty() && from_tool(a.requests[0]) { return a.requests[0].questions.len() > 1 }
+    if answer.trim().is_empty() { return index < a.requests[0].form.len() && a.requests[0].form[index].optional }
+    answer_issue(a.requests[0],index,answer).is_empty()
+}
+// Whether the current question accepts nothing but its options.
+pub fn closed_choice(a: session.App) -> bool {
+    asking(a) && a.answers.len() < a.requests[0].form.len() && a.requests[0].questions[a.answers.len()].options is .Some(_)
+}
+priv fn yes_or_no(answer: str) -> str {
+    let text = std.text.lower(answer.trim())
+    if text == "y" || text == "yes" || text == "true" { "Yes" }
+    else if text == "n" || text == "no" || text == "false" { "No" }
+    else { answer.clone() }
+}
+
+pub fn choice_label(choice: session.Choice) -> str {
+    let label = choice.label.trim()
+    if label.is_empty() { return choice.description.trim() }
+    let n: Option<u64> = try std.num.parse_u64(label)
+    if n is .Some(_) && !choice.description.trim().is_empty() {
+        return "$label — ${choice.description.trim()}"
+    }
+    label
+}
+
+priv fn option_text(q: session.Question,answer: str) -> str {
+    if q.options is .Some(options) && option_index(q,answer) is .Some(i) {
+        let note = note_of(q,answer) ?? ""
+        return if note.is_empty() { choice_label(options[i]) } else { "${choice_label(options[i])}$NOTE $note" }
+    }
+    answer.clone()
+}
+
+pub fn previous_question(mut a: session.App) {
+    if !asking(a) || a.answers.is_empty() { return }
+    a.requests[0].later_answers.push(a.answer.clone())
+    a.requests[0].blanks = false
+    a.answer = a.answers.remove(a.answers.len()-1) ?? ""
+    a.request_scroll = 0
+}
+
+@derive(Copy,std.Eq)
+pub enum AnswerAction { Respond, Skip, FollowUp }
+
+pub fn answer_request(mut a: session.App, action: AnswerAction) {
+    let skip = action == .Skip
+    if !asking(a) { return }
+    let id = a.requests[0].id.clone()
+    if a.requests[0].expired {
+        if skip { remove_request(mut a,id) }
+        return
+    }
+    a.refresh_history = true
+    let message = !a.requests[0].message_turn.is_empty()
+    if message && skip {
+        if a.requests[0].entry is .Some(i) { let _ = session.answer_record(mut a,i,[],true) }
+        remove_request(mut a,id)
+        return
+    }
+    if !skip && !take_answer(mut a,message,action == .FollowUp) { return }
+    if !skip && message { send_answer(mut a); return }
+    let answers = if skip { "" } else { answers_json(a) }
+    session.record_answers(mut a,skip)
+    if !a.requests[0].form.is_empty() {
+        let result = if skip { a.requests[0].decline.clone() } else { form_result(a.requests[0],a.answers) }
+        a.outbox.push("{\"id\":$id,\"result\":$result}")
+    } else { a.outbox.push("{\"id\":$id,\"result\":{\"answers\":{$answers}}}") }
+    remove_request(mut a, id)
+}
+// Moves on to the next question. True when that was the last one.
+priv fn take_answer(mut a: session.App,message: bool,follow_up: bool) -> bool {
+    if !can_answer(a,a.answer) { return false }
+    let index = a.answers.len()
+    let form = index < a.requests[0].form.len()
+    let text = if form && a.requests[0].form[index].kind == "boolean" { yes_or_no(a.answer) } else { a.answer.trim().clone() }
+    let count = a.requests[0].questions.len()
+    if message && index+1 == count && !a.busy && !follow_up { return false }
+    let value = option_text(a.requests[0].questions[index],text)
+    if value.is_empty() && !form && !from_tool(a.requests[0]) { return false }
+    if index+1 == count && missing_answers(a,value) > 0 && !a.requests[0].blanks { a.requests[0].blanks = true; return false }
+    a.answers.push(move value)
+    a.answer = ""
+    a.request_scroll = 0
+    if a.answers.len() >= count { return true }
+    let n = a.requests[0].later_answers.len()
+    if n > 0 { a.answer = a.requests[0].later_answers.remove(n-1) ?? "" }
+    false
+}
+priv fn answers_json(a: session.App) -> str {
+    let answers = ""
+    let questions = a.requests[0].questions
+    for i in 0..questions.len() {
+        if i > 0 { answers.push(",") }
+        let name = std.json.encode(questions[i].id)
+        answers.push("$name:{\"answers\":${tool_answer(questions[i],a.answers[i])}}")
+    }
+    answers
+}
+
+
+// Keep asynchronous questions out of the approval queue until selected.
+// A blocking request can preempt an answer without losing partial input.
+pub fn defer_question(mut a: session.App) {
+    if a.requests.is_empty() || !a.requests[0].deferred { return }
+    let q = a.requests.remove(0) ?? { return }
+    q.partial = a.answers.clone()
+    q.draft = a.answer.clone()
+    a.inbox.push(move q)
+    a.refresh_history = true
+    session.clear_request_choice(mut a)
+}
+
+pub fn open_question(mut a: session.App,id: str) {
+    if !a.requests.is_empty() { return }
+    for i in 0..a.inbox.len() {
+        if a.inbox[i].id != id { continue }
+        let q = a.inbox.remove(i) ?? { return }
+        session.clear_request_choice(mut a)
+        a.answers = q.partial.clone()
+        a.answer = q.draft.clone()
+        a.requests.push(move q)
+        a.refresh_history = true
+        a.prefix = false
+        return
+    }
+}
+
+priv const ASYNC_ID: str = "[\"request_user_input_async\","
+priv fn question_id(key: str,i: u64) -> str { "$ASYNC_ID$key,$i]" }
+
+// A structured async agent message has no server request to resolve. Its
+// question IDs use the same ordered JSON tuple as Codex's other clients.
+priv fn receive_questions(mut a: session.App, message: str, questions: Vec<AsyncQuestion>) {
+    let live = a.busy && !message.is_empty() && !a.turn_id.is_empty()
+    let key = std.json.encode(message)
+    let pending = session.Pending { id: "async/${std.json.encode(a.turn_id)}/$key", title: "", details: "",
+        deferred: true, message_turn: a.turn_id.clone() }
+    for i in 0..questions.len() {
+        let q = session.Question { id:question_id(key,i), question:questions[i].title.clone(), options:.None, isSecret:.None }
+        if questions[i].options is .Some(options) {
+            let choices: Vec<session.Choice> = []
+            for j in 0..options.len() {
+                if j >= 32 { break }
+                if options[j].len() <= 512 { choices.push(session.Choice { label:options[j].clone(), description:"" }) }
+            }
+            q.options = .Some(move choices)
+        }
+        pending.questions.push(move q)
+    }
+    let turn = a.turn_id.clone()
+    session.record_questions(mut a,mut pending,turn)
+    if !live { a.entries[a.entries.len()-1].question_key = ""; return }
+    a.inbox.push(move pending)
+    a.bell = true
+}
+
+// Codex repeats its questions and their options in the message. The record
+// below it says them once, so drop the lines that say nothing else.
+priv fn without_questions(text: str,list: Vec<AsyncQuestion>) -> str {
+    let known: Vec<str> = []
+    for q in list {
+        for line in q.title.split("\n") { known.push(line.trim().clone()) }
+        if q.options is .Some(options) { for option in options { for line in option.split("\n") { known.push(line.trim().clone()) } } }
+    }
+    let out = ""
+    let blank = false
+    let fence = false
+    for line in text.split("\n") {
+        if line.trim().starts_with("```") { fence = !fence }
+        if line.trim().is_empty() { blank = true; continue }
+        if !fence && known.contains(plain_item(line)) { blank = true; continue }
+        if !out.is_empty() { out.push(if blank { "\n\n" } else { "\n" }) }
+        out.push(line)
+        blank = false
+    }
+    out
+}
+priv fn plain_item(line: str) -> str {
+    let text = line.trim().clone()
+    while text.starts_with("#") { text = text[1..].trim().clone() }
+    for mark in ["- ","* ","+ ","• "] { if text.starts_with(mark) { text = text[mark.len()..].trim().clone(); break } }
+    let n = 0u64
+    while n < text.len() && std.text.is_ascii_digit(text.byte(n)) { n += 1 }
+    if n > 0 && n+1 < text.len() && (text.byte(n) == '.' || text.byte(n) == ')') && text.byte(n+1) == ' ' { text = text[n+2..].trim().clone() }
+    if text.len() > 4 && text.starts_with("**") && text.ends_with("**") { text = text[2..text.len()-2].trim().clone() }
+    text
+}
+
+// The server scans raw user text for skill and app mentions. Keep model
+// fields inert without changing the decoded question or the user's answer.
+priv fn model_field(value: str) -> str {
+    std.json.encode(value).replace("$","\\u0024").replace("@","\\u0040")
+}
+
+priv fn question_title(value: str) -> str {
+    if value.len() <= 512 { return value.replace("\r"," ") }
+    let pos = 0u64
+    while pos < 512 {
+        let next = std.text.next_grapheme(value,pos)
+        if next > 512 { break }
+        pos = next
+    }
+    value[0..pos].clone().replace("\r"," ")
+}
+
+priv fn reply_text(q: session.Pending, answers: Vec<str>) -> str {
+    let tagged = for question in q.questions { if question.id.len() <= 512 { break true } } else { false }
+    let text = if tagged { "<send_user_message_question_reply>\n[" } else { "" }
+    for i in 0..answers.len() {
+        let title = question_title(q.questions[i].question)
+        if !tagged {
+            if i > 0 { text.push("\n\n") }
+            let quote = if title.contains("@") || title.contains("$") { "> Re: " } else { "> " }
+            text.push("$quote${title.replace("\n"," ")}\n\n${answers[i]}")
+            continue
+        }
+        if i > 0 { text.push(",") }
+        let id = if q.questions[i].id.len() <= 512 { model_field(q.questions[i].id) } else { "\"\"" }
+        let question = model_field(title)
+        let answer = std.json.encode(answers[i])
+        text.push("{\"answer\":$answer,\"question\":$question,\"questionItemId\":$id}")
+    }
+    if tagged { text.push("]\n</send_user_message_question_reply>") }
+    text
+}
+
+priv fn answer_summary(titles: Vec<str>,values: Vec<str>) -> str {
+    let lines: Vec<str> = []
+    for i in 0..values.len() { lines.push("${titles[i].replace("\n"," ")}  →  ${values[i]}") }
+    std.text.join(lines,"\n")
+}
+
+priv fn reply_summary(q: session.Pending) -> str {
+    let titles: Vec<str> = []
+    for question in q.questions { titles.push(question.question.clone()) }
+    answer_summary(titles,q.partial)
+}
+
+// Put a delivered answer beside its question. Only an answer whose question
+// is no longer in the conversation needs a message of its own.
+priv fn record_reply(mut a: session.App,q: session.Pending) -> bool {
+    let i = q.entry ?? { return false }
+    session.answer_record(mut a,i,q.partial,false)
+}
+pub fn answered_label(n: u64) -> str { if n == 1 { "Answered 1 question" } else { "Answered $n questions" } }
+
+@derive(std.Json)
+struct SavedAnswer { questionItemId: str, question: str, answer: str }
+
+// Only a complete Codex envelope is an answer. Preserve ordinary messages
+// containing examples, incomplete JSON, or additional prose verbatim.
+priv fn saved_answer(text: str) -> Option<Vec<SavedAnswer>> {
+    let start = "<send_user_message_question_reply>"
+    let end = "</send_user_message_question_reply>"
+    let body = text.trim()
+    if !body.starts_with(start) || !body.ends_with(end) || body.len() < start.len()+end.len() { return .None }
+    let json = body[start.len()..body.len()-end.len()].trim()
+    let replies = std.json.decode<Vec<SavedAnswer>>(json) ?? { return .None }
+    if replies.is_empty() { .None } else { .Some(move replies) }
+}
+
+// The entry and place of the question that a saved answer names. An older
+// client names the message that asked, so there the words tell which one it is.
+priv fn named_question(a: session.App,reply: SavedAnswer) -> Option<(u64,u64)> {
+    if reply.questionItemId.is_empty() { return .None }
+    let first = question_id(std.json.encode(reply.questionItemId),0)
+    let i = a.entries.len()
+    while i > 0 {
+        i -= 1
+        let log = a.entries[i].dialogue
+        for j in 0..log.ids.len() {
+            if log.ids[j] == reply.questionItemId && open_slot(log,j) { return .Some((i,j)) }
+        }
+        if log.ids.is_empty() || log.ids[0] != first { continue }
+        for j in 0..log.ids.len() {
+            if open_slot(log,j) && flat(question_title(log.questions[j])) == flat(reply.question) { return .Some((i,j)) }
+        }
+    }
+    .None
+}
+priv fn open_slot(log: session.Dialogue,j: u64) -> bool { !log.skipped && (j >= log.answers.len() || log.answers[j].is_empty()) }
+// Codex's own terminal writes a title on one line.
+priv fn flat(title: str) -> str { title.replace("\n"," ").replace("\r"," ") }
+
+// Data from before questions had IDs leaves only the words to go by. They say
+// nothing when several open questions share them.
+priv fn worded_question(a: session.App,replies: Vec<SavedAnswer>) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..a.entries.len() {
+        let e = a.entries[i]
+        if e.role != .Questions || !e.dialogue.answers.is_empty() || e.dialogue.questions.len() != replies.len() { continue }
+        let same = for j in 0..replies.len() { if flat(question_title(e.dialogue.questions[j])) != flat(replies[j].question) { break false } } else { true }
+        if !same { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+// Returns what is left to show, which is nothing once the questions above
+// carry their answers and the turn already has an opening message.
+priv fn restore_answers(mut a: session.App,replies: Vec<SavedAnswer>) -> str {
+    let count = replies.len()
+    let whole: Option<u64> = .None
+    let known = for reply in replies { if reply.questionItemId.starts_with(ASYNC_ID) || named_question(a,reply) is .Some(_) { break true } } else { false }
+    if !known { whole = worded_question(a,replies) }
+    let values: Vec<str> = []
+    let titles: Vec<str> = []
+    for k in 0..count {
+        let reply = replies[k]
+        if whole is .Some(i) { place_answer(mut a,i,k,reply.answer); continue }
+        if named_question(a,reply) is .Some((i,j)) { place_answer(mut a,i,j,reply.answer); continue }
+        values.push(reply.answer.clone())
+        titles.push(reply.question.clone())
+    }
+    if !values.is_empty() { return answer_summary(titles,values) }
+    if a.entries.len() > a.turn_start { "" } else { answered_label(count) }
+}
+// The other questions of the same message can still be open.
+priv fn place_answer(mut a: session.App,i: u64,j: u64,answer: str) {
+    let answers = a.entries[i].dialogue.answers.clone()
+    while answers.len() < a.entries[i].dialogue.questions.len() { answers.push("") }
+    answers[j] = answer.clone()
+    let _ = session.answer_record(mut a,i,answers,false)
+}
+
+priv fn send_answer(mut a: session.App) {
+    if !a.ready || a.demo || a.stopping || (a.busy && a.turn_id != a.requests[0].message_turn) {
+        a.answer = a.answers.remove(a.answers.len()-1) ?? ""
+        defer_question(mut a)
+        session.notice(mut a,"Answer saved. Reopen Questions when this thread is idle.")
+        return
+    }
+    if !a.busy && settling(a) {
+        a.answer = a.answers.remove(a.answers.len()-1) ?? ""
+        defer_question(mut a)
+        a.hint = "Answer saved. ${SETTLING}"
+        return
+    }
+    let q = a.requests.remove(0) ?? { return }
+    let text = reply_text(q,a.answers)
+    q.partial = a.answers.clone()
+    session.clear_request_choice(mut a)
+    if a.busy {
+        let reply = session.Queued { text: text.clone(),kind:a.kind,client_id:message_id(a),turn:a.turn_id.clone() }
+        q.client_id = reply.client_id.clone()
+        steer_request(mut a,reply,q.id)
+    } else {
+        q.client_id = ""
+        let kind: session.TurnKind = if a.planning { .Plan } else { .Code }
+        begin_turn(mut a,text,kind,true)
+        a.answer_start = q.id.clone()
+        a.entries[a.turn_start].text = if q.entry is .Some(_) { answered_label(q.partial.len()) } else { reply_summary(q) }
+    }
+    q.accepted = false
+    q.stopped = false
+    a.replying.push(move q)
+}
+
+priv fn finish_answer_start(mut a: session.App, accepted: bool) {
+    let key = a.answer_start.clone()
+    a.answer_start = ""
+    if !accepted && a.turn_start < a.entries.len() { a.entries[a.turn_start].text = "Answer delivery failed" }
+    finish_answer(mut a,key,accepted)
+}
+
+// Codex took the answer, or refused it. It still has to read it.
+priv fn answer_taken(mut a: session.App,key: str,turn: str) {
+    for i in 0..a.replying.len() {
+        if a.replying[i].id != key { continue }
+        let took = turn == a.replying[i].message_turn
+        if took && !a.replying[i].stopped && a.busy && a.turn_id == turn { a.replying[i].accepted = true }
+        else { finish_answer(mut a,key,took && !a.replying[i].stopped) }
+        return
+    }
+}
+
+priv fn finish_answer(mut a: session.App,key: str,delivered: bool) {
+    for i in 0..a.replying.len() {
+        if a.replying[i].id != key { continue }
+        let q = a.replying.remove(i) ?? { return }
+        if delivered {
+            // One that began a turn has a message of its own already.
+            if !record_reply(mut a,q) && !q.client_id.is_empty() { let summary = reply_summary(q); session.notice(mut a,summary) }
+            return
+        }
+        q.draft = q.partial.remove(q.partial.len()-1) ?? ""
+        let why = if q.stopped { "Stopped before Codex read your answer. It is saved in Questions." } else { "Delivery unconfirmed. Your answer is saved in Questions." }
+        q.accepted = false
+        q.stopped = false
+        a.inbox.push(move q)
+        a.refresh_history = true
+        session.notice(mut a,why)
+        return
+    }
+}

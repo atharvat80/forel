@@ -1,0 +1,833 @@
+namespace transcript
+
+pub struct Layout {
+    collapsed: bool
+    times: bool
+    metrics: paint.Metrics
+    // From 1, the steps that the Inspector shows. Folded, they need no line here.
+    elsewhere: u64 = 0
+    // The key that sends a waiting message at once, if there is one.
+    hurry: str = ""
+}
+
+@derive(Copy, std.Eq)
+pub enum Tools { Empty, Collapsed, Expanded }
+
+pub fn include_tool(state: Tools,e: session.Entry,activity: session.Activity,collapsed: bool) -> Tools {
+    if state == .Expanded || e.role != .Tool && e.role != .Reasoning { return state }
+    // In Compact the open line itself is what fills the screen.
+    if activity == .Compact && e.summary_fold == 1 { return .Expanded }
+    if e.role == .Reasoning { return state }
+    if activity == .Detailed && session.opened(e.fold,collapsed) { .Expanded } else { .Collapsed }
+}
+
+// Where a team is drawn, so its live state can change without a reflow.
+@derive(Copy)
+priv struct Team { row: u64, entry: u64, size: u64 }
+
+// What the card of a plan shows, so nothing has to compare plans to find out.
+@derive(Copy)
+pub struct Card {
+    entry: u64
+    // The proposal it amends. Then the card shows only what changed.
+    base: Option<u64> = .None
+    // The card ends before the plan does.
+    clipped: bool = false
+    // Drawn before the plan was complete, so its end may never have been shown.
+    draft: bool = false
+}
+
+// How much of the last reply stays as it is while text is added to it.
+priv struct Kept {
+    // Bytes of the reply that the kept rows were made from. 0 keeps nothing.
+    bytes: u64 = 0
+    // Rows from the start of the reply.
+    rows: u64 = 0
+    // The reply may define a link, which changes words anywhere in it.
+    defines: bool = false
+    // What the first row says beside the text.
+    spoken: bool = false
+    // The ink of its prose.
+    aside: bool = false
+    time: str = ""
+}
+
+pub struct Cache {
+    tools: Tools = .Empty
+    stable_tools: Tools = .Empty
+    rows: Vec<paint.Row> = []
+    width: u64 = 0
+    version: u64 = 0
+    activity: session.Activity = .Compact
+    tail: u64 = 0
+    stable_rows: u64 = 0
+    // Prefix preserved by the most recent layout, before sealing any new turns.
+    preserved: u64 = 0
+    // Repaint a streaming final reply without rebuilding the tools before it.
+    reply_count: u64 = 0
+    reply_start: u64 = 0
+    reply_turn: Option<u64> = .None
+    reply_changes: Option<u64> = .None
+    kept: Kept = Kept {}
+    collapsed: bool = true
+    times: bool = true
+    elsewhere: u64 = 0
+    hurry: str = ""
+    gap: u64 = 0
+    pad: u64 = 0
+    air: u64 = 0
+    lines: u64 = 0
+    teams: Vec<Team> = []
+    cards: Vec<Card> = []
+    agents_version: u64 = 0
+    clock: u64 = 0
+    // Goes up whenever rows change. Anything that remembers a row number
+    // must look it up again after that.
+    layout: u64 = 0
+    // What text appended to the last reply has cost so far: how often only
+    // that reply was laid out again, the rows that made, and the bytes of
+    // Markdown read for them. Rows and bytes that were kept do not count.
+    resumes: u64 = 0
+    resumed_rows: u64 = 0
+    resumed_bytes: u64 = 0
+}
+
+// True when a refresh at this layout would keep every row where it is.
+pub fn Cache.fits(cache: Cache,w: u64,layout: Layout,activity: session.Activity) -> bool {
+    cache.width == w && cache.times == layout.times && cache.gap == layout.metrics.gap && cache.pad == layout.metrics.pad &&
+        cache.air == layout.metrics.air && cache.lines == layout.metrics.lines && cache.activity == activity && cache.collapsed == layout.collapsed &&
+        cache.elsewhere == layout.elsewhere
+}
+
+// The rule of a table is a spacer too, but it leaves no room below it.
+priv fn apart_from(mut rows: Vec<paint.Row>,gap: u64) {
+    let last = rows[rows.len()-1]
+    if last.spacer && last.parts.is_empty() { return }
+    for _ in 0..gap { rows.push(paint.Row { spacer:true }) }
+}
+priv fn blank(mut rows: Vec<paint.Row>,n: u64) {
+    if rows.is_empty() { return }
+    for _ in 0..n { rows.push(paint.Row { spacer:true }) }
+}
+
+// Reflow only the active turn on a delta. Sealed turns survive idle redraws,
+// typing, pointer movement, command popups and document scrolling.
+pub fn refresh(mut cache: Cache, a: session.App, w: u64, layout: Layout, mut book: Diagrams) {
+    render_entries(mut cache,a,a.entries,a.version,false,w,layout,mut book)
+    refresh_teams(mut cache,a)
+}
+
+// Inspector history has its own cache and only exposes local disclosures.
+pub fn agent_history(mut cache: Cache,a: session.App,w: u64,layout: Layout,mut book: Diagrams) {
+    render_entries(mut cache,a,a.info.transcript,a.info.transcript_version,true,w,layout,mut book)
+}
+
+// An agent that starts another adds a row, so the conversation has to reflow.
+pub fn Cache.outgrown(cache: Cache,a: session.App) -> bool {
+    if cache.agents_version == a.info.agents_version { return false }
+    for place in cache.teams {
+        if place.entry < a.entries.len() && members(a,a.entries[place.entry].agents).len()+1 != place.size { return true }
+    }
+    false
+}
+
+priv fn refresh_teams(mut cache: Cache,a: session.App) {
+    if cache.teams.is_empty() { return }
+    let live = a.busy || for row in a.info.agents { if !session.agent_finished(row) { break true } } else { false }
+    let clock = if live { a.now_ms/1000 } else { 0u64 }
+    if cache.agents_version == a.info.agents_version && cache.clock == clock { return }
+    cache.agents_version = a.info.agents_version
+    cache.clock = clock
+    let reworded = false
+    for place in cache.teams {
+        if place.entry >= a.entries.len() { continue }
+        let rows = team(a,a.entries[place.entry],cache.width)
+        label_rows(mut rows,0,place.entry)
+        for j in 0..rows.len() {
+            if place.row+j >= cache.rows.len() { continue }
+            if paint.row_text(rows[j]) != paint.row_text(cache.rows[place.row+j]) { reworded = true }
+            cache.rows[place.row+j] = rows[j].clone()
+        }
+    }
+    if reworded { cache.preserved = 0; cache.layout += 1 }
+}
+
+// Anchors keep the reading position when the width or a fold changes.
+// The first `done` rows from `start` have theirs already.
+priv fn label_rows(mut rows: Vec<paint.Row>,start: u64,entry: u64,done: u64 = 0) {
+    let offset = 0u64
+    if done > 0 {
+        let last = rows[start+done-1]
+        offset = last.offset
+        if !last.spacer {
+            offset += 1
+            for part in last.parts { offset += part.text.len() }
+        }
+    }
+    for r in start+done..rows.len() {
+        rows[r].anchor = entry
+        rows[r].offset = offset
+        if rows[r].spacer { continue }
+        offset += 1
+        for part in rows[r].parts { offset += part.text.len() }
+    }
+}
+
+priv fn is_work(e: session.Entry) -> bool { e.role == .Tool || e.role == .Reasoning && !e.text.is_empty() }
+
+priv fn stamp(mut r: paint.Row,time: str) {
+    if !r.trailing.is_empty() { r.trailing.push("  ") }
+    r.trailing.push(time)
+}
+
+// Commentary steps back so the answer is the strongest prose of its turn.
+priv fn soften(mut rows: Vec<paint.Row>,first: u64) {
+    for j in first..rows.len() {
+        for k in 0..rows[j].parts.len() { if rows[j].parts[k].fg == .Text { rows[j].parts[k].fg = .Aside } }
+    }
+}
+priv fn mark_block(mut rows: Vec<paint.Row>,first: u64,mark: str,ink: paint.Ink) {
+    for j in first..rows.len() { rows[j].indent += paint.GUTTER }
+    if first < rows.len() { rows[first].mark = mark.clone(); rows[first].mark_ink = ink }
+}
+
+priv fn prompt(mut rows: Vec<paint.Row>,e: session.Entry,layout: Layout,w: u64,owner: str,mut book: Images) {
+    let times = layout.times
+    let pad = layout.metrics.pad
+    let first = rows.len()
+    for _ in 0..pad { rows.push(paint.Row { spacer:true }) }
+    let label = if e.status == .Sending { "Sending…" } else if e.status == .Accepted { if layout.hurry.is_empty() || w < 60 { "Waiting…" } else { "Waiting…  ${layout.hurry} to send now" } } else if times { e.time.clone() } else { "" }
+    if e.spoken { label = if label.is_empty() { "Spoken" } else { "Spoken  $label" } }
+    if w < 32 { label = "" }
+    let reserve = if label.is_empty() { 0u64 } else { paint.width(label)+2 }
+    let body = rows.len()
+    // Codex records an image as a marker in the text. The image itself says more.
+    let said = if e.images.is_empty() { e.text.clone() } else { e.text.replace("[attachment]","") }
+    let room = paint.min(paint.sub(w,paint.GUTTER+reserve),paint.MEASURE)
+    if session.plan_request(said) is .Some(request) { sent_notes(mut rows,request,room,pad) }
+    else {
+        let own = e.own ?? session.own_words(said)
+        let words = paint.line(own.trim_end(),.Bright)
+        paint.autolink(mut words)
+        styled(mut rows,words,room)
+        if own.len() < said.len() { rows.push(paint.line("with your edited plan",.Muted)) }
+    }
+    mark_block(mut rows,body,paint.FOCUS,.Soft)
+    rows[body].trailing = move label
+    if e.status == .Sealed {
+        let r = paint.Row { indent:paint.GUTTER }
+        r.add("Codex encrypts what it tells this agent. Only the task’s name is known.",.Muted)
+        styled(mut rows,r,room)
+        for j in body+1..rows.len() { rows[j].indent = paint.GUTTER }
+    }
+    if e.status == .Unconfirmed {
+        let r = paint.Row { indent:paint.GUTTER }
+        r.add("Delivery unconfirmed",.Gold)
+        rows.push(move r)
+    }
+    pictures(mut rows,e,owner,paint.GUTTER,w,mut book)
+    for _ in 0..pad { rows.push(paint.Row { spacer:true }) }
+    for j in first..rows.len() { rows[j].surface = .Panel }
+}
+
+// A finished turn ends with how long it took. Quick replies need no footer.
+priv fn worked(entries: Vec<session.Entry>,turn: Option<u64>,next: u64) -> str {
+    let i = turn ?? { return "" }
+    let e = entries[i]
+    if next <= i+1 || e.started == 0 || e.ended <= e.started { return "" }
+    session.elapsed(e.ended-e.started)
+}
+// On a line of its own when the turn changed no files to say it beside.
+priv fn footer(mut rows: Vec<paint.Row>,time: str,next: u64,gap: u64) {
+    if time.is_empty() { return }
+    blank(mut rows,gap)
+    let r = paint.Row { spacer:true,indent:paint.GUTTER,anchor:next-1 }
+    r.add("Worked for $time",.Muted)
+    r.offset = if rows.is_empty() { 0u64 } else { rows[rows.len()-1].offset }
+    rows.push(move r)
+}
+
+priv fn shows_diff(e: session.Entry,collapsed: bool) -> bool { e.kind == .FileChange && session.opened(e.fold,collapsed) }
+
+// Edits that Codex reported item by item already have their own lines.
+priv fn shows_edits(entries: Vec<session.Entry>,i: u64) -> bool {
+    let j = i
+    while j > 0 {
+        j -= 1
+        if entries[j].role == .User && !entries[j].steered { break }
+        if entries[j].kind == .FileChange { return true }
+    }
+    for k in i+1..entries.len() {
+        if entries[k].role == .User && !entries[k].steered { break }
+        if entries[k].kind == .FileChange { return true }
+    }
+    false
+}
+
+// Headers name the questions once they are answered. True when one did.
+priv fn question_labels(log: session.Dialogue) -> (Vec<str>,bool) {
+    let labels: Vec<str> = []
+    let short = false
+    for j in 0..log.questions.len() {
+        let named = !log.answers.is_empty() && j < log.headers.len() && !log.headers[j].is_empty()
+        if named { short = true }
+        labels.push((if named { log.headers[j].clone() } else { log.questions[j].clone() }).replace("\n"," "))
+    }
+    (labels,short)
+}
+// The answer stands beside its question, or below it where both don't fit.
+priv fn answer_rows(mut rows: Vec<paint.Row>,label: str,answer: str,widest: u64,w: u64) {
+    let r = paint.Row {}
+    let beside = widest+5+paint.width(answer) <= w
+    if beside { r.add("$label${paint.repeat(" ",widest-paint.width(label))}  ",.Muted) }
+    else { styled(mut rows,paint.line(label,.Muted),w) }
+    r.add("→  ",.Accent)
+    r.add(answer,.Bright)
+    if beside { rows.push(move r) } else { styled(mut rows,r,w,3) }
+}
+
+// A question shown by its header folds. Open, the whole question follows.
+priv fn fold_question(mut rows: Vec<paint.Row>,question: str,first: u64,index: u64,w: u64,opened: bool) {
+    for k in first..rows.len() { rows[k].action = .Fold; rows[k].index = index; rows[k].joined = k > first }
+    if !opened { return }
+    let full = rows.len()
+    styled(mut rows,paint.line(question,.Muted),paint.sub(w,paint.GUTTER))
+    for k in full..rows.len() { rows[k].indent = 2*paint.GUTTER }
+}
+priv fn stands_at(entry: Option<u64>,index: u64) -> bool { entry is .Some(j) && j == index }
+
+// Below the questions: a way to answer them, or what became of them.
+priv fn question_end(mut rows: Vec<paint.Row>,log: session.Dialogue,index: u64,waiting: bool,sending: bool) {
+    if waiting {
+        let button = paint.Row { action:.AnswerQuestion,index,indent:paint.GUTTER,link:true }
+        button.add("Answer",.Gold,true)
+        rows.push(move button)
+    } else if log.answers.is_empty() {
+        let r = paint.Row { indent:paint.GUTTER }
+        r.add(if log.skipped { "Skipped" } else if sending { "Sending…" } else { "Not answered" },.Muted)
+        rows.push(move r)
+    }
+}
+
+// Whether the user still has to answer, and whether the answer is on its way.
+priv fn awaited(a: session.App,index: u64) -> (bool,bool) {
+    let waiting = for q in a.inbox { if stands_at(q.entry,index) { break true } } else { false }
+    let sending = for q in a.replying { if stands_at(q.entry,index) { break true } } else { false }
+    (waiting,sending)
+}
+
+// The lasting record of an exchange, one line per question. The card above the
+// composer has the options, so while it is open nothing appears here.
+priv fn questions(mut rows: Vec<paint.Row>,a: session.App,e: session.Entry,index: u64,w: u64,gap: u64,read_only: bool) {
+    let log = e.dialogue
+    if !read_only && !a.requests.is_empty() && stands_at(a.requests[0].entry,index) { return }
+    let (waiting,sending) = if read_only { (false,false) } else { awaited(a,index) }
+    blank(mut rows,gap)
+    let (labels,short) = question_labels(log)
+    let widest = 0u64
+    for label in labels { widest = paint.max(widest,paint.width(label)) }
+    for j in 0..labels.len() {
+        let at = rows.len()
+        // Another client can answer one of several questions.
+        if j < log.answers.len() && !log.answers[j].is_empty() { answer_rows(mut rows,labels[j],log.answers[j].replace("\n"," "),widest,w) }
+        else { styled(mut rows,paint.line(labels[j],if waiting { .Bright } else { .Muted }),w) }
+        mark_block(mut rows,at,"?",if waiting { .Gold } else { .Muted })
+        if short { fold_question(mut rows,log.questions[j],at,index,w,e.fold > 0) }
+    }
+    question_end(mut rows,log,index,waiting,sending)
+}
+
+// What a turn changed, file by file. Each line opens the diff at that file.
+priv fn change_summary(mut rows: Vec<paint.Row>,e: session.Entry,i: u64,w: u64,inline: bool,project: str) {
+    let r = paint.Row { action:.Changes,index:i,indent:paint.GUTTER,mark:paint.BULLET }
+    if (inline || e.changes.is_empty()) && !e.text.is_empty() {
+        let files = if inline { parse_patch(e.text) } else { edit_headers(e) }
+        if inline && !files.is_empty() { edits(mut rows,move r,files,"",w,EDIT_PREVIEW); return }
+        if !files.is_empty() { edit_header(mut r,files,""); rows.push(move r); return }
+    }
+    if e.changes.is_empty() { r.add(e.title,.Bright,true); rows.push(move r); return }
+    let added = 0u64
+    let removed = 0u64
+    let widest = 0u64
+    // Inside the project its folder goes without saying.
+    let root = if project.is_empty() || project.ends_with("/") { project.clone() } else { "$project/" }
+    let names: Vec<str> = []
+    for file in e.changes {
+        added += file.added
+        removed += file.removed
+        names.push(if !root.is_empty() && file.path.starts_with(root) { file.path[root.len()..].clone() } else { file.path.clone() })
+        widest = paint.max(widest,paint.width(names[names.len()-1]))
+    }
+    r.add("Changed ${plural(e.changes.len(),"file","files")}",.Bright,true)
+    counts(mut r,added,removed)
+    if e.status == .Partial { r.add("  diff incomplete",.Muted) }
+    if w >= 52 { r.trailing = "View diff" }
+    rows.push(move r)
+    // Names matter more than the bar when there is only room for one.
+    let bars = w >= 48
+    widest = paint.min(widest,paint.sub(paint.min(w,paint.MEASURE),if bars { 30 } else { 18 }))
+    let shown = if e.changes.len() > 9 { 8u64 } else { e.changes.len() }
+    for k in 0..shown {
+        let file = e.changes[k]
+        let line = paint.Row { action:.ChangedFile,index:i*4096+k,indent:2*paint.GUTTER }
+        let path = ui.tokens.fit(names[k],widest,.Left)
+        line.add("$path${paint.repeat(" ",widest+2-paint.width(path))}")
+        if bars { change_bar(mut line,file.added,file.removed) }
+        counts(mut line,file.added,file.removed)
+        rows.push(move line)
+    }
+    if shown < e.changes.len() {
+        let more = paint.Row { action:.Changes,index:i,indent:2*paint.GUTTER,link:true }
+        more.add("${e.changes.len()-shown} more files",.Accent)
+        rows.push(move more)
+    }
+}
+
+priv fn comment_row(mut rows: Vec<paint.Row>,a: session.App,e: session.Entry) {
+    let count = session.comment_count(a,e.key)
+    if count == 0 { return }
+    let r = paint.Row { action:.Comments,indent:paint.GUTTER,link:true }
+    r.add(plural(count,"comment","comments"),.Accent)
+    rows.push(move r)
+}
+
+// Close a turn with its changes and the time it took. The changes arrive while
+// the turn runs, but belong after the reply. Edits that are still coming in
+// already show their own lines.
+priv fn close_turn(mut rows: Vec<paint.Row>,a: session.App,entries: Vec<session.Entry>,mut changes: Option<u64>,turn: Option<u64>,next: u64,w: u64,gap: u64,collapsed: bool) {
+    let time = worked(entries,turn,next)
+    if changes is .Some(i) {
+        let itemized = shows_edits(entries,i)
+        if !itemized || !a.busy || next < entries.len() {
+            let start = rows.len()
+            blank(mut rows,gap)
+            change_summary(mut rows,entries[i],i,w,!itemized && !collapsed,a.project)
+            // The summary closes the turn, so the time it took belongs on its line.
+            let head = for j in start..rows.len() { if !rows[j].spacer { break j } } else { rows.len() }
+            if !time.is_empty() && head < rows.len() { rows[head].add("  in $time",.Muted); time = "" }
+            comment_row(mut rows,a,entries[i])
+            // Keep anchors in order, so the reading position can be found again.
+            let offset = if start == 0 || rows[start-1].anchor != next-1 { 0u64 } else { rows[start-1].offset+1 }
+            for j in start..rows.len() {
+                rows[j].anchor = next-1
+                rows[j].offset = offset
+                if !rows[j].spacer { offset += 1 }
+            }
+        }
+    }
+    changes = .None
+    footer(mut rows,time,next,gap)
+}
+
+// Whether this entry begins a turn that no message of the user's opened.
+priv fn opens_turn(entries: Vec<session.Entry>,i: u64) -> bool {
+    let e = entries[i]
+    if e.turn.is_empty() || e.role == .User { return false }
+    let j = i
+    while j > 0 {
+        j -= 1
+        let old = entries[j]
+        if !old.turn.is_empty() { return old.turn != e.turn }
+        if old.role == .User { return false }
+    }
+    false
+}
+
+// Drops the rows that may have changed. False when there are none.
+priv fn Cache.rewind(mut cache: Cache,count: u64,version: u64,w: u64,layout: Layout,activity: session.Activity) -> bool {
+    if !cache.fits(w,layout,activity) || cache.tail > count {
+        cache.rows.clear()
+        cache.teams.clear()
+        cache.cards.clear()
+        cache.tail = 0
+        cache.stable_rows = 0
+        cache.stable_tools = .Empty
+    } else if cache.version == version && cache.hurry == layout.hurry { return false }
+    cache.layout += 1
+    cache.version = version
+    cache.width = w
+    cache.gap = layout.metrics.gap
+    cache.pad = layout.metrics.pad
+    cache.air = layout.metrics.air
+    cache.lines = layout.metrics.lines
+    cache.activity = activity
+    cache.collapsed = layout.collapsed
+    cache.times = layout.times
+    cache.elsewhere = layout.elsewhere
+    cache.hurry = layout.hurry.clone()
+    cache.preserved = cache.stable_rows
+    cache.rows.truncate(cache.stable_rows)
+    cache.tools = cache.stable_tools
+    while !cache.teams.is_empty() && cache.teams[cache.teams.len()-1].entry >= cache.tail { cache.teams.truncate(cache.teams.len()-1) }
+    while !cache.cards.is_empty() && cache.cards[cache.cards.len()-1].entry >= cache.tail { cache.cards.truncate(cache.cards.len()-1) }
+    cache.agents_version = 0
+    true
+}
+// What stands before entry `i` belongs to turns that no longer change.
+priv fn Cache.seal(mut cache: Cache,i: u64) {
+    cache.tail = i
+    cache.stable_rows = cache.rows.len()
+    cache.stable_tools = cache.tools
+}
+
+// The run of work around an entry.
+@derive(Copy)
+priv struct Run {
+    end: u64 = 0
+    grouped: bool = false
+    hidden: bool = false
+}
+// Where the group that starts at `i` ends, if the entry shares one line with others.
+priv fn group_end(entries: Vec<session.Entry>,i: u64,compact: bool) -> Option<u64> {
+    let e = entries[i]
+    if compact && e.kind != .FileChange {
+        let calls = 0u64
+        let j = i
+        while j < entries.len() && session.folds(entries[j],e.turn) {
+            if entries[j].role == .Tool { calls += 1 }
+            j += 1
+        }
+        return if calls > 0 { .Some(j) } else { .None }
+    }
+    if !session.explores(e) { return .None }
+    let j = i+1
+    while j < entries.len() && session.explores(entries[j]) && entries[j].turn == e.turn { j += 1 }
+    .Some(j)
+}
+priv fn work(mut rows: Vec<paint.Row>,a: session.App,entries: Vec<session.Entry>,i: u64,w: u64,layout: Layout,mut run: Run,mut book: Diagrams) {
+    let e = entries[i]
+    let collapsed = layout.collapsed
+    let apart = layout.metrics.gap+layout.metrics.air
+    let compact = a.activity == .Compact
+    // Work in a row reads as one block, unless some of it shows a diff.
+    let tight = i > 0 && is_work(entries[i-1]) && entries[i-1].turn == e.turn && !shows_diff(e,collapsed) && !shows_diff(entries[i-1],collapsed)
+    if i >= run.end {
+        run = Run { end:i+1 }
+        if group_end(entries,i,compact) is .Some(end) {
+            let opened = session.opened(e.summary_fold,session.group_folded(a.activity,collapsed))
+            run = Run { end,grouped:true,hidden:!opened }
+            if !tight { blank(mut rows,apart) }
+            group(mut rows,entries,i,end,w,opened,compact)
+            // A picture is worth showing even while its tool is folded.
+            if !opened { for k in i..end { pictures(mut rows,entries[k],"entry/$k",WORK,w,mut book.images) } }
+        }
+    }
+    if run.hidden { return }
+    // Children of an open group follow its line without gaps.
+    if !run.grouped && !tight { blank(mut rows,apart) }
+    let indent = if run.grouped { WORK+paint.GUTTER } else { WORK }
+    if e.role == .Tool { tool(mut rows,e,i,w,collapsed,indent,a.project); pictures(mut rows,e,"entry/$i",indent+paint.GUTTER,w,mut book.images) }
+    else { thought(mut rows,e,i,w,indent,mut book) }
+}
+
+// The rows of the last reply that text added to it cannot change, if they
+// are still there. None when the whole reply has to be laid out.
+priv fn Cache.kept_rows(cache: Cache,e: session.Entry) -> u64 {
+    let k = cache.kept
+    if k.bytes == 0 || k.rows == 0 || k.defines || k.bytes > e.text.len() || cache.reply_start+k.rows > cache.rows.len() ||
+        k.spoken != e.spoken || k.aside != e.aside || k.time != e.time { return 0 }
+    k.rows
+}
+// Lays out what follows the rows that were kept, and nothing else.
+priv fn continue_reply(mut cache: Cache,e: session.Entry,i: u64,w: u64,gap: u64,mut book: Diagrams) {
+    let from = cache.kept.bytes
+    let first = cache.rows.len()
+    let split = Split {}
+    let rest = e.text[from..].clone()
+    cache.resumed_bytes += rest.len()
+    if may_define(rest) {
+        // The caller starts again from the top of the reply.
+        cache.kept = Kept { defines:true }
+        return
+    }
+    document_from(mut cache.rows,rest,paint.sub(w,paint.GUTTER),paint.max(gap,1),mut book,0,"message/$i",from,mut split)
+    for j in first..cache.rows.len() { cache.rows[j].indent += paint.GUTTER }
+    if e.aside { soften(mut cache.rows,first) }
+    if split.at > from { cache.kept.bytes = split.at; cache.kept.rows = split.rows-cache.reply_start }
+}
+// `last` is the reply that may still grow. `kept` of its rows are in place.
+// One time is enough for a turn's replies. The rest follow within the time the turn says it took.
+priv fn follows_reply(entries: Vec<session.Entry>,i: u64) -> bool {
+    let j = i
+    while j > 0 {
+        j -= 1
+        let e = entries[j]
+        if e.role == .User || !e.turn.is_empty() && !entries[i].turn.is_empty() && e.turn != entries[i].turn { return false }
+        if e.role == .Assistant && !e.text.trim().is_empty() { return true }
+    }
+    false
+}
+priv fn reply(mut cache: Cache,e: session.Entry,i: u64,w: u64,layout: Layout,read_only: bool,mut book: Diagrams,last: bool,kept: u64,timed: bool) {
+    let gap = layout.metrics.gap
+    if kept > 0 {
+        continue_reply(mut cache,e,i,w,gap,mut book)
+        if cache.kept.defines { cache.rows.truncate(cache.reply_start) }
+    }
+    if kept == 0 || cache.kept.defines {
+        blank(mut cache.rows,gap+layout.metrics.air)
+        let body = cache.rows.len()
+        let split = Split {}
+        cache.resumed_bytes += e.text.len()
+        document_from(mut cache.rows,e.text,paint.sub(w,paint.GUTTER),paint.max(gap,1),mut book,0,"message/$i",0,mut split)
+        // A diagram keeps its own controls, so the message needs another row.
+        let extra = cache.rows.len() == body || cache.rows[body].action != .None
+        if extra { let _ = cache.rows.insert(body,paint.Row {}) ?? {} }
+        // Prose carries no mark. The gutter is for what can be opened or pointed at.
+        for j in body..cache.rows.len() { cache.rows[j].indent += paint.GUTTER }
+        if e.aside { soften(mut cache.rows,body) }
+        if !read_only { cache.rows[body].action = .Message; cache.rows[body].index = i }
+        if e.spoken && w >= 32 { stamp(mut cache.rows[body],"Spoken") }
+        if timed && layout.times && !e.time.is_empty() { stamp(mut cache.rows[body],e.time) }
+        if last {
+            let defines = may_define(e.text)
+            cache.kept = Kept { defines,spoken:e.spoken,aside:e.aside,time:e.time.clone() }
+            if !defines && split.at > 0 {
+                cache.kept.bytes = split.at
+                cache.kept.rows = split.rows+(if extra { 1u64 } else { 0u64 })-cache.reply_start
+            }
+        }
+    }
+    if !read_only && e.can_plan {
+        let use = paint.Row { action:.Adopt,index:i,indent:paint.GUTTER,link:true }
+        use.add("Use as plan",.Accent)
+        cache.rows.push(move use)
+    }
+}
+
+// Where a proposal stands among the others, and with the user.
+priv struct Standing {
+    base: Option<u64> = .None
+    change: PlanChange = PlanChange {}
+    done: bool = false
+    // On its way to Codex.
+    pending: bool = false
+    // A later proposal amends it.
+    replaced: bool = false
+    // While it is written, an amended plan would only repeat itself.
+    updating: bool = false
+    // The card shows what changed in place of the plan.
+    compared: bool = false
+}
+priv fn standing(a: session.App,entries: Vec<session.Entry>,i: u64,read_only: bool) -> Standing {
+    let e = entries[i]
+    let s = Standing { done:e.status == .Completed }
+    if read_only { return s }
+    s.pending = !a.pending_plan.is_empty() && a.pending_plan == e.key
+    s.base = amends(entries,i)
+    s.replaced = s.done && !e.submitted && amended(entries,i)
+    s.updating = s.base is .Some(_) && !s.done && session.underway(a,i)
+    if s.base is .Some(at) && s.done && !s.pending { s.compared = true; s.change = plan_change(entries[at].text,e.text) }
+    s
+}
+priv fn plan_state(a: session.App,e: session.Entry,i: u64,s: Standing,read_only: bool) -> str {
+    if s.updating { return "Updating…" }
+    if s.replaced && !s.pending { return "Updated below" }
+    if read_only { "" } else if s.pending { "Submitting…" } else if e.submitted { "Submitted" } else if e.edited { "Your revision" }
+        else if s.done { "" } else if session.underway(a,i) { "Drafting…" } else { "Incomplete" }
+}
+priv fn plan_head(e: session.Entry,i: u64,s: Standing,state: str,times: bool) -> paint.Row {
+    let r = paint.Row { action:.OpenPlan,index:i,link:true }
+    r.add("Plan",.Plan,true)
+    if s.compared {
+        r.add(if s.change.added+s.change.removed == 0 { " unchanged" } else { " updated" },.Plan,true)
+        counts(mut r,s.change.added,s.change.removed)
+    }
+    r.add("  $state",.Muted)
+    if times && !e.time.is_empty() { stamp(mut r,e.time) }
+    r
+}
+// What the reader can do with a plan, below its text from row `body`.
+priv fn plan_links(mut rows: Vec<paint.Row>,a: session.App,e: session.Entry,i: u64,s: Standing,body: u64,clipped: bool,gap: u64) {
+    if clipped {
+        apart_from(mut rows,gap)
+        let more = paint.Row { action:.ReadPlan,index:i,link:true }
+        more.add("Read full plan",.Accent)
+        rows.push(move more)
+    } else if s.compared {
+        if rows.len() > body { blank(mut rows,gap) }
+        let whole = paint.Row { action:.OpenPlan,index:i,link:true }
+        whole.add("Open full plan",.Accent)
+        rows.push(move whole)
+    }
+    // A plan that waits for a decision has its actions above the composer.
+    let waiting = if session.ready_plan(a) is .Some(at) { at == i } else { false }
+    let sent = e.submitted || s.pending
+    if !waiting && !s.replaced && s.done && (!clipped || sent) {
+        apart_from(mut rows,gap)
+        rows.push(paint.Row { action:if sent { .Submitted } else { .PlanActions },index:i })
+    }
+    if session.comment_count(a,e.key) > 0 {
+        blank(mut rows,gap)
+        comment_row(mut rows,a,e)
+        rows[rows.len()-1].indent = 0
+    }
+}
+priv fn plan_card(mut cache: Cache,a: session.App,entries: Vec<session.Entry>,i: u64,w: u64,layout: Layout,read_only: bool,mut book: Diagrams) {
+    let e = entries[i]
+    let gap = layout.metrics.gap
+    let pad = layout.metrics.pad
+    let room = paint.sub(w,paint.GUTTER+1)
+    let s = standing(a,entries,i,read_only)
+    blank(mut cache.rows,gap+layout.metrics.air)
+    let first = cache.rows.len()
+    for _ in 0..pad { cache.rows.push(paint.Row { spacer:true }) }
+    cache.rows.push(plan_head(e,i,s,plan_state(a,e,i,s,read_only),layout.times))
+    if !s.updating { blank(mut cache.rows,gap) }
+    let body = cache.rows.len()
+    let limit = 12+4*paint.sub(layout.metrics.lines,3)
+    if s.compared { changed_rows(mut cache.rows,s.change,room) }
+    else if !s.updating { document(mut cache.rows,if s.pending { a.pending_text } else { e.text },room,paint.max(gap,1),mut book,if read_only { 0u64 } else { limit+1 },"message/$i") }
+    let clipped = !read_only && cache.rows.len() > body+limit
+    cache.cards.push(Card { entry:i,base:s.base,clipped,draft:!s.done })
+    if clipped { cache.rows.truncate(body+limit) }
+    if !read_only { plan_links(mut cache.rows,a,e,i,s,body,clipped,gap) }
+    for _ in 0..pad { cache.rows.push(paint.Row { spacer:true }) }
+    // One edge runs down the whole card.
+    for j in first..cache.rows.len() {
+        if cache.rows[j].surface == .Base { cache.rows[j].surface = .Panel }
+        cache.rows[j].indent += paint.GUTTER
+        cache.rows[j].mark = "▌"
+        cache.rows[j].mark_ink = .Plan
+    }
+}
+
+priv fn progress(mut rows: Vec<paint.Row>,e: session.Entry,i: u64,w: u64,opened: bool) {
+    let r = paint.Row { action:.Fold,index:i,indent:paint.GUTTER }
+    let done = 0u64
+    let current = ""
+    for step in e.steps {
+        if step.status == "completed" { done += 1 }
+        if step.status == "inProgress" && current.is_empty() { current = step.step.clone() }
+    }
+    status_mark(mut r,false,false,opened)
+    r.add("Steps",.Bright,true)
+    if !e.steps.is_empty() { r.add("  $done of ${e.steps.len()} done",.Muted) }
+    if !opened && !current.is_empty() { r.add(ui.tokens.fit("  $current",paint.sub(w,paint.GUTTER+paint.width(paint.row_text(r))),.Right)) }
+    rows.push(move r)
+    if !opened { return }
+    let room = paint.sub(w,paint.GUTTER)
+    let first = rows.len()
+    if e.steps.is_empty() { paint.block(mut rows,e.text.trim_end(),room,.Muted) }
+    for step in e.steps {
+        let line = paint.Row {}
+        let active = step.status == "inProgress"
+        line.add("${paint.step_mark(step.status)} ",if active { .Accent } else { .Muted },true)
+        line.add(step.step,if active { .Bright } else { .Muted },active)
+        styled(mut rows,line,room,2)
+    }
+    for j in first..rows.len() { rows[j].indent += paint.GUTTER }
+}
+
+priv fn recap(mut rows: Vec<paint.Row>,e: session.Entry,i: u64,w: u64,layout: Layout,mut book: Diagrams) {
+    let first = rows.len()
+    let head = paint.Row {}
+    head.add("Recap",.Accent,true)
+    if layout.times && !e.time.is_empty() { stamp(mut head,e.time) }
+    rows.push(move head)
+    document(mut rows,e.text,paint.sub(w,paint.GUTTER),paint.max(layout.metrics.gap,1),mut book,0,"message/$i")
+    mark_block(mut rows,first,paint.BULLET,.Accent)
+}
+
+priv fn notice(mut rows: Vec<paint.Row>,e: session.Entry,w: u64) {
+    let first = rows.len()
+    // Your own answers and a finished compaction are not warnings.
+    let compacted = e.kind == .ContextCompaction
+    let answered = e.text.contains("Answered   ")
+    paint.block(mut rows,e.text,paint.sub(w,paint.GUTTER),if compacted { .Muted } else { .Text })
+    mark_block(mut rows,first,if answered { paint.FOCUS } else if compacted { paint.BULLET } else { paint.ATTENTION },
+        if answered { .Accent } else if compacted { .Muted } else { .Gold })
+}
+
+// Everything but messages from the user and what a turn changed.
+priv fn entry_rows(mut cache: Cache,a: session.App,entries: Vec<session.Entry>,i: u64,read_only: bool,w: u64,layout: Layout,mut run: Run,mut book: Diagrams,last: bool,kept: u64) {
+    let e = entries[i]
+    let apart = layout.metrics.gap+layout.metrics.air
+    let compact = a.activity == .Compact
+    if is_work(e) { work(mut cache.rows,a,entries,i,w,layout,mut run,mut book) }
+    else if e.role == .Assistant {
+        // Without text it only asked the questions recorded below it.
+        if !e.question_seen || !e.text.trim().is_empty() { reply(mut cache,e,i,w,layout,read_only,mut book,last,kept,!follows_reply(entries,i)) }
+    } else if e.role == .Questions { questions(mut cache.rows,a,e,i,paint.sub(w,paint.GUTTER),apart,read_only) }
+    else if e.role == .Plan && !e.text.is_empty() { plan_card(mut cache,a,entries,i,w,layout,read_only,mut book) }
+    else if e.role == .Agents && !e.agents.is_empty() {
+        blank(mut cache.rows,apart)
+        let tree = team(a,e,w)
+        cache.teams.push(Team { row:cache.rows.len(),entry:i,size:tree.len() })
+        cache.rows.append_move(tree)
+    } else if e.role == .Progress && (!e.steps.is_empty() || !e.text.is_empty()) && (layout.elsewhere != i+1 || session.opened(e.fold,compact)) {
+        blank(mut cache.rows,apart)
+        progress(mut cache.rows,e,i,w,session.opened(e.fold,compact))
+    } else if e.kind == .Recap {
+        blank(mut cache.rows,apart)
+        recap(mut cache.rows,e,i,w,layout,mut book)
+    } else if e.role == .Notice {
+        if i > 0 && entries[i-1].role != .Notice { blank(mut cache.rows,apart) }
+        notice(mut cache.rows,e,w)
+    }
+}
+
+priv fn render_entries(mut cache: Cache,a: session.App,entries: Vec<session.Entry>,version: u64,read_only: bool,w: u64,layout: Layout,mut book: Diagrams) {
+    let append = if read_only { a.info.deltas.covers(cache.version,version) } else { a.deltas.covers(cache.version,version) }
+    let resume = append && cache.reply_count > 0 && cache.reply_count == entries.len() &&
+        cache.fits(w,layout,a.activity) && cache.hurry == layout.hurry
+    // Of a reply that only grew, the rows that cannot have changed stay too.
+    let kept = if resume { cache.kept_rows(entries[entries.len()-1]) } else { 0u64 }
+    let read = cache.resumed_bytes
+    if resume {
+        cache.version = version
+        cache.layout += 1
+        cache.preserved = cache.reply_start
+        cache.rows.truncate(cache.reply_start+kept)
+        cache.resumes += 1
+    } else {
+        if !cache.rewind(entries.len(),version,w,layout,a.activity) { return }
+        cache.reply_count = 0
+    }
+    let collapsed = layout.collapsed
+    let apart = layout.metrics.gap+layout.metrics.air
+    let i = if resume { entries.len()-1 } else { cache.tail }
+    let run = Run {}
+    let turn: Option<u64> = if resume { cache.reply_turn } else { .None }
+    let changes: Option<u64> = if resume { cache.reply_changes } else { .None }
+    while i < entries.len() {
+        let e = entries[i]
+        // Codex can start a turn itself, so not every turn opens with a message.
+        if !resume && !read_only && i >= run.end && opens_turn(entries,i) {
+            close_turn(mut cache.rows,a,entries,mut changes,turn,i,w,apart,collapsed)
+            turn = .None
+            cache.seal(i)
+        }
+        let start = if resume { cache.reply_start } else { cache.rows.len() }
+        let last = i+1 == entries.len() && e.role == .Assistant
+        if last {
+            cache.reply_count = entries.len()
+            cache.reply_start = start
+            cache.reply_turn = turn
+            cache.reply_changes = changes
+            if !resume { cache.kept = Kept {} }
+        }
+        cache.tools = include_tool(cache.tools,e,a.activity,collapsed)
+        if e.role == .User {
+            if !e.steered {
+                close_turn(mut cache.rows,a,entries,mut changes,turn,i,w,apart,collapsed)
+                cache.seal(i)
+                turn = .Some(i)
+                start = cache.rows.len()
+            }
+            blank(mut cache.rows,apart)
+            prompt(mut cache.rows,e,layout,w,"entry/$i",mut book.images)
+        } else if e.role == .Changes && !e.text.is_empty() { changes = .Some(i) }
+        else { entry_rows(mut cache,a,entries,i,read_only,w,layout,mut run,mut book,last,kept) }
+        // A reply that turned out to define a link was laid out from its top.
+        let done = if last && !cache.kept.defines { kept } else { 0u64 }
+        if read_only { keep_folds(mut cache.rows,start+done) }
+        label_rows(mut cache.rows,start,i,done)
+        i += 1
+    }
+    close_turn(mut cache.rows,a,entries,mut changes,turn,entries.len(),w,apart,collapsed)
+    if resume { cache.resumed_rows += paint.sub(cache.rows.len(),cache.reply_start+kept) } else { cache.resumed_bytes = read }
+}
+// Nothing but folding works in a history that is only for reading.
+priv fn keep_folds(mut rows: Vec<paint.Row>,start: u64) {
+    for r in start..rows.len() { if rows[r].action != .Summary && rows[r].action != .Fold { rows[r].action = .None } }
+}

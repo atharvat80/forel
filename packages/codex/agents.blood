@@ -1,0 +1,304 @@
+namespace engine
+
+// Codex sends a subagent's events to every client that can see its parent.
+// Project them onto that agent. They never touch the root transcript, turn or
+// queue, and an agent without a proven parent is ignored.
+pub fn owns(a: session.App,thread: str) -> bool {
+    !thread.is_empty() && (thread == a.thread_id || thread == a.pages.thread || session.agent_depth(a,session.agent_index(a,thread)) > 0)
+}
+
+priv const RECENT: u64 = 6
+
+priv fn remember(mut row: session.Agent,label: str) {
+    if label.is_empty() { return }
+    if !row.recent.is_empty() && row.recent[row.recent.len()-1] == label { return }
+    if row.recent.len() == RECENT { let _ = row.recent.remove(0) ?? "" }
+    row.recent.push(label.clone())
+}
+
+priv fn drop_patch(mut row: session.Agent,turn: str,id: str) {
+    for i in 0..row.patches.len() {
+        if row.patches[i].id == id && row.patches[i].turn == turn { let _ = row.patches.remove(i) ?? { return }; return }
+    }
+}
+// The newest patch replaces the one before it. Empty text means that Codex
+// changed it and the new one is unknown, so an approval is declined.
+priv fn keep_patch(mut a: session.App,thread: str,patch: session.Patch) {
+    let i = session.agent_index(a,thread)
+    if i == a.info.agents.len() || patch.id.is_empty() { return }
+    drop_patch(mut a.info.agents[i],patch.turn,patch.id)
+    a.info.agents[i].patches.push(patch.clone())
+    if a.info.selected != thread { return }
+    let at = transcript_index(a.info.transcript,"${patch.turn.len()}:${patch.turn}${patch.id}") ?? { return }
+    session.set_edit(mut a.info.transcript[at],patch.text.clone())
+    keep_fresh(mut a,a.info.transcript[at].key,patch.turn)
+    a.info.transcript_version += 1
+}
+// An update that could not be decoded still says which patch is out of date.
+priv fn lose_patch(mut a: session.App,line: str) {
+    let p = (std.json.Value.parse(line) ?? .Null).get("params") ?? .Null
+    keep_patch(mut a,field(p,"threadId"),session.Patch { turn:field(p,"turnId"),id:field(p,"itemId"),text:"" })
+}
+
+// Remember that this item has changed since the newest page was asked for.
+// Without `done` it stays as open or finished as it was.
+priv fn keep_fresh(mut a: session.App,key: str,turn: str,done: Option<bool> = .None) {
+    for item in mut a.info.fresh {
+        if item.key != key { continue }
+        if done is .Some(over) { item.open = !over }
+        return
+    }
+    a.info.fresh.push(session.LiveItem { key:key.clone(),turn:turn.clone(),open:!(done ?? false) })
+}
+priv fn is_fresh(a: session.App,key: str) -> bool {
+    for item in a.info.fresh { if item.key == key { return true } }
+    false
+}
+
+// Only the inspected agent keeps a transcript. Its saved history and these
+// live items share the same keys, so either source can arrive first.
+priv fn live_transcript(mut a: session.App,params: std.json.Value,done: bool) {
+    let entry = transcript_item(params) ?? { return }
+    entry.running = !done && entry.role == .Tool
+    if done && entry.ended == 0 { entry.ended = a.now_ms }
+    keep_fresh(mut a,entry.key,entry.turn,.Some(done))
+    if transcript_index(a.info.transcript,entry.key) is .Some(i) {
+        entry.fold = a.info.transcript[i].fold
+        entry.summary_fold = a.info.transcript[i].summary_fold
+        if entry.started == 0 { entry.started = a.info.transcript[i].started }
+        a.info.transcript[i] = move entry
+    } else { a.info.transcript.push(move entry) }
+    a.info.transcript_version += 1
+}
+
+priv fn live_delta(mut a: session.App,p: Params) -> bool {
+    let turn = value_or_empty(p.turnId)
+    let key = "${turn.len()}:$turn${value_or_empty(p.itemId)}"
+    let i = transcript_index(a.info.transcript,key) ?? { return false }
+    a.info.transcript[i].text.push(value_or_empty(p.delta))
+    keep_fresh(mut a,key,turn)
+    session.agent_text_changed(mut a.info,i)
+    true
+}
+
+priv fn agent_done(mut a: session.App,i: u64,turn: Turn) {
+    let row = a.info.agents[i].clone()
+    row.ended = a.now_ms
+    row.action = ""
+    row.action_id = ""
+    row.patches.clear()
+    if row.usage.context is .Some(size) {
+        row.growth.push(size)
+        if row.growth.len() > 40 { let _ = row.growth.remove(0) ?? 0 }
+    }
+    row.state = if turn.status == "completed" { .Completed } else if turn.status == "interrupted" { .Interrupted } else { .Errored }
+    if turn.error is .Some(problem) { row.state = .Errored; row.result = problem.message.clone() }
+    row.revision += 1
+    let id = row.id.clone()
+    a.info.agents[i] = move row
+    for item in mut a.info.fresh { if a.info.selected == id && item.turn == turn.id { item.open = false } }
+    drop_requests(mut a,id)
+}
+
+// A finished agent cannot act on an answer. Keep an open question readable.
+priv fn drop_requests(mut a: session.App,thread: str) {
+    let i = a.requests.len()
+    while i > 0 {
+        i -= 1
+        if a.requests[i].thread != thread { continue }
+        if i == 0 && asking(a) { a.requests[0].expired = true; continue }
+        let id = a.requests[i].id.clone()
+        remove_request(mut a,id)
+    }
+    i = a.inbox.len()
+    while i > 0 {
+        i -= 1
+        if a.inbox[i].thread == thread { let _ = a.inbox.remove(i) ?? { continue } }
+    }
+}
+
+priv fn agent_event(mut a: session.App,method: str,p: Params,line: str) -> bool {
+    let i = session.agent_index(a,p.threadId)
+    if !a.ready || session.agent_depth(a,i) == 0 { return false }
+    if method == "serverRequest/resolved" {
+        let id = resolution_id(line)
+        if asking(a) && a.requests[0].id == id { a.requests[0].expired = true }
+        else { remove_request(mut a,id) }
+        a.info.agents_version += 1
+        a.version += 1
+        return true
+    }
+    if p.turn is .Some(turn) {
+        if method == "turn/started" { agent_begun(mut a,i,turn) }
+        else if method == "turn/completed" { agent_done(mut a,i,turn) }
+        a.info.agents_version += 1
+        return true
+    }
+    if agent_changed(mut a,i,method,p,line) { return true }
+    if p.delta is .Some(_) {
+        if a.info.selected != p.threadId { return false }
+        return live_delta(mut a,p)
+    }
+    if method == "item/started" { agent_worked(mut a,i,p,true,line) }
+    else if method == "item/completed" { agent_worked(mut a,i,p,false,line) }
+    else { return false }
+    true
+}
+priv fn agent_begun(mut a: session.App,i: u64,turn: Turn) {
+    let row = a.info.agents[i].clone()
+    row.live = true
+    row.turn = turn.id.clone()
+    row.started = a.now_ms
+    if turn.startedAt is .Some(seconds) && seconds < 9223372036 && seconds > 0 { row.started = seconds*1000 }
+    row.ended = 0
+    row.state = .Running
+    row.action = "Thinking"
+    row.steps.clear()
+    row.revision += 1
+    row.reviewer = ""
+    row.refused = ""
+    a.info.agents[i] = move row
+    let reviewer = agent_reviewer(a)
+    if !reviewer.is_empty() { switch_agent(mut a,i,reviewer) }
+}
+// News about the turn as a whole. False when it is about something else.
+priv fn agent_changed(mut a: session.App,i: u64,method: str,p: Params,line: str) -> bool {
+    match method {
+        "turn/plan/updated" => {
+            if p.plan is .Some(steps) { a.info.agents[i].steps = steps.clone(); a.info.agents_version += 1 }
+        }
+        "turn/diff/updated" => {
+            let (changes,_,_) = session.diff_files(value_or_empty(p.diff))
+            a.info.agents[i].changes = move changes
+            a.info.agents_version += 1
+        }
+        // Its old size is gone, and the next reply brings the new one.
+        "thread/compacted" => { a.info.agents[i].usage.context = .None; a.info.agents_version += 1 }
+        "thread/settings/updated" => {
+            agent_settings(mut a.info.agents[i],(std.json.Value.parse(line) ?? .Null).get("params") ?? .Null)
+            a.info.agents_version += 1
+        }
+        "error" => {
+            if p.error is .Some(problem) { a.info.agents[i].activity = problem.message.clone(); a.info.agents_version += 1 }
+        }
+        "item/fileChange/patchUpdated" =>
+            keep_patch(mut a,p.threadId,session.Patch { turn:value_or_empty(p.turnId),id:value_or_empty(p.itemId),text:patch_text(p.changes ?? []) })
+        _ => return false
+    }
+    true
+}
+priv fn agent_worked(mut a: session.App,i: u64,p: Params,started: bool,line: str) {
+    let item = p.item ?? { return }
+    a.info.agents[i].live = true
+    let kind = item.r#type
+    // An agent's own delegation is a branch of the same tree.
+    if kind == "collabAgentToolCall" { agent_item(mut a,item,0) }
+    if kind == "subAgentActivity" { agent_item(mut a,item,0,p.threadId); return }
+    let row = a.info.agents[i].clone()
+    let label = item_label(item,started)
+    if !started { agent_finished_item(mut row,item,label,value_or_empty(p.turnId)) }
+    else if kind != "userMessage" && !label.is_empty() { row.action = move label; row.action_id = item.id.clone() }
+    a.info.agents[i] = move row
+    a.info.agents_version += 1
+    if a.info.selected == p.threadId {
+        let packet = std.json.Value.parse(line) ?? .Null
+        live_transcript(mut a,packet.get("params") ?? .Null,!started)
+    }
+    if started && kind == "fileChange" { keep_patch(mut a,p.threadId,session.Patch { turn:value_or_empty(p.turnId),id:item.id.clone(),text:patch_text(item.changes ?? []) }) }
+}
+priv fn agent_finished_item(mut row: session.Agent,item: Item,label: str,turn: str) {
+    let kind = item.r#type
+    if kind == "agentMessage" && item.text is .Some(text) && !text.trim().is_empty() {
+        row.activity = text.clone()
+        row.result = text.clone()
+    } else if kind == "reasoning" { row.action = label.clone(); row.action_id = "" }
+    else if kind != "userMessage" {
+        let failed = (item.status ?? "") == "failed" || (item.status ?? "") == "declined"
+        remember(mut row,if failed { "Failed: $label" } else { label.clone() })
+        row.calls += 1
+        if kind == "fileChange" && !failed && item.changes is .Some(changes) {
+            for change in changes { if !row.files.contains(change.path) { row.files.push(change.path.clone()) } }
+        }
+        drop_patch(mut row,turn,item.id)
+    }
+    if row.action_id == item.id { row.action = "Thinking"; row.action_id = "" }
+}
+
+priv fn agent_settings(mut row: session.Agent,params: std.json.Value) {
+    let settings = params.get("threadSettings") ?? .Null
+    if !settings.is_object() { return }
+    keep(mut row.model,field(settings,"model"))
+    keep(mut row.folder,field(settings,"cwd"))
+    row.effort = field(settings,"effort")
+    let guard = protection(settings)
+    guard.sandbox = (settings.get("sandboxPolicy") ?? .Null).encode()
+    row.guard = move guard
+}
+
+// Consecutive delegations share one entry so the conversation shows a team,
+// not a list of tool calls.
+priv fn agent_group(mut a: session.App,id: str) {
+    let k = a.entries.len()
+    while k > a.turn_start {
+        k -= 1
+        let e = a.entries[k]
+        if e.role == .Agents && e.turn == a.turn_id {
+            if !e.agents.contains(id) { a.entries[k].agents.push(id.clone()) }
+            return
+        }
+        if e.role != .Tool && e.role != .Reasoning && e.role != .Progress { break }
+    }
+    // Item replays must not add the same agent again later in a turn.
+    for e in a.entries { if e.role == .Agents && e.turn == a.turn_id && e.agents.contains(id) { return } }
+    let entry = session.Entry { role:.Agents,turn:a.turn_id.clone(),id:"agents/${a.entries.len()}",status:.Completed,started:a.now_ms }
+    entry.agents.push(id.clone())
+    a.entries.push(move entry)
+}
+
+pub fn stop_agent(mut a: session.App,id: str) {
+    let i = session.agent_index(a,id)
+    if session.agent_depth(a,i) == 0 || a.info.agents[i].turn.is_empty() || session.agent_finished(a.info.agents[i]) {
+        a.hint = "Agent is not running"
+        return
+    }
+    let params = "{\"threadId\":${std.json.encode(id)},\"turnId\":${std.json.encode(a.info.agents[i].turn)}}"
+    request(mut a,"turn/interrupt",params,"agent/$id")
+    a.hint = "Stopping ${session.agent_label(a.info.agents[i])}…"
+}
+
+// Codex rejects client messages to newer subagents. Callers draft a request
+// to the main conversation when this returns false.
+pub fn message_agent(mut a: session.App,id: str,text: str) -> bool {
+    let i = session.agent_index(a,id)
+    if session.agent_depth(a,i) == 0 || !a.info.agents[i].direct || text.trim().is_empty() { return false }
+    let input = "\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]"
+    let row = a.info.agents[i]
+    let steer = row.state == .Running && !row.turn.is_empty()
+    let turn = if steer { "\"expectedTurnId\":${std.json.encode(row.turn)}," } else { "" }
+    call(mut a,session.Call { id:"",method:if steer { "turn/steer" } else { "turn/start" },context:"agent/$id",text:text.clone() },
+        "{\"threadId\":${std.json.encode(id)},$turn$input}")
+    a.hint = "Sent to ${session.agent_label(a.info.agents[i])}"
+    true
+}
+
+// Agents found by asking Codex have no message that started them here. Put
+// them under the latest tree, so every agent has a row.
+pub fn list_agents(mut a: session.App) -> bool {
+    let missing: Vec<str> = []
+    for i in 0..a.info.agents.len() {
+        let row = a.info.agents[i]
+        if row.parent != a.thread_id || session.agent_depth(a,i) == 0 { continue }
+        let shown = for e in a.entries { if e.role == .Agents && e.agents.contains(row.id) { break true } } else { false }
+        if !shown { missing.push(row.id.clone()) }
+    }
+    if missing.is_empty() { return false }
+    let at = a.entries.len()
+    for i in 0..a.entries.len() { if a.entries[i].role == .Agents { at = i } }
+    if at == a.entries.len() {
+        a.entries.push(session.Entry { role:.Agents,id:"agents/${a.entries.len()}",status:.Completed,started:a.now_ms })
+    }
+    for id in missing { a.entries[at].agents.push(id.clone()) }
+    a.info.agents_version += 1
+    a.version += 1
+    true
+}

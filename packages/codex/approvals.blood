@@ -1,0 +1,356 @@
+namespace engine
+
+pub const TASK_APPROVALS: str = "This task only"
+pub const PERMISSIONS: str = "Permissions"
+pub const REVIEW_ON: str = "Approve for me is on"
+
+// Inherit the app-server's actual reviewer until the user chooses a preset.
+pub fn reviewer_menu(mut a: session.App,menu: str) {
+    if !a.ready || a.demo { a.hint = "Requires a live connection"; return }
+    if !a.reviewers.menu.is_empty() || a.reviewers.updating { return }
+    a.reviewers.menu = menu.clone()
+    a.reviewers.request = if menu == TASK_APPROVALS && !a.requests.is_empty() { a.requests[0].id.clone() } else { "" }
+    a.reviewers.auto_issue = "Automatic review unavailable"
+    a.reviewers.manual_issue = ""
+    let params = "{\"threadId\":${std.json.encode(a.thread_id)},\"names\":[\"guardian_approval\"]}"
+    request(mut a,"experimentalFeature/list",params,"reviewers")
+    a.hint = "Checking permissions…"
+}
+
+priv fn permits(obj: std.json.Value,key: str,value: str) -> bool {
+    let list = obj.get(key) ?? .Null
+    if list.is_null() { return true }
+    for i in 0..list.len() {
+        let item = list.at(i) ?? .Null
+        if (item.as_str() ?? "") == value { return true }
+    }
+    false
+}
+
+// Who answers the task that asks. You do, until Codex is known to.
+priv fn reviewing_now(a: session.App) -> str {
+    let now = if a.reviewers.turn_reviewer.is_empty() { a.guard.reviewer.clone() } else { a.reviewers.turn_reviewer.clone() }
+    if !a.requests.is_empty() && !a.requests[0].thread.is_empty() {
+        let i = session.agent_index(a,a.requests[0].thread)
+        if i < a.info.agents.len() && !a.info.agents[i].reviewer.is_empty() { now = a.info.agents[i].reviewer.clone() }
+    }
+    if now == "auto_review" { now } else { "user" }
+}
+
+priv fn has_permission(a: session.App,profile: str) -> bool { if a.permission.is_empty() { session.uses_profile(a.guard,profile) } else { a.permission == profile } }
+priv fn has_policy(a: session.App,policy: str) -> bool { if a.policy.is_empty() { session.asks_policy(a.guard) == policy } else { a.policy == policy } }
+
+priv fn reviewer_option(mut a: session.App,automatic: bool,task_only: bool) {
+    let label = if automatic { "Approve for me" } else { "Ask for approval" }
+    let value = if automatic { "auto_review" } else { "user" }
+    // A preset sets what Codex can change and when it asks, too.
+    let current = if task_only { reviewing_now(a) == value }
+        else { a.guard.reviewer == value && has_permission(a,":workspace") && has_policy(a,"on-request") }
+    let issue = if automatic { a.reviewers.auto_issue.clone() } else { a.reviewers.manual_issue.clone() }
+    let description = if !issue.is_empty() { issue.clone() }
+        else if automatic { "Codex answers for you" } else { "You answer each request" }
+    option(mut a,label,description,"reviewer/$value",current)
+}
+
+// Whether one row of a list has this name and a yes under `flag`.
+priv fn granted(data: std.json.Value,key: str,name: str,flag: str) -> bool {
+    for i in 0..data.len() {
+        let row = data.at(i) ?? .Null
+        if field(row,key) == name && ((row.get(flag) ?? .Null).as_bool() ?? false) { return true }
+    }
+    false
+}
+priv fn reviewer_rules(mut a: session.App,result: std.json.Value,task_only: bool) {
+    let rules = result.get("requirements") ?? .Null
+    let policy = result.is_object() && (task_only || permits(rules,"allowedApprovalPolicies","on-request"))
+    let auto = rules.get("autoReview") ?? .Null
+    let models = auto.get("requiredOnModels") ?? .Null
+    let required = !models.is_null() && permits(auto,"requiredOnModels",a.model)
+    if !policy || !permits(rules,"allowedApprovalsReviewers","auto_review") { a.reviewers.auto_issue = "Restricted by Codex policy" }
+    if !policy || required || !permits(rules,"allowedApprovalsReviewers","user") { a.reviewers.manual_issue = "Restricted by Codex policy" }
+}
+priv fn access_options(mut a: session.App,data: std.json.Value) {
+    for i in 0..data.len() {
+        let row = data.at(i) ?? .Null
+        let allowed = row.get("allowed") ?? .Null
+        let id = field(row,"id")
+        if !(allowed.as_bool() ?? false) { continue }
+        let about = field(row,"description")
+        if about.is_empty() { about = session.access_about(id) }
+        let current = has_permission(a,id)
+        let name = session.access_name(id)
+        option(mut a,name,about,"profile/$id",current)
+    }
+    for policy in ["on-request","untrusted","never","inherit"] {
+        if policy == "inherit" && a.policy.is_empty() { continue }
+        let current = has_policy(a,policy)
+        let name = session.asks_name(policy)
+        option(mut a,name,session.asks_about(policy),"policy/$policy",current)
+    }
+}
+priv fn reviewer_response(mut a: session.App,method: str,result: std.json.Value) {
+    let data = result.get("data") ?? .Null
+    let task_only = a.reviewers.menu == TASK_APPROVALS
+    if method == "experimentalFeature/list" {
+        if granted(data,"name","guardian_approval","enabled") { a.reviewers.auto_issue = "" }
+        request(mut a,"configRequirements/read","null","reviewers")
+        return
+    }
+    if method == "configRequirements/read" {
+        reviewer_rules(mut a,result,task_only)
+        if !task_only {
+            request(mut a,"permissionProfile/list","{\"cwd\":${std.json.encode(a.project)}}","reviewers")
+            return
+        }
+    }
+    let menu = a.reviewers.menu.clone()
+    a.reviewers.menu = ""
+    if task_only {
+        if a.requests.is_empty() || a.requests[0].id != a.reviewers.request { return }
+    } else if !granted(data,"id",":workspace","allowed") {
+        a.reviewers.manual_issue = "Workspace write unavailable"
+        a.reviewers.auto_issue = "Workspace write unavailable"
+    }
+    a.options.clear()
+    reviewer_option(mut a,true,task_only)
+    reviewer_option(mut a,false,task_only)
+    if !task_only { access_options(mut a,data) }
+    a.hint = ""
+    publish_list(mut a,menu)
+}
+
+pub fn set_reviewer(mut a: session.App,value: str,task_only: bool = false) {
+    if a.reviewers.updating || !a.ready || a.demo || (value != "auto_review" && value != "user") { return }
+    let why = if value == "auto_review" { a.reviewers.auto_issue.clone() } else { a.reviewers.manual_issue.clone() }
+    if !why.is_empty() {
+        a.hint = why.clone()
+        if !task_only { access_kept(mut a) }
+        return
+    }
+    if task_only {
+        if a.stopping || a.side.serial != 0 || a.requests.is_empty() || a.requests[0].id != a.reviewers.request { return }
+        let agent = !a.requests[0].thread.is_empty()
+        // An agent can outlive the turn that started it.
+        if agent && !a.busy { switch_agents(mut a,value); return }
+        if !a.busy { return }
+        let turn = if agent { a.turn_id.clone() } else { a.requests[0].approval_turn.clone() }
+        if turn.is_empty() || !current_turn(a,turn) { a.hint = "Task unavailable"; return }
+        // A running turn accepts a reviewer alone. Never change its sandbox
+        // or fall back to a persistent preset if this update is rejected.
+        a.reviewers.updating = true
+        // The agent has to hear of it even if this turn ends before the reply.
+        let context = if agent { "${session.FOR_AGENTS}$value/$turn" } else { value.clone() }
+        let at = Running { thread:a.thread_id.clone(),turn }
+        switch_turn(mut a,at,value,context)
+        return
+    }
+    forget_access(mut a)
+    a.reviewers.updating = true
+    let params = "{\"threadId\":${std.json.encode(a.thread_id)},\"permissions\":\":workspace\",\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"$value\"}"
+    request(mut a,"thread/settings/update",params,value)
+}
+
+priv struct Running { thread: str, turn: str }
+priv fn switch_turn(mut a: session.App,at: Running,value: str,context: str) {
+    request(mut a,"turn/settings/update","{\"threadId\":${std.json.encode(at.thread)},\"turnId\":${std.json.encode(at.turn)},\"approvalsReviewer\":\"$value\"}",context)
+}
+priv fn switch_agent(mut a: session.App,i: u64,value: str) {
+    let id = a.info.agents[i].id.clone()
+    let turn = a.info.agents[i].turn.clone()
+    if turn.is_empty() { return }
+    switch_turn(mut a,Running { thread:id.clone(),turn:turn.clone() },value,"agent-reviewer/$value/$turn\t$id")
+}
+// A late choice belongs to the task it was made in. Leave out agents that
+// started after it, and those that have begun another turn since.
+priv fn switch_left(mut a: session.App,value: str,left: str) {
+    a.reviewers.late = true
+    let now = session.running_agents(a).split("\n")
+    for line in left.split("\n") {
+        if line.is_empty() || !now.contains(line) { continue }
+        let tab = line.find("\t") ?? { continue }
+        let i = session.agent_index(a,line[0..tab])
+        switch_agent(mut a,i,value)
+    }
+}
+priv fn switch_agents(mut a: session.App,value: str) {
+    a.reviewers.late = true
+    for i in 0..a.info.agents.len() {
+        if a.info.agents[i].live && session.agent_depth(a,i) > 0 { switch_agent(mut a,i,value) }
+    }
+}
+// Who should review an agent that starts now. Empty when Codex already knows.
+pub fn agent_reviewer(a: session.App) -> str {
+    if !a.reviewers.late { "" } else if !a.reviewers.turn_reviewer.is_empty() { a.reviewers.turn_reviewer.clone() } else { a.guard.reviewer.clone() }
+}
+priv fn agent_reviewer_updated(mut a: session.App,context: str,result: std.json.Value,error: std.json.Value) {
+    let rest = context["agent-reviewer/".len()..].clone()
+    let slash = rest.find("/") ?? { return }
+    let tab = rest.find("\t") ?? { return }
+    let i = session.agent_index(a,rest[tab+1..])
+    // This says nothing about a turn the agent has started since.
+    if i >= a.info.agents.len() || a.info.agents[i].turn != rest[slash+1..tab] { return }
+    let value = rest[0..slash].clone()
+    if error.is_null() {
+        if field(result,"status") == "applied" { a.info.agents[i].reviewer = value.clone(); a.info.agents[i].refused = "" }
+        return
+    }
+    a.info.agents[i].refused = value.clone()
+    if !a.info.agents[i].live { return }
+    let n = 0u64
+    for row in a.info.agents { if row.live && row.refused == value { n += 1 } }
+    let who = if n == 1 { "1 running agent" } else { "$n running agents" }
+    // Never approve on Codex's behalf. Say who still does what instead.
+    a.hint = if value == "auto_review" { "$who can’t switch and will still ask you" } else { "$who can’t switch and won’t ask you" }
+}
+
+// A preset covers the running task too, or it would seem to do nothing.
+priv fn switch_task(mut a: session.App,value: str) {
+    a.reviewers.updating = true
+    a.reviewers.wanted = ""
+    let at = Running { thread:a.thread_id.clone(),turn:a.turn_id.clone() }
+    switch_turn(mut a,at,value,"preset/$value")
+}
+
+priv fn turn_reviewer_updated(mut a: session.App,context: str,result: std.json.Value,error: std.json.Value) {
+    let status = field(result,"status")
+    let preset = context.starts_with("preset/")
+    let value = if preset { context[7..].clone() } else { context.clone() }
+    if context.starts_with(session.FOR_AGENTS) {
+        let rest = context[session.FOR_AGENTS.len()..].clone()
+        let slash = rest.find("/") ?? { return }
+        value = rest[0..slash].clone()
+        let end = rest.find("\n") ?? rest.len()
+        if rest[slash+1..end] != a.turn_id {
+            if error.is_null() { switch_left(mut a,value,rest[end..]) }
+            return
+        }
+        if status == "targetUnavailable" {
+            a.reviewers.updating = false
+            switch_agents(mut a,value)
+            return
+        }
+    }
+    settle_reviewer(mut a,value,preset,status,error)
+}
+priv fn settle_reviewer(mut a: session.App,value: str,preset: bool,status: str,error: std.json.Value) {
+    a.reviewers.updating = false
+    let applied = error.is_null() && status == "applied"
+    if applied {
+        if a.hint == "Updating approvals…" || preset { a.hint = "" }
+        a.reviewers.turn_reviewer = value.clone()
+        // An open request explains the change itself.
+        if preset && a.requests.is_empty() { a.hint = if value == "auto_review" { REVIEW_ON } else { "Ask for approval is on" } }
+    }
+    if applied || preset { switch_agents(mut a,value) }
+    if applied || preset && status == "targetUnavailable" { return }
+    if preset { a.hint = if value == "auto_review" { "This task still asks you. Approve for me from next turn" } else { "Ask for approval from next turn" }; return }
+    a.hint = field(error,"message")
+    if a.hint.is_empty() {
+        a.hint = if status == "targetUnavailable" { "Task no longer active" } else { "Reviewer change unconfirmed" }
+    }
+}
+
+// Codex reports all settings of the thread when one changes, whoever changed
+// it. Follow them, as stock Codex does, but keep a choice made here that has
+// yet to be sent. The next turn sends what this leaves.
+priv fn apply_settings(mut a: session.App,settings: std.json.Value) {
+    a.begun.changed = true
+    let mine = session.unsent(a)
+    let model = field(settings,"model")
+    if !model.is_empty() && !mine.model { a.model = move model }
+    let provider = field(settings,"modelProvider")
+    if !provider.is_empty() && provider != a.provider { a.close_model_picker = true; a.provider = move provider }
+    if settings.get_view("effort") is .Some(_) && !mine.effort { a.effort = field(settings,"effort") }
+    if settings.get_view("serviceTier") is .Some(_) {
+        a.tier = field(settings,"serviceTier")
+        drop_tier(mut a)
+    }
+    follow_folder(mut a,settings)
+    follow_mode(mut a,field(settings.get("collaborationMode") ?? .Null,"mode"))
+    let actual = protection(settings)
+    if actual.reviewer.is_empty() { return }
+    actual.roots = a.guard.roots.clone()
+    let sandbox = settings.get("sandboxPolicy") ?? .Null
+    actual.sandbox = sandbox.encode()
+    if actual.reviewer != a.reviewers.selected { a.reviewers.selected = "" }
+    if !mine.permission { a.permission = "" }
+    if !mine.policy { a.policy = "" }
+    let changed = actual.profile != a.guard.profile || actual.policy != a.guard.policy || actual.reviewer != a.guard.reviewer || actual.sandbox != a.guard.sandbox
+    a.guard = move actual
+    drop_changed(mut a)
+    // Its check marks would describe access that is gone.
+    if changed && a.listing.name == PERMISSIONS && a.listing.id.is_empty() { retry_listing(mut a) }
+}
+
+priv fn follow_folder(mut a: session.App,settings: std.json.Value) {
+    let cwd = field(settings,"cwd")
+    if !cwd.is_empty() && cwd != a.project {
+        // Only the entry for the folder itself moves along.
+        let old = std.json.Value.parse(a.guard.roots) ?? .Null
+        let roots: Vec<str> = [cwd.clone()]
+        let listed = false
+        for i in 0..old.len() {
+            let root = (old.at(i) ?? .Null).as_str() ?? ""
+            if root == a.project { listed = true } else if !roots.contains(root) { roots.push(root.clone()) }
+        }
+        if listed { a.guard.roots = std.json.encode(roots) }
+        a.project = move cwd
+        a.skills.clear()
+        forget_mentions(mut a)
+        a.info.recent_loaded = false
+        folder_changed(mut a)
+    }
+    // Codex names the roots only where it has environments. A remote one
+    // says nothing about this machine.
+    let places = settings.get("environments") ?? .Null
+    if !places.is_array() { return }
+    let roots = "[]"
+    for i in 0..places.len() {
+        let place = places.at(i) ?? .Null
+        if field(place,"environmentId") == "local" { roots = (place.get("runtimeWorkspaceRoots") ?? .Null).encode() }
+        else if places.len() == 1 { return }
+    }
+    a.guard.roots = move roots
+}
+
+// The composer's mode is a choice for the next message as soon as it differs
+// from the thread's. Otherwise it follows. Our own turn is reported as well.
+priv fn follow_mode(mut a: session.App,mode: str) {
+    if mode.is_empty() || a.side.serial != 0 { return }
+    let plan = mode == "plan"
+    if !a.start_id.is_empty() && !a.reviewing && plan == (a.kind == .Plan) { a.plan_known = plan }
+    let chosen = a.planning != a.plan_known
+    a.plan_known = plan
+    if chosen || a.planning == plan { return }
+    a.planning = plan
+    a.book.planning = plan
+    a.dirty = true
+}
+
+priv fn reviewer_updated(mut a: session.App,value: str,result: std.json.Value,error: std.json.Value) {
+    a.reviewers.updating = false
+    if !result.is_object() || !error.is_null() {
+        a.hint = field(error,"message")
+        if a.hint.is_empty() { a.hint = "Could not change approvals" }
+        access_kept(mut a)
+        return
+    }
+    let before = if a.permission.is_empty() { session.access_profile(a.guard) } else { a.permission.clone() }
+    a.permission = ""
+    a.policy = ""
+    a.unsent.permission = false
+    a.unsent.policy = false
+    a.picks.permission = ":workspace"
+    a.picks.policy = "on-request"
+    if a.guard.profile != ":workspace" { a.guard.sandbox = "" }
+    a.guard.profile = ":workspace"
+    a.guard.policy = "\"on-request\""
+    a.guard.reviewer = value.clone()
+    a.reviewers.selected = value.clone()
+    a.begun.changed = true
+    a.hint = if value == "auto_review" { "Approve for me from next turn" } else { "Ask for approval from next turn" }
+    if before == ":read-only" { a.hint.push(". Codex can now change this folder") }
+    if a.busy && !a.stopping {
+        if a.turn_id.is_empty() { a.reviewers.wanted = value.clone() } else { switch_task(mut a,value) }
+    } else if !a.info.agents.is_empty() { switch_agents(mut a,value) }
+}

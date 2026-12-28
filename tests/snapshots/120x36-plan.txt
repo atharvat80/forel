@@ -1,0 +1,36 @@
+
+  ‹ Back  Proposal 1                                                                                            1 / 12
+
+      ›   Resume interrupted streams
+
+          1. Keep the last acknowledged event ID on each connection.
+          2. Send Last-Event-ID on retry and ignore duplicates before publishing.
+          3. Exercise a reconnect halfway through a UTF-8 scalar.
+          4. Verify a fresh session never inherits the previous cursor.
+
+          Acceptance
+
+          ✓ Reproduce the dropped event
+          □ Compare output byte for byte
+          □ Run the integration suite
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  e Edit   v Versions     c Add comment   f Comments                                                       a Implement
+  Code   ▷ Replay   OpenAI gpt-5.4 high   10% context   14.7k tokens
+

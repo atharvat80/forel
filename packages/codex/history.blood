@@ -1,0 +1,341 @@
+namespace engine
+
+// Codex sends a conversation as one reply, which is the fastest way to open it.
+// A reply can be larger than a message may be, for example when it holds many
+// screenshots. The reader then drops it and puts an error with this code in its
+// place, and the same history is read again in pages.
+priv const OVERSIZED: i64 = -32099
+priv const PAGE: u64 = 100
+
+priv fn between(text: str,start: str,stop: str) -> str {
+    let at = text.find(start) ?? { return "" }
+    let rest = text[at+start.len()..].clone()
+    let end = rest.find(stop) ?? { return "" }
+    rest[..end].clone()
+}
+
+// Only the start of the message is needed. Codex writes the ID first.
+priv fn oversized(message: std.bytes.Bytes,start: u64) -> str {
+    let head = ""
+    // The cut can fall inside a character.
+    for back in 0u64..4 {
+        head = message.to_str_range(start,start+256-back) ?? ""
+        if !head.is_empty() { break }
+    }
+    if !head.starts_with("{\"id\":") { return "" }
+    let id = between(head,"{\"id\":",",")
+    if id.is_empty() { return "" }
+    let thread = std.json.encode(between(head,"\"thread\":{\"id\":\"","\""))
+    "{\"id\":$id,\"error\":{\"code\":$OVERSIZED,\"message\":\"The reply from Codex exceeds 32 MiB\",\"data\":{\"thread\":$thread}}}"
+}
+priv fn too_large(err: std.json.Value) -> bool { ((err.get("code") ?? .Null).as_i64() ?? 0) == OVERSIZED }
+
+// The thread to read in pages, or nothing if the reply failed for another reason.
+priv fn dropped_thread(err: std.json.Value) -> str {
+    if too_large(err) { field(err.get("data") ?? .Null,"thread") } else { "" }
+}
+
+priv fn page_history(mut a: session.App,context: str,thread: str) {
+    a.pages = session.Pages { context:context.clone(),thread:thread.clone(),limit:PAGE,bootstrap:!context.starts_with("reload/") }
+    a.ready = false
+    a.seek.unknown = false
+    resume_pages(mut a)
+}
+
+priv fn history_request(mut a: session.App,method: str,params: str) {
+    ask(mut a,method,params,"pages")
+    a.pages.request = a.rpc[a.rpc.len()-1].id.clone()
+}
+priv fn resume_pages(mut a: session.App) {
+    a.pages.before_resume = a.pages.live.len()
+    let params = "{\"threadId\":${std.json.encode(a.pages.thread)},\"excludeTurns\":true"
+    if a.pages.bootstrap { params.push(",\"initialTurnsPage\":{\"limit\":10,\"sortDirection\":\"desc\",\"itemsView\":\"summary\"}") }
+    params.push("}")
+    history_request(mut a,"thread/resume",params)
+}
+priv fn next_page(mut a: session.App,method: str,cursor: str) {
+    let params = "{\"threadId\":${std.json.encode(a.pages.thread)},\"limit\":${a.pages.limit},\"sortDirection\":\"asc\""
+    if method == "thread/turns/list" { params.push(if a.pages.full { ",\"itemsView\":\"full\"" } else { ",\"itemsView\":\"notLoaded\"" }) }
+    if !cursor.is_empty() { params.push(",\"cursor\":${std.json.encode(cursor)}") }
+    params.push("}")
+    a.pages.cursor = cursor.clone()
+    history_request(mut a,method,params)
+}
+
+// Preview only the latest plain messages. Summary items never enter the
+// authoritative transcript, activate links, restore questions or load images.
+priv fn recent_preview(data: std.json.Value) -> Vec<session.Entry> {
+    let out: Vec<session.Entry> = []
+    for i in 0..data.len() {
+        if i >= 10 || out.len() >= 30 { break }
+        let turn = data.at_view(i) ?? { continue }
+        let items = turn.get_view("items") ?? { continue }
+        let j = items.len()
+        while j > 0 && out.len() < 30 {
+            j -= 1
+            let item = items.at_view(j) ?? { continue }
+            let kind = field(item,"type")
+            if kind != "agentMessage" && kind != "userMessage" { continue }
+            let user = kind == "userMessage"
+            let text = if user { message_text(item.get("content") ?? .Null) } else { field(item,"text") }
+            if text.is_empty() || user && saved_answer(text) is .Some(_) { continue }
+            let short = if text.len() > 2048 { "${head(text,2048)}…" } else { text.clone() }
+            out.push(session.Entry { role:if user { .User } else { .Assistant },turn:field(turn,"id"),id:field(item,"id"),text:move short })
+        }
+    }
+    out.reverse()
+    out
+}
+
+// A live notification can arrive before any entries exist. Delay replay
+// until the current turn is known. A newer persisted item supersedes older
+// buffered deltas. Changes to turn order require another authoritative read.
+priv fn recovering_event(mut a: session.App,target: Destination,line: str) -> Option<bool> {
+    if a.pages.thread.is_empty() || target.thread != a.pages.thread { return .None }
+    let method = target.method
+    if target.id.is_empty() {
+        if method == "thread/tokenUsage/updated" { a.pages.usage = line.clone(); return .Some(false) }
+        if method == "thread/closed" || method == "thread/archived" || method == "thread/deleted" {
+            page_error(mut a,"Conversation became unavailable during recovery")
+            return .Some(true)
+        }
+        if method == "turn/started" || method == "turn/completed" || method == "thread/reverted" {
+            a.pages.changed = true
+            return .Some(false)
+        }
+        if !method.starts_with("item/") && !method.starts_with("turn/") && method != "serverRequest/resolved" &&
+            method != "thread/status/changed" && method != "thread/name/updated" && method != "thread/settings/updated" { return .None }
+        if a.pages.full && method.starts_with("item/") { a.pages.changed = true }
+    }
+    if a.pages.live.len() >= 2048 || a.pages.live_bytes+line.len() > 8_388_608 {
+        if !target.id.is_empty() { unsupported(mut a,target.id,method) }
+        page_error(mut a,"Too much live activity during recovery. Reopen the thread.")
+        return .Some(true)
+    }
+    a.pages.live.push(line.clone())
+    a.pages.live_bytes += line.len()
+    .Some(false)
+}
+
+priv fn page_error(mut a: session.App,why: str) {
+    let pages = std.mem.take(mut a.pages)
+    for line in pages.live {
+        let target = destination(line)
+        if !target.id.is_empty() { unsupported(mut a,target.id,target.method) }
+    }
+    if pages.context.starts_with("reload/") { reloaded(mut a,pages.context[7..].clone(),.Null,why); return }
+    not_opened(mut a,if why.is_empty() { "Codex sent incomplete history" } else { why.clone() })
+}
+priv fn item_pages(mut a: session.App) {
+    a.pages.full = false
+    a.pages.limit = PAGE
+    a.pages.staged = session.Recovered {}
+    a.pages.followed.clear()
+    next_page(mut a,"thread/items/list","")
+}
+priv fn resumed_pages(mut a: session.App,result: std.json.Value,err: std.json.Value) {
+    let thread = result.get("thread") ?? .Null
+    if !err.is_null() || !thread.is_object() {
+        let code = (err.get("code") ?? .Null).as_i64() ?? 0
+        if a.pages.bootstrap && (too_large(err) || code == -32602 || code == -32600 || field(err,"message").contains("initialTurnsPage")) {
+            a.pages.bootstrap = false
+            resume_pages(mut a)
+        } else { page_error(mut a,field(err,"message")) }
+        return
+    }
+    if field(thread,"id") != a.pages.thread || !a.pages.context.starts_with("reload/") && opened_other(a,thread) {
+        page_error(mut a,"Codex opened another session")
+        return
+    }
+    let recent = (result.get("initialTurnsPage") ?? .Null).get("data") ?? .Null
+    if a.pages.bootstrap && recent.is_array() { a.pages.preview = recent_preview(recent) }
+    a.pages.reply = with_member(result,"initialTurnsPage",.Null)
+    let idle = field(thread.get("status") ?? .Null,"type") == "idle"
+    // Paginated stores hydrate full pages with a separate storage query
+    // per turn. Use bulk item reads there and on unknown server versions.
+    if a.pages.bootstrap && recent.is_array() && idle && field(thread,"historyMode") == "legacy" {
+        a.pages.full = true
+        next_page(mut a,"thread/turns/list","")
+    } else { item_pages(mut a) }
+}
+priv fn paged(mut a: session.App,method: str,result: std.json.Value,err: std.json.Value) {
+    if method == "thread/resume" { resumed_pages(mut a,result,err); return }
+    let data = result.get("data") ?? .Null
+    if !err.is_null() || !data.is_array() {
+        if too_large(err) && a.pages.limit > 1 {
+            a.pages.limit = a.pages.limit/10
+            let again = a.pages.cursor.clone()
+            next_page(mut a,method,again)
+        } else if a.pages.full && !err.is_null() { item_pages(mut a) }
+        else { page_error(mut a,field(err,"message")) }
+        return
+    }
+    let next = result.get("nextCursor") ?? .Null
+    let cursor = field(result,"nextCursor")
+    if !next.is_null() && (cursor.is_empty() || a.pages.followed.contains(cursor)) {
+        page_error(mut a,"Codex returned an invalid history cursor")
+        return
+    }
+    if method == "thread/items/list" {
+        for i in 0..data.len() {
+            let entry = data.at_view(i) ?? { continue }
+            let turn = field(entry,"turnId")
+            let item = entry.get("item") ?? .Null
+            if turn.is_empty() || !item.is_object() { page_error(mut a,"Invalid history item"); return }
+            if !a.pages.live.is_empty() {
+                let key = "${turn.len()}:$turn${field(item,"id")}"
+                let _ = a.pages.covered.put(key,a.pages.live.len())
+            }
+            a.pages.items.push_entry(turn,move item)
+        }
+        if a.pages.limit == 1 { a.pages.limit = 10 }
+        if !cursor.is_empty() { follow(mut a,method,cursor); return }
+        a.pages.limit = PAGE
+        a.pages.followed.clear()
+        next_page(mut a,"thread/turns/list","")
+        return
+    }
+    if !stage_turns(mut a,data) { return }
+    if !cursor.is_empty() { follow(mut a,method,cursor) } else { finish_pages(mut a) }
+}
+
+priv fn follow(mut a: session.App,method: str,cursor: str) {
+    let _ = a.pages.followed.put(cursor.clone(),true)
+    next_page(mut a,method,cursor)
+}
+
+priv fn json_list(move list: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for v in move list { items.push(move v) }
+    .List { items:move items }
+}
+// The object with this member in place of the one it had.
+priv fn with_member(object: std.json.Value,name: str,move value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if object is .Object { keys,values } {
+        for i in 0..keys.len() { if keys[i] != name { out.push(keys[i],values[i]) } }
+    }
+    out.keys.push(name.clone())
+    out.values.push(move value)
+    out.finish()
+}
+
+// Reuse the ordinary item handlers in isolation. Only restoration state
+// crosses page boundaries. The visible thread, requests and draft stay put.
+priv fn stage_turns(mut a: session.App,data: std.json.Value) -> bool {
+    let stage = std.mem.replace(mut a.pages.staged,session.Recovered {})
+    if stage.batch.is_empty() { stage.batch = a.pages.request.clone() }
+    let work = session.App { thread_id:a.pages.thread.clone(),entries:std.mem.take(mut stage.entries),
+        catch_up:stage.counts.clone(),blobs:std.mem.replace(mut stage.blobs,session.Blobs {}),live_shells:std.mem.take(mut stage.shells),turn_start:stage.start }
+    work.blobs.store = a.blobs.store
+    if work.blobs.count < a.blobs.count { work.blobs.count = a.blobs.count }
+    work.info.agents = std.mem.take(mut stage.agents)
+    work.info.unnamed = std.mem.take(mut stage.unnamed)
+    work.info.agents_version = stage.agents_version
+    for i in 0..data.len() {
+        let turn = data.at_view(i) ?? { continue }
+        let id = field(turn,"id")
+        if id.is_empty() || stage.ids.contains(id) { page_error(mut a,"Invalid or repeated history turn"); return false }
+        let _ = stage.ids.put(id.clone(),true)
+        let items: std.json.Value = .Null
+        if a.pages.full {
+            items = turn.get("items") ?? .Null
+            if !items.is_array() || field(turn,"itemsView") != "full" || field(turn,"status") == "inProgress" {
+                item_pages(mut a)
+                return false
+            }
+        } else { items = json_list(a.pages.items.take_or_default(id)) }
+        for j in 0..items.len() {
+            let item = items.at_view(j) ?? { continue }
+            if field(item,"type") == "userMessage" {
+                let client = field(item,"clientId")
+                if !client.is_empty() { stage.clients.push(move client) }
+            }
+        }
+        restore_turn(mut work,with_member(turn,"items",move items))
+        if i+1 == data.len() { stage.last = with_member(turn,"items",.Null) }
+    }
+    stage.start = work.turn_start
+    stage.entries = std.mem.take(mut work.entries)
+    stage.blobs = std.mem.replace(mut work.blobs,session.Blobs {})
+    stage.counts = std.mem.replace(mut work.catch_up,session.CatchUp {})
+    stage.agents = std.mem.take(mut work.info.agents)
+    stage.unnamed = std.mem.take(mut work.info.unnamed)
+    stage.agents_version = work.info.agents_version
+    stage.shells = std.mem.take(mut work.live_shells)
+    a.pages.staged = move stage
+    true
+}
+
+priv fn install_history(mut a: session.App) {
+    a.recovered_batch = a.pages.staged.batch.clone()
+    let clients = std.mem.take(mut a.pages.staged.clients)
+    for id in clients { let _ = message_read(mut a,id) }
+    a.entries = std.mem.take(mut a.pages.staged.entries)
+    a.blobs = std.mem.replace(mut a.pages.staged.blobs,session.Blobs {})
+    a.live_shells = std.mem.take(mut a.pages.staged.shells)
+    a.info.agents = std.mem.take(mut a.pages.staged.agents)
+    a.info.unnamed = std.mem.take(mut a.pages.staged.unnamed)
+    a.info.agents_version = a.pages.staged.agents_version
+    a.catch_up = std.mem.replace(mut a.pages.staged.counts,session.CatchUp {})
+    a.turn_start = a.pages.staged.start
+    a.last_turn = field(a.pages.staged.last,"id")
+    a.turn_id = ""
+}
+
+// A structural change invalidates the cursor snapshot. Retry once using
+// fresh resume metadata and the conservative items-then-turns sequence.
+priv fn finish_pages(mut a: session.App) {
+    if a.pages.changed {
+        if a.pages.restarted { page_error(mut a,"History changed during recovery. Reopen the thread."); return }
+        a.pages.restarted = true
+        a.pages.changed = false
+        a.pages.bootstrap = false
+        a.pages.items.clear()
+        a.pages.covered.clear()
+        a.pages.staged = session.Recovered {}
+        resume_pages(mut a)
+        return
+    }
+    if !a.pages.restarted {
+        for e in a.pages.preview {
+            if !e.turn.is_empty() && !a.pages.staged.ids.contains(e.turn) { page_error(mut a,"Codex omitted a recent history turn"); return }
+        }
+    }
+    if a.pages.items.len() > 0 { page_error(mut a,"Codex omitted turns from history"); return }
+    let context = a.pages.context.clone()
+    let result = std.mem.replace(mut a.pages.reply,.Null)
+    a.pages.complete = true
+    if context.starts_with("reload/") { reloaded(mut a,context[7..].clone(),result) } else { opened(mut a,result) }
+    let pages = std.mem.take(mut a.pages)
+    for i in 0..pages.live.len() {
+        let line = pages.live[i]
+        let target = destination(line)
+        // An idle notification from before a retry must not end a newly
+        // restored turn. Resume supersedes earlier thread metadata.
+        if i < pages.before_resume && target.id.is_empty() && target.method.starts_with("thread/") { continue }
+        if target.id.is_empty() && target.method.starts_with("item/") {
+            let params = event_params(line)
+            let turn = field(params,"turnId")
+            let id = field(params,"itemId")
+            if id.is_empty() { id = field(params.get("item") ?? .Null,"id") }
+            let covered = pages.covered.get("${turn.len()}:$turn$id") ?? 0
+            if i < covered { continue }
+        }
+        let _ = receive_routed(mut a,line,target)
+    }
+    if !pages.usage.is_empty() { receive(mut a,pages.usage) }
+}
+
+priv fn opened(mut a: session.App,result: std.json.Value) {
+    if opened_other(a,result.get("thread") ?? .Null) { not_opened(mut a,"Codex opened another session"); return }
+    load_thread(mut a,result)
+    if !a.ready || a.next_name.is_empty() { return }
+    let name = std.mem.take(mut a.next_name)
+    rename(mut a,name)
+}
+pub fn rename(mut a: session.App,name: str) {
+    cancel_naming(mut a)
+    let params = "{\"threadId\":${std.json.encode(a.thread_id)},\"name\":${std.json.encode(name)}}"
+    call(mut a,session.Call { id:"",method:"thread/name/set",context:"name",text:name.clone() },params)
+}

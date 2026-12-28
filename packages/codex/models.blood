@@ -1,0 +1,90 @@
+namespace engine
+
+// `/model NAME --reasoning=LEVEL --speed=TIER`, as in Codex. All of it is
+// checked first, so a mistake in one part changes nothing.
+priv struct Wanted { model: Option<str> = .None, effort: Option<str> = .None, speed: Option<str> = .None, issue: str = "" }
+
+priv fn read_wanted(raw: str) -> Wanted {
+    let out = Wanted {}
+    let words: Vec<str> = []
+    for word in raw.replace("\n"," ").replace("\t"," ").split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    let i = 0u64
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if !word.starts_with("--") {
+            if out.model is .Some(_) { out.issue = "Unexpected '$word'. Use --reasoning=LEVEL or --speed=TIER."; return out }
+            out.model = .Some(word)
+            continue
+        }
+        let cut = word.find("=") ?? word.len()
+        let name = word[0..cut].clone()
+        let value = if cut < word.len() { word[cut+1..].clone() } else { "" }
+        if name != "--reasoning" && name != "--speed" { out.issue = "Unknown setting $name. Use --reasoning=LEVEL or --speed=TIER."; return out }
+        if value.is_empty() && i < words.len() && !words[i].starts_with("--") { value = words[i].clone(); i += 1 }
+        if value.is_empty() { out.issue = "$name needs a value"; return out }
+        let twice = if name == "--reasoning" { out.effort is .Some(_) } else { out.speed is .Some(_) }
+        if twice { out.issue = "$name is there twice"; return out }
+        if name == "--reasoning" { out.effort = .Some(value) } else { out.speed = .Some(value) }
+    }
+    out
+}
+
+priv fn named(list: Vec<session.Choice>) -> str {
+    let names: Vec<str> = []
+    for one in list { names.push(one.value.clone()) }
+    std.text.join(names,", ")
+}
+
+priv fn refuse_model(mut a: session.App,why: str) { a.hint = why.clone(); model_kept(mut a) }
+// A hidden model can stay in use, but not be chosen.
+priv fn find_model(a: session.App,name: str,hidden: bool) -> Option<session.Model> {
+    for m in models(a) { if m.name == name && (hidden || !m.hidden) { return .Some(m.clone()) } }
+    .None
+}
+priv fn effort_issue(m: session.Model,name: str,level: str) -> str {
+    let list = m.efforts.clone()
+    if list.is_empty() && !m.normal.is_empty() { list.push(session.Choice { label:m.normal.clone(),description:"",value:m.normal.clone() }) }
+    if list.is_empty() { return "" }
+    for one in list { if one.value == level { return "" } }
+    "Reasoning '$level' is unavailable for $name. Available: ${named(list)}"
+}
+priv fn tier_called(m: session.Model,speed: str) -> str {
+    let tier = if speed == "standard" { STANDARD.clone() } else { "" }
+    for one in m.tiers { if one.value == speed || std.text.lower(one.label) == std.text.lower(speed) { tier = one.value.clone() } }
+    tier
+}
+// `anyway` goes on without a catalog, after Codex failed to give one twice.
+pub fn choose_model(mut a: session.App,raw: str,anyway: bool = false) {
+    let want = read_wanted(raw)
+    if !want.issue.is_empty() { refuse_model(mut a,want.issue); return }
+    if !models_ready(a) && !a.demo && !anyway {
+        choose_later(mut a,"select/model/$raw")
+        return
+    }
+    let name = if want.model is .Some(given) { given.clone() } else { a.model.clone() }
+    let found = find_model(a,name,want.model is .None)
+    // Some providers have no catalog to check against.
+    if found is .None && !models(a).is_empty() { refuse_model(mut a,"Model '$name' is unavailable. Use /model to see the list."); return }
+    let m = found ?? session.Model { name:name.clone() }
+    if want.effort is .Some(level) {
+        let issue = effort_issue(m,name,level)
+        if !issue.is_empty() { refuse_model(mut a,issue); return }
+    }
+    let tier = ""
+    if want.speed is .Some(speed) {
+        tier = tier_called(m,speed)
+        if tier.is_empty() {
+            let more = named(m.tiers)
+            refuse_model(mut a,"Speed '$speed' is unavailable for $name. Available: standard${if more.is_empty() { "" } else { ", $more" }}")
+            return
+        }
+    }
+    if want.model is .Some(_) { pick_model(mut a,name) }
+    if want.effort is .Some(level) { pick_effort(mut a,level) }
+    if !tier.is_empty() { pick_tier(mut a,tier) }
+    let hint = "Model  $name"
+    if want.effort is .Some(level) { hint.push("   $level") }
+    if want.speed is .Some(_) { hint.push("   ${if tier == STANDARD { "standard speed" } else { tier }}") }
+    a.hint = "$hint   from your next message"
+}

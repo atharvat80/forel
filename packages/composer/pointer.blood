@@ -1,0 +1,80 @@
+namespace composer
+
+pub struct Gesture {
+    field: str = ""
+    down: bool = false
+    x: u64 = 0
+    y: u64 = 0
+    clicks: u64 = 0
+    last: u64 = 0
+    due: u64 = 0
+    revision: u64 = 0
+    start: u64 = 0
+    end: u64 = 0
+}
+
+// Use the same word boundaries as Option/Control-Left and Right.
+priv fn unit(mut e: Editor,text: str,pos: u64,clicks: u64) -> (u64,u64) {
+    if clicks == 1 { return (pos,pos) }
+    seek(mut e,pos)
+    if clicks == 3 {
+        key(mut e.buffer,tui.KeyEvent { code: terminal.KEY_HOME })
+        let start = e.caret()
+        key(mut e.buffer,tui.KeyEvent { code: terminal.KEY_END })
+        return (start,e.caret())
+    }
+    if pos == text.len() || text.byte(pos) == '\n' { return (pos,pos) }
+    let next = std.text.next_grapheme(text,pos)
+    if text[pos..next].trim().is_empty() { return (pos,next) }
+    key(mut e.buffer,tui.KeyEvent { code: terminal.KEY_RIGHT,mods: terminal.MOD_CTRL })
+    let end = e.caret()
+    key(mut e.buffer,tui.KeyEvent { code: terminal.KEY_LEFT,mods: terminal.MOD_CTRL })
+    (e.caret(),end)
+}
+
+pub fn Editor.pointer(mut e: Editor,mut g: Gesture,kind: u8,x: u64,y: u64,now: u64) {
+    let press = kind == terminal.MOUSE_PRESS
+    let release = kind == terminal.MOUSE_RELEASE
+    // A request can replace an answer or a paste can modify the buffer
+    // between pointer events. Never reuse byte offsets across such edits.
+    if g.revision != e.revision {
+        if !press { g = Gesture {}; return }
+        g.clicks = 0
+    }
+    let same = x == g.x && y == g.y
+    g.down = !release
+    g.due = 0
+    if release && same { return }
+    if press {
+        g.clicks = if same && now >= g.last && now-g.last <= 400_000_000 { g.clicks%3+1 } else { 1u64 }
+        g.last = now
+    } else if !same { g.last = 0 }
+    g.x = x
+    g.y = y
+    let lines = wrap(e,e.width)
+    let (row,col,more) = place_under(e,lines.rows.len()-1,x,y)
+    if more && !release { g.due = now+55_000_000 }
+    let pos = offset_at(lines.text,lines.rows[row],col)
+    let (a,b) = unit(mut e,lines.text,pos,g.clicks)
+    // A drag takes the characters under both ends, as it does in the chat.
+    let past = if g.clicks == 1 && pos < lines.rows[row].end { std.text.next_grapheme(lines.text,pos) } else { b }
+    if press { g.start = a; g.end = past }
+    let still = press || g.clicks == 1 && a == g.start
+    e.anchor = if a < g.start { g.end } else { g.start }
+    seek(mut e,if a < g.start { a } else if still { b } else { past })
+    g.revision = e.revision
+}
+// The row and column under the pointer. Above or below the editor that is the
+// next row, and whether there are more of them to go to.
+priv fn place_under(e: Editor,last: u64,x: u64,y: u64) -> (u64,u64,bool) {
+    let col = paint.sub(x,e.x)
+    if y < e.y {
+        let row = paint.sub(e.top,1)
+        return if row == 0 { (row,0,false) } else { (row,col,true) }
+    }
+    if y >= e.y+e.height {
+        let row = paint.min(last,e.top+e.height)
+        return if row == last { (row,e.width,false) } else { (row,col,true) }
+    }
+    (paint.min(last,e.top+paint.sub(y,e.y)),col,false)
+}

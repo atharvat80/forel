@@ -1,0 +1,133 @@
+namespace paint
+
+// Hover is a lighter tint than Select. Accent marks keyboard focus.
+// Green is success or added, Error is failure or removed, Gold needs the user.
+// Blue, Mauve and Number belong to syntax and artwork. Plan marks Plan mode and
+// its proposals with whichever of the first two is farther from the accent.
+// Heading is for headings in Markdown. Soft is a quiet accent for list markers,
+// quote bars and the headings of a pane. Chip lies behind inline code. Cached is
+// the part of the context that Codex reused. Reads, Edits and Runs tint the verb
+// of a tool by what it does, never by its result.
+@derive(Copy, std.Eq)
+pub enum Ink { Text, Muted, Edge, Bright, Accent, Error, Green, Gold, Blue, Mauve, Base, Panel, Select, Added, Removed, Plan, AddedWord, RemovedWord, Heading, Soft, Chip, Number, Cached, Reads, Edits, Runs, Low, Mid, High, Rest, Hover, Aside }
+
+pub struct Theme {
+    name: str = "Monokai"
+    // The terminal draws 16 colors or none.
+    flat: bool = false
+    // The terminal's own background once it has reported one. Only Auto reads it.
+    ground: Option<u32> = .None
+}
+
+@derive(Copy)
+priv struct Seed { base: u32, text: u32, accent: u32, light: bool }
+
+pub fn blend(top: u32,under: u32,percent: u32) -> u32 {
+    let out = 0u32
+    for shift in [16u32,8,0] {
+        let a = (top >> shift) & 255
+        let b = (under >> shift) & 255
+        out = out | (((a*percent+b*(100-percent)+50)/100) << shift)
+    }
+    out
+}
+
+pub fn is_light(rgb: u32) -> bool {
+    (((rgb >> 16) & 255)*299+((rgb >> 8) & 255)*587+(rgb & 255)*114)/1000 > 128
+}
+
+priv fn seed(t: Theme) -> Seed {
+    match t.name {
+        "Paper" => Seed { base:0xfaf9f7,text:0x2e2d33,accent:0x1c5fbe,light:true }
+        "Midnight" => Seed { base:0x14161b,text:0xe2e4e9,accent:0x63a8f8,light:false }
+        "Umber" => Seed { base:0x211b17,text:0xebe1d4,accent:0x7fb2f0,light:false }
+        "Rose" => Seed { base:0x1f1820,text:0xebe1ea,accent:0xe88fd6,light:false }
+        "Harbor" => Seed { base:0x1b222c,text:0xdfe5ee,accent:0x7cc4f2,light:false }
+        "Blood" => Seed { base:0x1a0d10,text:0xeee0de,accent:0xff4456,light:false }
+        "Linen" => Seed { base:0xf7f1e4,text:0x2a251f,accent:0x8a3a78,light:true }
+        "Auto" => {
+            let base = t.ground ?? 0x14161b
+            if is_light(base) { Seed { base,text:0x26262b,accent:0x1c5fbe,light:true } }
+            else { Seed { base,text:0xe6e6ea,accent:0x63a8f8,light:false } }
+        }
+        _ => Seed { base:0x201f22,text:0xe8e4dc,accent:0xb3a5f5,light:false }
+    }
+}
+
+priv fn Seed.pick(s: Seed,light: u32,dark: u32) -> u32 { if s.light { light } else { dark } }
+
+// Every surface and secondary ink is a mix of the theme's own base, text and
+// accent, so a new base needs no further tuning.
+pub fn Theme.rgb(t: Theme,ink: Ink) -> u32 {
+    let s = seed(t)
+    let green = s.pick(0x2a6b1c,0x93d07c)
+    // Pink in Blood, where red is the accent.
+    let error = if t.name == "Blood" { 0xff8fb0 } else { s.pick(0xa9213a,0xff8d8f) }
+    match ink {
+        .Text => s.text
+        .Bright => blend(s.pick(0x000000,0xffffff),s.text,s.pick(60,75))
+        .Muted => blend(s.text,s.base,s.pick(74,70))
+        .Edge => blend(s.text,s.base,24)
+        // Prose that is not the answer. Between Text and Muted, and as easy to read as either.
+        .Aside => blend(s.text,s.base,s.pick(88,85))
+        .Accent => s.accent
+        .Green => green
+        .Error => error
+        .Gold => s.pick(0x7d4c0c,0xf0c868)
+        .Blue => s.pick(0x0a5f74,0x7fcbe6)
+        .Mauve => s.pick(0x6c3f9c,0xbba9f3)
+        .Plan => t.rgb(if t.name == "Monokai" || t.name == "Rose" || t.name == "Linen" { .Blue } else { .Mauve })
+        .Number => s.pick(0x933d10,0xf2a884)
+        .Cached => s.pick(0x0c6656,0x6fcdb4)
+        .Heading => blend(s.accent,t.rgb(.Bright),s.pick(70,60))
+        .Soft => blend(s.accent,t.rgb(.Muted),60)
+        // Steps of one color up to the accent, for how much. Rest is gray for
+        // everything a chart does not name.
+        .Low => blend(s.accent,s.base,34)
+        .Mid => blend(s.accent,s.base,54)
+        .High => blend(s.accent,s.base,76)
+        .Rest => blend(s.text,s.base,s.pick(52,45))
+        .Reads => blend(t.rgb(.Blue),t.rgb(.Muted),65)
+        .Edits => blend(t.rgb(.Number),t.rgb(.Muted),65)
+        .Runs => blend(t.rgb(.Mauve),t.rgb(.Muted),65)
+        .Base => s.base
+        .Chip => blend(s.text,s.base,s.pick(9,14))
+        .Panel => blend(s.text,s.base,s.pick(5,7))
+        .Hover => blend(s.accent,s.base,s.pick(10,16))
+        .Select => blend(s.accent,s.base,s.pick(18,30))
+        .Added => blend(green,s.base,s.pick(14,15))
+        .Removed => blend(error,s.base,s.pick(12,17))
+        // The words that changed inside such a line.
+        .AddedWord => blend(green,s.base,s.pick(32,36))
+        .RemovedWord => blend(error,s.base,s.pick(29,38))
+    }
+}
+
+// Bring text toward the theme's brightest ink on stronger tints. Preserve
+// the hue of status marks even when the keyboard selects a failed task.
+priv fn on_surface(t: Theme,fg: Ink,bg: Ink) -> u32 {
+    let ink = t.rgb(fg)
+    if fg == .Base || fg == .Bright || fg == .Text || fg == .Edge { return ink }
+    let strength = match bg {
+        .Select => 40u32
+        .Chip => 22u32
+        .Hover => 10u32
+        _ => 0u32
+    }
+    if strength == 0 { ink } else { blend(t.rgb(.Bright),ink,strength) }
+}
+
+// Drawn like Muted wherever tints don't show or don't read well.
+pub fn quiet(ink: Ink) -> bool { ink == .Muted || ink == .Edge || ink == .Soft || ink == .Reads || ink == .Edits || ink == .Runs }
+
+// Terminal owns no colors. Auto does the same until the background is known,
+// because guessing wrong would hide the text.
+// Too few colors to tell a panel from what is behind it, so it needs a frame.
+pub fn Theme.framed(t: Theme) -> bool { t.flat || t.plain() }
+pub fn Theme.plain(t: Theme) -> bool { t.name == "Terminal" || t.name == "Auto" && t.ground is .None }
+
+priv fn color(t: Theme,ink: Ink) -> terminal.Color {
+    if t.plain() || t.name == "Auto" && ink == .Base { return .Default }
+    // With 16 colors a tint this faint would turn into a solid block.
+    terminal.hex_color(t.rgb(if t.flat && ink == .Chip { .Base } else { ink }))
+}

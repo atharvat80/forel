@@ -1,0 +1,797 @@
+namespace desk
+
+// Usage in full, where a diff would be. One page, from this conversation to
+// the whole account. The first parts come from Codex. The reports below them
+// come from OpenAI and depend on the plan, and each can fail without the rest.
+priv struct UsagePage {
+    // The subagent it is about, or empty for the conversation.
+    agent: str = ""
+    activity: str = "daily"
+    span: u64 = 30
+    // How tokens, credits or shares are split, once the user chose.
+    way: str = ""
+    every_chat: bool = false
+    // Where each section began on the last frame, and the row at the top.
+    places: Vec<(str,u64)> = []
+    at: u64 = 0
+    // The section, or the end, to stay at while the ones around it load.
+    pin: str = ""
+}
+priv struct Sheet { rows: Vec<paint.Row> = [], places: Vec<(str,u64)> = [] }
+priv const TWO_COLUMNS: u64 = 80
+
+priv fn open_usage(mut w: Workspace,arg: str = "") {
+    if w.a.focus == .Editing { w.a.hint = "Save or cancel your edit first"; return }
+    if !w.feedback.writing.is_empty() { w.a.hint = "Save or cancel your comment first"; return }
+    let view = std.text.lower(arg)
+    let open = w.view.kind == .Usage
+    if !view.is_empty() && view != "account" { w.page.activity = view.clone() }
+    w.page.pin = if view == "account" { "limits" } else if view.is_empty() { "" } else { "activity" }
+    w.page.at = 0
+    w.page.agent = ""
+    if open { w.view.top = 0; w.a.focus = .Usage; return }
+    let expanded = w.view.expanded
+    w.view = View { kind:.Usage,expanded,key:"usage",title:"Usage" }
+    w.feedback.open = false
+    w.inline_menu = .None
+    w.doc_select.selected = false
+    w.find.open = false
+    w.a.focus = .Usage
+    w.page.places.clear()
+    w.page.every_chat = false
+    if !w.a.demo { engine.renew_reports(mut w.a) }
+    engine.load_usage(mut w.a,true)
+}
+// Asks for what the page still lacks, such as after the plan is known or the
+// account changed.
+priv fn keep_usage(mut w: Workspace) {
+    if w.view.kind != .Usage { engine.leave_usage(mut w.a); return }
+    engine.load_usage(mut w.a,false)
+    ask_reports(mut w,false)
+}
+priv fn ask_reports(mut w: Workspace,again: bool) {
+    let list = page_reports(w)
+    for (kind,span,by) in list {
+        // A long list of chats takes many requests to Codex, so it goes last,
+        // and not at all when the others show that no answer will come.
+        if kind == "chats" && !again && !shared_issue(w).is_empty() { return }
+        if kind == "chats" { for r in w.a.ledger.reports { if r.state == .Loading && r.kind != "chats" { return } } }
+        engine.open_report(mut w.a,kind,span,by,again)
+    }
+}
+// The reports on the page, from the top.
+priv fn page_reports(w: Workspace) -> Vec<(str,u64,str)> {
+    let list: Vec<(str,u64,str)> = []
+    // Known since the first answer, also while it is read again.
+    if w.a.ledger.signin != "chatgpt" { return list }
+    list.push(("insights",0u64,""))
+    let way = spend_way(w)
+    let kinds = session.report_kinds(w.a.ledger.plan)
+    if kinds.contains("tokens") {
+        list.push(("tokens",w.page.span,if way == "type" { "type" } else { "model" }))
+        list.push(("credits",w.page.span,"model"))
+        if way != "type" && way != "model" { list.push(("credits",w.page.span,way.clone())) }
+    }
+    if kinds.contains("usage") { list.push(("usage",w.page.span,way.clone())) }
+    if kinds.contains("plan") { list.push(("plan",0u64,"")) }
+    if kinds.contains("messages") { list.push(("messages",w.page.span,"surface")) }
+    for kind in ["plugins","skills"] { if kinds.contains(kind) { list.push((kind.clone(),w.page.span,"")) } }
+    if kinds.contains("chats") { list.push(("chats",0u64,"")) }
+    list
+}
+priv fn report_at(w: Workspace,kind: str,span: u64,by: str) -> Option<u64> { session.find_report(w.a.ledger,kind,span,by) }
+// The ways to split what was used that have something to show.
+priv fn spend_ways(w: Workspace) -> Vec<str> {
+    let plan = w.a.ledger.plan
+    let kinds = session.report_kinds(plan)
+    if kinds.contains("usage") {
+        for r in w.a.ledger.reports { if r.kind == "usage" && r.state == .Ready && !r.ways.is_empty() { return r.ways.clone() } }
+        return session.report_ways("usage",plan)
+    }
+    if !kinds.contains("tokens") { return [] }
+    let list: Vec<str> = ["model","type"]
+    // Without any credits every split of them would be a page of zeros.
+    let paid = false
+    for r in w.a.ledger.reports { if r.kind == "credits" && r.by == "model" && r.total() > 0.0 { paid = true } }
+    if paid { for way in session.report_ways("credits",plan) { if !list.contains(way) { list.push(way.clone()) } } }
+    list
+}
+priv fn spend_way(w: Workspace) -> str {
+    let ways = spend_ways(w)
+    if ways.contains(w.page.way) { w.page.way.clone() } else if ways.is_empty() { "" } else { ways[0].clone() }
+}
+priv fn way_name(way: str) -> str {
+    match way {
+        "surface" => "by product"
+        "feature" => "by feature"
+        "model" => "by model"
+        "speed" => "by speed"
+        "effort" => "by reasoning"
+        "start" => "by turn start"
+        "type" => "by token type"
+        _ => ""
+    }
+}
+priv fn refresh_usage(mut w: Workspace) {
+    if w.a.demo || !w.a.ready || w.a.offline { w.a.hint = "Requires a live Codex connection"; return }
+    engine.load_usage(mut w.a,true)
+    for r in mut w.a.ledger.reports { if r.kind == "chats" && r.state != .Loading { r.state = .Idle } }
+    ask_reports(mut w,true)
+}
+// Only what failed. The rest stays as it is.
+priv fn retry_usage(mut w: Workspace) {
+    if w.a.demo || !w.a.ready || w.a.offline { w.a.hint = "Requires a live Codex connection"; return }
+    if w.a.ledger.who == .Failed { w.a.ledger.who = .Idle }
+    if w.a.ledger.totals_state == .Failed { w.a.ledger.totals_state = .Idle }
+    if w.a.ledger.limits_state == .Failed { w.a.ledger.limits_state = .Idle }
+    if w.a.ledger.cost_state == .Failed { w.a.ledger.cost_state = .Idle }
+    engine.load_usage(mut w.a,false)
+    let list = page_reports(w)
+    for (kind,span,by) in list { if report_at(w,kind,span,by) is .Some(i) { if w.a.ledger.reports[i].state == .Failed { engine.open_report(mut w.a,kind,span,by,true) } } }
+}
+
+priv fn next_way(mut w: Workspace) {
+    let ways = spend_ways(w)
+    if ways.len() < 2 { return }
+    let now = spend_way(w)
+    let i = for j in 0..ways.len() { if ways[j] == now { break j } } else { 0u64 }
+    w.page.way = ways[(i+1)%ways.len()].clone()
+    ask_reports(mut w,false)
+}
+priv fn next_span(mut w: Workspace) { w.page.span = if w.page.span == 7 { 30 } else { 7 }; ask_reports(mut w,false) }
+priv fn next_activity(mut w: Workspace) { w.page.activity = match w.page.activity { "daily" => "weekly", "weekly" => "cumulative", _ => "daily" } }
+priv fn activity_name(view: str) -> str { "${std.text.upper(view[0..1])}${view[1..]}" }
+
+// The section at the top of the window, and how far into it the window begins.
+priv fn section_at(places: Vec<(str,u64)>,row: u64) -> (u64,u64) {
+    let i = 0u64
+    while i+1 < places.len() && places[i+1].1 <= row { i += 1 }
+    (i,if places.is_empty() { 0 } else { paint.sub(row,places[i].1) })
+}
+priv fn place_of(places: Vec<(str,u64)>,key: str) -> Option<u64> {
+    for (name,row) in places { if name == key { return .Some(row) } }
+    .None
+}
+priv fn step_section(mut w: Workspace,back: bool) {
+    let places = w.page.places.clone()
+    if places.is_empty() { return }
+    let (i,into) = section_at(places,w.view.top)
+    // Near the end several sections share the last screen.
+    if !w.page.pin.is_empty() && w.view.top == w.page.at { for j in 0..places.len() { if places[j].0 == w.page.pin { i = j; into = 0 } } }
+    let to = if back { if into > 0 { i } else { paint.sub(i,1) } } else { paint.min(places.len()-1,i+1) }
+    w.page.pin = places[to].0.clone()
+    show_doc(mut w,places[to].1)
+    w.page.at = w.view.top
+}
+
+priv fn usage_key(mut w: Workspace,c: u32) {
+    let page = paint.max(1,paint.sub(w.view.height,1))
+    let top = w.view.top
+    if c == terminal.KEY_ESCAPE || c == 'q' { close_doc(mut w) }
+    else if c == terminal.KEY_UP || c == 'k' { show_doc(mut w,paint.sub(top,1)) }
+    else if c == terminal.KEY_DOWN || c == 'j' { show_doc(mut w,top+1) }
+    else if c == terminal.KEY_PAGE_UP { show_doc(mut w,paint.sub(top,page)) }
+    else if c == terminal.KEY_PAGE_DOWN { show_doc(mut w,top+page) }
+    else if c == terminal.KEY_HOME { w.page.pin = ""; show_doc(mut w,0) }
+    else if c == terminal.KEY_END { let n = w.view.doc.rows.len(); show_doc(mut w,n); w.page.pin = "end"; w.page.at = w.view.top }
+    else if c == terminal.KEY_LEFT || c == terminal.KEY_RIGHT { step_section(mut w,c == terminal.KEY_LEFT) }
+    else if c == terminal.KEY_TAB { let _ = tab_doc(mut w) }
+    else if c == 'g' { next_way(mut w) }
+    else if c == 'd' { next_span(mut w) }
+    else if c == 'a' { next_activity(mut w) }
+    else if c == 'c' { w.page.every_chat = !w.page.every_chat }
+    else if c == 'r' { refresh_usage(mut w) }
+    else if c == 'z' { expand_view(mut w) }
+    else if c == 'y' { copy(mut w) }
+}
+priv fn usage_click(mut w: Workspace,action: paint.UsagePage) {
+    match action {
+        .Way => next_way(mut w)
+        .Span => next_span(mut w)
+        .Activity => next_activity(mut w)
+        .Chats => { w.page.every_chat = !w.page.every_chat }
+        .Refresh => refresh_usage(mut w)
+        .Retry => retry_usage(mut w)
+    }
+}
+
+priv fn usage_screen(mut s: paint.Scene,mut w: Workspace,bottom: u64) {
+    // As much space before the scrollbar as on the left.
+    let pad = if s.cols < 60 { 1u64 } else { 4u64 }
+    let width = paint.min(s.cols-7-pad,paint.MEASURE)
+    let margin = (s.cols-7-pad-width)/2
+    let h = bottom-4
+    w.view.width = width
+    w.view.margin = margin
+    w.view.height = h
+    w.doc_left = margin
+    let marks = marked_rows(w,w.view.doc.rows.len())
+    let sheet = usage_sheet(w,width)
+    // Sections above fill in while someone reads. What is at the top stays.
+    let was = w.view.top
+    if was != w.page.at { w.page.pin = "" }
+    let (k,into) = section_at(w.page.places,was)
+    if w.page.pin == "end" { w.view.top = sheet.rows.len() }
+    else if place_of(sheet.places,w.page.pin) is .Some(row) { w.view.top = row }
+    else if was > 0 && k < w.page.places.len() {
+        if place_of(sheet.places,w.page.places[k].0) is .Some(row) {
+            let (j,_) = section_at(sheet.places,row)
+            let end = if j+1 < sheet.places.len() { sheet.places[j+1].1 } else { sheet.rows.len() }
+            w.view.top = paint.min(row+into,paint.max(row,paint.sub(end,1)))
+        }
+    }
+    w.page.places = move sheet.places
+    w.view.doc = review.Document { key:w.view.key.clone(),width,rows:move sheet.rows }
+    // New numbers under a selection would be copied without being chosen.
+    if !marks.is_empty() && marked_rows(w,w.view.doc.rows.len()) != marks { w.doc_select.selected = false; w.select.selecting = false }
+    let end = doc_end(w)
+    w.view.top = paint.min(w.view.top,end)
+    w.page.at = w.view.top
+    let n = w.view.doc.rows.len()
+    let who = session.agent_index(w.a,w.page.agent)
+    doc_title(mut s,w,if who < w.a.info.agents.len() { "Usage of ${session.agent_label(w.a.info.agents[who])}" } else { "Usage" })
+    s.hit(4+margin,2,width,.DocSelect,0,h)
+    paint.scrollbar(mut s,"document",4+margin+width+pad,2,h,end+h,w.view.top,.Base)
+    for j in 0..paint.min(h,n-w.view.top) { paint.row(mut s,w.view.doc.rows[w.view.top+j],4+margin,j+2,width,.Base) }
+    if w.doc_select.selected { draw_doc_selection(mut s,w,width) }
+    if !w.a.hint.is_empty() { hint_bar(mut s,bottom-2,w.a.hint) }
+    let y = bottom-1
+    s.action_bar(y)
+    let at = 1u64
+    let list: Vec<(str,paint.Action)> = [("r Refresh",.UsagePage(.Refresh))]
+    let ways = spend_ways(w)
+    if !ways.is_empty() { list.push(("d ${w.page.span} days",.UsagePage(.Span))) }
+    if ways.len() > 1 { list.push(("g ${activity_name(way_name(spend_way(w)))}",.UsagePage(.Way))) }
+    list.push(("a ${activity_name(w.page.activity)}",.UsagePage(.Activity)))
+    let tip = "← → Sections"
+    let edge = if s.cols >= 60 { paint.sub(s.cols,paint.width(tip)+2) } else { s.cols }
+    for (label,action) in list {
+        let text = " $label "
+        if at+paint.width(text) >= edge { break }
+        s.shortcut(at,y,text,action,.Text,.Panel)
+        at += paint.width(text)+1
+    }
+    if edge < s.cols { s.key_label(edge+1,y,paint.width(tip),tip,.Muted,.Panel) }
+}
+
+priv fn known(n: Option<u64>) -> str { session.exact(n ?? { return "—" }) }
+priv fn brief(n: Option<u64>) -> str { session.abbreviated(n ?? { return "—" }) }
+priv fn until(ms: u64) -> str {
+    let day = 86400000u64
+    if ms >= day { "${ms/day}d ${(ms%day)/3600000}h" } else if ms < 60000 { "1m" } else { session.elapsed(ms) }
+}
+priv fn days_text(n: Option<u64>) -> str { let d = n ?? { return "—" }; if d == 1 { "1 day" } else { "${session.exact(d)} days" } }
+priv fn money(n: f64) -> str { if n < 0.0 { "−$$${session.amount(0.0-n)}" } else { "$$${session.amount(n)}" } }
+
+// Why there is nothing to show, or nothing when there is.
+priv fn waiting(w: Workspace,state: session.Fetch,issue: str = "") -> str {
+    if state == .Ready { return "" }
+    if w.a.demo { return "Not in this replay" }
+    if w.a.offline { return "Not connected to Codex" }
+    if state == .Failed { return "${if issue.is_empty() { "Could not load this" } else { issue.clone() }}.  $AGAIN" }
+    if w.a.ready { "Loading…" } else { "Waiting for Codex…" }
+}
+
+// A heading with the reason why nothing is below it.
+priv fn nothing(mut rows: Vec<paint.Row>,w: Workspace,name: str,at: Option<u64>,none: str,width: u64,action: paint.Action = .None) {
+    headline(mut rows,name,"",width,action)
+    let why = if at is .Some(i) { waiting(w,w.a.ledger.reports[i].state,w.a.ledger.reports[i].issue) } else { waiting(w,.Idle) }
+    say(mut rows,if why.is_empty() { none.clone() } else { why },width)
+}
+
+priv fn usage_sheet(w: Workspace,width: u64) -> Sheet {
+    let s = Sheet {}
+    s.places.push(("thread",0u64))
+    thread_usage(mut s.rows,w,width)
+    // The title above it has a blank row of its own.
+    s.rows.drop_front(2)
+    account_usage(mut s,w,width)
+    report_usage(mut s,w,width)
+    gap(mut s.rows)
+    if width < 49 || !airy(w) { tighten(mut s) }
+    s
+}
+// From 30 rows and 60 columns of window there is room for blank rows.
+priv fn airy(w: Workspace) -> bool { w.a.cols >= 60 && (w.view.height == 0 || w.view.height >= 25) }
+priv fn breathe(mut rows: Vec<paint.Row>,w: Workspace) { if airy(w) { gap(mut rows) } }
+// Its heading, below the blank rows before it.
+priv fn start_section(mut s: Sheet,key: str) { let n = s.rows.len()+2; s.places.push((key.clone(),n)) }
+
+priv fn thread_usage(mut rows: Vec<paint.Row>,w: Workspace,width: u64) {
+    let who = session.agent_index(w.a,w.page.agent)
+    let child = who < w.a.info.agents.len()
+    let u = if child { w.a.info.agents[who].usage.clone() } else { w.a.usage.clone() }
+    let sizes = if child { w.a.info.agents[who].growth.clone() } else { w.a.growth.clone() }
+    let wide = width >= TWO_COLUMNS
+    let half = half_of(width)
+    let left: Vec<paint.Row> = []
+    let right: Vec<paint.Row> = []
+    context_rows(mut left,u,half,child)
+    if sizes.len() > 1 {
+        let last = sizes[sizes.len()-1]
+        let before = sizes[sizes.len()-2]
+        headline(mut right,"Context per turn",if last >= before { "latest +${session.abbreviated(last-before)}" } else { "latest −${session.abbreviated(before-last)}" },half)
+        let list: Vec<f64> = []
+        for n in sizes { list.push(n.to_f64()) }
+        columns(mut right,Columns { values:single(list),high:if wide { 6 } else { 4 },flat:theme(w).framed() },half)
+    }
+    pair(mut rows,left,right,half,width)
+    left.clear()
+    right.clear()
+    let team = child_rows(w,if child { w.a.info.agents[who].id.clone() } else { "" },half)
+    if u.total is .Some(total) {
+        headline(mut left,"Tokens in this thread",session.exact(total),half)
+        figures(mut left,[("Input",known(u.input)),("Output",known(u.output)),("Cached input",known(u.cached)),("Reasoning",known(u.reasoning)),("Cache writes",known(u.writes))],half)
+        breathe(mut left,w)
+        say(mut left,"Cached is in input, reasoning in output.",half)
+    }
+    pair(mut rows,left,team,half,width)
+    // The estimate is only for the conversation itself.
+    if !child { thread_cost(mut rows,w,paint.min(width,BLOCK)) }
+}
+priv fn context_rows(mut rows: Vec<paint.Row>,u: session.Usage,width: u64,child: bool) {
+    let used = u.context ?? {
+        headline(mut rows,"Context","",width)
+        say(mut rows,if u.total is .Some(_) { "Codex reports the new size with the next reply." } else if child { "Codex did not report this for the subagent." } else { "No usage yet. It appears after the first reply." },width)
+        return
+    }
+    let limit = u.capacity ?? 0
+    headline(mut rows,"Context",if limit > 0 { "${session.abbreviated(used)} of ${session.abbreviated(limit)}   ${percent_used(used,limit)}%" } else { session.exact(used) },width)
+    if limit > 0 { let bar = paint.Row {}; segments(mut bar,u,used,limit,width); rows.push(move bar) }
+    let parts = split_usage(u,used)
+    if limit > 0 { parts.push(("Free",paint.sub(limit,used),.Edge)) }
+    for part in parts { let r = paint.Row {}; legend(mut r,part,paint.min(width,FACTS)); rows.push(move r) }
+}
+// Subagents, each with its own total. None of it is part of the one above.
+priv fn child_rows(w: Workspace,parent: str,width: u64) -> Vec<paint.Row> {
+    let rows: Vec<paint.Row> = []
+    let sum = 0u64
+    let top = 0u64
+    let list: Vec<(str,u64)> = []
+    for i in 0..w.a.info.agents.len() {
+        let one = w.a.info.agents[i]
+        let n = one.tokens ?? { continue }
+        if session.agent_depth(w.a,i) == 0 || !parent.is_empty() && one.parent != parent { continue }
+        sum += n
+        top = paint.max(top,n)
+        list.push(("${paint.repeat("  ",if parent.is_empty() { paint.min(4,paint.sub(session.agent_depth(w.a,i),1)) } else { 0u64 })}${session.agent_label(one)}",n))
+    }
+    if list.is_empty() { return rows }
+    headline(mut rows,"Subagents","${session.exact(sum)}, not counted above",width)
+    let column = 8u64
+    for (name,_) in list { column = paint.max(column,paint.min(width*2/5,paint.width(name)+2)) }
+    for (name,n) in list { bar_row(mut rows,name,column,n.to_f64(),top.to_f64(),session.exact(n),"",width) }
+    rows
+}
+priv fn cost_name(part: session.CostPart) -> str {
+    let name = if part.model.is_empty() { "Unknown model" } else { part.model.clone() }
+    if !part.effort.is_empty() { name.push("  ${prefs.display(part.effort)}") }
+    if !part.speed.is_empty() && part.speed != "standard" { name.push(if part.speed == "fast" { "  Fast" } else { "  ${part.speed}" }) }
+    name
+}
+// Only some plans have an estimate. Without one there is nothing to explain.
+priv fn thread_cost(mut rows: Vec<paint.Row>,w: Workspace,width: u64) {
+    let cost = w.a.ledger.cost ?? { return }
+    if (cost.credits ?? 0.0) == 0.0 && (cost.usd ?? 0.0) == 0.0 { return }
+    let note = if cost.credits is .Some(n) { "${session.amount(n)} credits" } else { "" }
+    if cost.usd is .Some(n) { note = if note.is_empty() { money(n) } else { "$note   ${money(n)}" } }
+    headline(mut rows,"Estimated by OpenAI",if w.a.ledger.cost_state == .Loading { "Refreshing…" } else { note.clone() },width)
+    if w.a.ledger.cost_state == .Failed { say(mut rows,"Could not refresh this.  $AGAIN",width) }
+    let top = 0.0
+    let names: Vec<str> = []
+    let column = 12u64
+    for part in cost.parts {
+        let name = cost_name(part)
+        if (part.credits ?? 0.0) > top { top = part.credits ?? 0.0 }
+        column = paint.max(column,paint.min(width*2/5,paint.width(name)+2))
+        names.push(move name)
+    }
+    for i in 0..cost.parts.len() {
+        let part = cost.parts[i]
+        let extra = if part.tokens is .Some(n) { if width >= 60 { right("${session.abbreviated(n)} tokens",16) } else { "" } } else { "" }
+        bar_row(mut rows,names[i],column,part.credits ?? 0.0,top,if part.credits is .Some(n) { session.amount(n) } else { "—" },extra,width)
+    }
+}
+
+priv fn account_usage(mut s: Sheet,w: Workspace,width: u64) {
+    let l = w.a.ledger
+    start_section(mut s,"limits")
+    if l.who == .Ready && l.signin != "chatgpt" && !w.a.demo {
+        headline(mut s.rows,"Account","",width)
+        say(mut s.rows,if l.signin.is_empty() { "Sign in with ChatGPT to see your account’s usage. /login starts that." } else { "This sign-in has no account usage. OpenAI keeps it for ChatGPT accounts." },width)
+        return
+    }
+    limits_rows(mut s.rows,w,width)
+    start_section(mut s,"activity")
+    let t = l.totals
+    let why = waiting(w,l.totals_state)
+    let facts: Vec<paint.Row> = []
+    let wide = width >= TWO_COLUMNS
+    // The map needs more room than the figures next to it.
+    let column = if wide { paint.min(57,width-APART-28) } else { paint.min(width,BLOCK) }
+    insight_rows(mut facts,w,paint.min(FACTS,if wide { width-column-APART } else { width }))
+    if t.lifetime is .None && t.days is .None {
+        headline(mut s.rows,"Activity","",width)
+        say(mut s.rows,if why.is_empty() { "OpenAI reports nothing for this account." } else { why },width)
+        for r in facts { s.rows.push(r.clone()) }
+        return
+    }
+    headline(mut s.rows,"All your chats",if l.totals_state == .Loading { "Refreshing…" } else { "" },width)
+    tiles(mut s.rows,[("Lifetime tokens",brief(t.lifetime)),("Busiest day",brief(t.peak)),("Longest turn",if t.longest is .Some(n) { session.elapsed(paint.max(1,n)*1000) } else { "—" }),
+        ("Current streak",days_text(t.streak)),("Longest streak",days_text(t.best))],width)
+    if l.totals_state == .Failed { say(mut s.rows,"Could not refresh this.  $AGAIN",width) }
+    let map: Vec<paint.Row> = []
+    if t.days is .Some(days) { activity(mut map,w,days,column) }
+    pair(mut s.rows,map,facts,column,width)
+}
+priv fn limits_rows(mut rows: Vec<paint.Row>,w: Workspace,width: u64) {
+    let l = w.a.ledger
+    let plan = session.plan_name(l.plan)
+    headline(mut rows,"Limits",if plan.is_empty() { "" } else { "$plan plan" },width)
+    let list = w.a.limits.clone()
+    for one in l.extra { list.push(one.clone()) }
+    if l.allowance is .Some(own) { list.push(session.Limit { name:"Your spending limit",used:own.percent,resets:own.resets }) }
+    let two = width >= TWO_COLUMNS && list.len() > 1
+    let cell = half_of(width)
+    let i = 0u64
+    while i < list.len() {
+        let left: Vec<paint.Row> = []
+        let right: Vec<paint.Row> = []
+        limit_row(mut left,list[i],w.a.now_ms,cell)
+        if two && i+1 < list.len() { i += 1; limit_row(mut right,list[i],w.a.now_ms,cell) }
+        pair(mut rows,left,right,cell,width)
+        i += 1
+    }
+    if !list.is_empty() && (l.allowance is .Some(_) || !l.credits.is_empty()) { breathe(mut rows,w) }
+    if l.allowance is .Some(own) { if !own.limit.is_empty() { ends(mut rows,"Spent",if own.usd { "$$${own.used} of $$${own.limit}" } else { "${own.used} of ${own.limit} credits" },paint.min(width,FACTS)) } }
+    if !l.credits.is_empty() { ends(mut rows,"Credits",l.credits,paint.min(width,FACTS)) }
+    let wait = waiting(w,l.limits_state)
+    if list.is_empty() && l.credits.is_empty() { say(mut rows,if wait.is_empty() { "Your plan reports no limits." } else { wait },width) }
+    else if l.limits_state == .Failed { say(mut rows,"Could not refresh this.  $AGAIN",width) }
+}
+priv fn limit_row(mut rows: Vec<paint.Row>,one: session.Limit,now: u64,width: u64) {
+    let used = session.limit_used(one,now)
+    let ink = heat(used)
+    let first = paint.min(paint.max(8,paint.width(one.name)+2),width/3)
+    let name = ui.tokens.fit(one.name,first-1,.Right)
+    let when = if one.resets > now && now > 0 { "resets in ${until(one.resets-now)}" } else { "" }
+    let tail = if when.is_empty() || width < 46 { 0u64 } else { paint.width(when)+3 }
+    let value = "$used%"
+    let r = paint.Row {}
+    r.add("$name${paint.repeat(" ",first-paint.width(name))}",.Text)
+    stretch(mut r,used.to_f64()/100.0,paint.sub(width,first+5+tail),ink,true)
+    r.add(right(value,5),if ink == .Accent { .Text } else { ink })
+    if tail > 0 { r.add("   $when",.Muted) }
+    rows.push(move r)
+    if tail == 0 && !when.is_empty() { rows.push(paint.line("${paint.repeat(" ",first)}$when",.Muted)) }
+}
+priv fn insight_rows(mut rows: Vec<paint.Row>,w: Workspace,width: u64) {
+    if !shared_issue(w).is_empty() { return }
+    let i = report_at(w,"insights",0,"") ?? { return }
+    let r = w.a.ledger.reports[i]
+    if r.state == .Ready && r.facts.is_empty() { return }
+    headline(mut rows,"How you use Codex","",width)
+    if r.facts.is_empty() { say(mut rows,waiting(w,r.state,r.issue),width) } else { for (name,value) in r.facts { ends(mut rows,name,value,width) } }
+}
+
+// A year of days. A day OpenAI leaves out had no use.
+priv fn activity(mut rows: Vec<paint.Row>,w: Workspace,days: Vec<session.DayTokens>,width: u64) {
+    let view = w.page.activity
+    let end = session.day_of(w.a.now_ms)
+    let first = end
+    for one in days { if one.tokens > 0 { end = paint.max(end,one.day); first = paint.min(first,one.day) } }
+    // Whole weeks up to the one that is running, from the first with any use.
+    let monday = end-session.weekday(end)
+    let begun = paint.sub(first,session.weekday(first))
+    let weeks = paint.min(53,paint.max(13,(monday-paint.min(monday,begun))/7+1))
+    let all = weeks < 53
+    if view == "daily" { weeks = paint.min(weeks,paint.sub(width,4)) }
+    let start = paint.sub(monday,7*(weeks-1))
+    headline(mut rows,"${activity_name(view)} activity",if all { "since ${session.short_date(paint.max(first,start))}, UTC" } else { "last 12 months, UTC" },width,.UsagePage(.Activity))
+    let by_day: Vec<f64> = []
+    for _ in start..end+1 { by_day.push(0.0) }
+    let any = false
+    for one in days { if one.day >= start && one.day <= end && one.tokens > 0 { by_day[one.day-start] += one.tokens.to_f64(); any = true } }
+    if !any { say(mut rows,"No activity yet.",width); return }
+    let flat = theme(w).framed()
+    if view == "daily" { heatmap(mut rows,by_day,start,width,flat); return }
+    let list: Vec<f64> = []
+    let ticks: Vec<(u64,str)> = []
+    let sum: f64 = 0.0
+    let month = ""
+    for i in 0..by_day.len() {
+        if i%7 == 0 {
+            if view == "weekly" { sum = 0.0 }
+            let name = session.month(start+i)
+            if name != month { ticks.push((i/7,name.clone())); month = name }
+        }
+        sum += by_day[i]
+        if i%7 == 6 || i+1 == by_day.len() { list.push(sum) }
+    }
+    columns(mut rows,Columns { values:single(list),high:8,ticks,flat },width)
+}
+
+// When none of them came for one and the same reason, it is said once.
+priv fn shared_issue(w: Workspace) -> str {
+    let issue = ""
+    let n = 0u64
+    for (kind,span,by) in page_reports(w) {
+        let i = report_at(w,kind,span,by) ?? { if kind == "chats" { continue }; return "" }
+        let r = w.a.ledger.reports[i]
+        if kind == "chats" && r.state == .Loading { continue }
+        if r.state != .Failed || has_data(r) || n > 0 && r.issue != issue { return "" }
+        issue = r.issue.clone()
+        n += 1
+    }
+    if n < 3 { "" } else { issue }
+}
+priv fn has_data(r: session.Report) -> bool { !r.names.is_empty() || !r.periods.is_empty() || !r.facts.is_empty() || !r.chats.is_empty() && (r.state == .Ready || r.state == .Idle) }
+priv fn report_usage(mut s: Sheet,w: Workspace,width: u64) {
+    let list = page_reports(w)
+    if list.is_empty() { return }
+    let issue = shared_issue(w)
+    if !issue.is_empty() {
+        start_section(mut s,"reports")
+        headline(mut s.rows,"Reports by OpenAI","",width)
+        say(mut s.rows,waiting(w,.Failed,issue),width)
+        return
+    }
+    let kinds = session.report_kinds(w.a.ledger.plan)
+    let half = half_of(width)
+    if kinds.contains("tokens") || kinds.contains("usage") { start_section(mut s,"spend"); spend_rows(mut s.rows,w,paint.min(width,BLOCK)) }
+    if kinds.contains("plan") { start_section(mut s,"plan"); window_rows(mut s.rows,w,width) }
+    if kinds.contains("messages") { start_section(mut s,"messages"); tool_rows(mut s.rows,w,"messages","surface",half) }
+    if kinds.contains("plugins") {
+        start_section(mut s,"tools")
+        let left: Vec<paint.Row> = []
+        let right: Vec<paint.Row> = []
+        tool_rows(mut left,w,"plugins","",half)
+        tool_rows(mut right,w,"skills","",half)
+        pair(mut s.rows,left,right,half,width)
+    }
+    if kinds.contains("chats") { start_section(mut s,"chats"); chat_rows(mut s.rows,w,paint.min(width,BLOCK)) }
+    let oldest = 0u64
+    for (kind,span,by) in list { if report_at(w,kind,span,by) is .Some(i) { let at = w.a.ledger.reports[i].fresh; if at > 0 && (oldest == 0 || at < oldest) { oldest = at } } }
+    if oldest > 0 && w.a.now_ms > oldest { gap(mut s.rows); say(mut s.rows,"OpenAI’s reports are complete up to ${session.age(w.a.now_ms-oldest)} ago.",width) }
+}
+priv fn reported(r: session.Report,day: u64) -> Option<f64> {
+    for row in r.days { if row.day == day { return .Some(session.day_total(row)) } }
+    .None
+}
+priv fn report_days(r: session.Report) -> Vec<Option<f64>> { let out: Vec<Option<f64>> = []; for day in paint.sub(r.end+1,r.span)..r.end+1 { out.push(reported(r,day)) }; out }
+
+// The three largest of a whole month, so a name keeps its color when the
+// shorter span ranks it differently.
+priv fn leaders(w: Workspace,r: session.Report) -> Vec<str> {
+    let list = r.ranked()
+    if report_at(w,r.kind,30,r.by) is .Some(i) { if !w.a.ledger.reports[i].names.is_empty() { list = w.a.ledger.reports[i].ranked() } }
+    let out: Vec<str> = []
+    for (name,n) in list { if out.len() < 3 && n > 0.0 && name != "Other" { out.push(name.clone()) } }
+    out
+}
+priv fn leader_slot(top: Vec<str>,name: str) -> u64 { for j in 0..top.len() { if top[j] == name { return j } }; 3 }
+// A day's use by each leader and the rest together, or nothing without a report.
+priv fn day_stack(r: session.Report,day: u64,top: Vec<str>,all: f64) -> Option<Vec<f64>> {
+    let values: Vec<f64> = [0.0,0.0,0.0,0.0]
+    let there = false
+    for row in r.days {
+        if row.day != day { continue }
+        there = true
+        // Heights compare days. A share is of the whole time.
+        for k in 0..row.values.len() { values[leader_slot(top,r.names[k])] += if r.unit == "share" { row.values[k]/all*100.0 } else { row.values[k] } }
+    }
+    if there { .Some(values) } else { .None }
+}
+// The columns of the chart, and how many days have no report.
+priv fn spend_columns(r: session.Report,top: Vec<str>,all: f64,high: u64,flat: bool,width: u64) -> (Columns,u64) {
+    let first = paint.sub(r.end+1,r.span)
+    let c = Columns { series:if r.names.len() > 1 { 4 } else { 1 },unit:r.unit.clone(),high,flat }
+    let missing = 0u64
+    for day in first..r.end+1 {
+        let values = day_stack(r,day,top,all) ?? { missing += 1; [0.0,0.0,0.0,0.0] }
+        if c.series == 1 { c.values.push([sum_of(values)]) } else { c.values.push(values) }
+        let k = day-first
+        if r.span <= 7 && width >= 60 { c.ticks.push((k,session.day_name(day)[0..6].trim().clone())) } else if k%7 == 0 || day == r.end { c.ticks.push((k,session.short_date(day))) }
+    }
+    (c,missing)
+}
+// The credits next to the tokens of each model, where there are any.
+priv fn model_credits(w: Workspace) -> Vec<(str,f64)> {
+    let i = report_at(w,"credits",w.page.span,"model") ?? { return [] }
+    if w.a.ledger.reports[i].total() > 0.0 { w.a.ledger.reports[i].ranked() } else { [] }
+}
+priv fn spend_value(r: session.Report,n: f64,all: f64) -> str { if r.unit == "share" { share_text(n,all) } else { short_amount(r.unit,n) } }
+// The share after an amount, and the credits when that column is there.
+priv fn spend_extra(r: session.Report,n: f64,all: f64,paid: Vec<(str,f64)>,costs: bool,credits: str) -> str {
+    let extra = if r.unit == "share" { "" } else { right(share_text(n,all),if paid.is_empty() { 6 } else { 8 }) }
+    if costs { extra.push(right(credits,12)) }
+    extra
+}
+// Each with its share, and with its credits where there are any. What is less
+// than a percent goes into one row.
+priv fn spend_list(mut rows: Vec<paint.Row>,r: session.Report,top: Vec<str>,paid: Vec<(str,f64)>,flat: bool,width: u64) {
+    let all = r.total()
+    let costs = !paid.is_empty() && width >= 60
+    let one = r.names.len() < 2
+    let ranked = r.ranked()
+    let few = 0u64
+    let few_sum = 0.0
+    for (_,n) in ranked { if n > 0.0 && n/all < 0.01 { few += 1; few_sum += n } }
+    let column = 8u64
+    for (name,n) in ranked { if few < 2 || n/all >= 0.01 { column = paint.max(column,paint.min(width*2/5,paint.width(name)+4)) } }
+    if costs { rows.push(paint.line(right("tokens   share     credits",width),.Muted)) }
+    for (name,n) in ranked {
+        if n <= 0.0 || few >= 2 && n/all < 0.01 { continue }
+        let slot = if one { 0u64 } else { leader_slot(top,name) }
+        bar_row(mut rows,name,column,n,ranked[0].1,spend_value(r,n,all),spend_extra(r,n,all,paid,costs,credits_of(paid,name)),width,if one { .Accent } else { SERIES[slot] },swatch(slot,flat))
+    }
+    if few < 2 { return }
+    bar_row(mut rows,"$few others",paint.max(column,14),few_sum,ranked[0].1,spend_value(r,few_sum,all),spend_extra(r,few_sum,all,paid,costs,""),width,.Rest,swatch(3,flat))
+}
+priv fn credits_of(paid: Vec<(str,f64)>,name: str) -> str { for (other,credits) in paid { if other == name { return session.amount(credits) } }; "—" }
+priv fn spend_rows(mut rows: Vec<paint.Row>,w: Workspace,width: u64) {
+    let way = spend_way(w)
+    let personal = session.report_kinds(w.a.ledger.plan).contains("usage")
+    let kind = if personal { "usage" } else if way == "model" || way == "type" { "tokens" } else { "credits" }
+    let title = "${if personal { "Usage" } else if kind == "tokens" { "Tokens" } else { "Credits" }} ${way_name(way)}"
+    let control: paint.Action = if spend_ways(w).len() > 1 { .UsagePage(.Way) } else { .None }
+    let at = report_at(w,kind,w.page.span,way) ?? { nothing(mut rows,w,title,.None,"",width,control); return }
+    let r = w.a.ledger.reports[at]
+    let all = r.total()
+    let share = r.unit == "share"
+    if !has_data(r) || all <= 0.0 {
+        nothing(mut rows,w,title,.Some(at),"${if personal { "Nothing" } else { "No $kind" }} used in the last ${r.span} days.",width,control)
+        return
+    }
+    let note = if share { "last ${r.span} days" } else { "${short_amount(r.unit,all)} in ${r.span} days" }
+    headline(mut rows,title,if r.state == .Loading { "Refreshing…" } else { note },width,control)
+    let top = leaders(w,r)
+    let flat = theme(w).framed()
+    let high = if w.view.height >= 24 || w.view.height == 0 { 8u64 } else { 6 }
+    let (c,missing) = spend_columns(r,top,all,high,flat,width)
+    columns(mut rows,c,width)
+    if missing > 0 { say(mut rows,"${if missing == 1 { "1 day" } else { "$missing days" }} without a report.",width) }
+    gap(mut rows)
+    let paid = if kind == "tokens" && way == "model" { model_credits(w) } else { [] }
+    spend_list(mut rows,r,top,paid,flat,width)
+    if r.state == .Failed { say(mut rows,"Could not refresh this.  $AGAIN",width) }
+}
+
+// How often something ran: a month in one line, then the most used.
+priv fn tool_rows(mut rows: Vec<paint.Row>,w: Workspace,kind: str,by: str,width: u64) {
+    let name = match kind { "plugins" => "Plugin calls", "skills" => "Skill runs", _ => "Messages by product" }
+    let at = report_at(w,kind,w.page.span,by) ?? { nothing(mut rows,w,name,.None,"",width); return }
+    let r = w.a.ledger.reports[at]
+    let all = r.total()
+    if !has_data(r) || all <= 0.0 {
+        nothing(mut rows,w,name,.Some(at),"None in the last ${r.span} days.",width)
+        return
+    }
+    headline(mut rows,name,if r.state == .Loading { "Refreshing…" } else { "${full_amount(r.unit,all)} in ${r.span} days" },width)
+    rows.push(trend(report_days(r),width))
+    breathe(mut rows,w)
+    let ranked = r.ranked()
+    let column = 8u64
+    for i in 0..paint.min(5,ranked.len()) { column = paint.max(column,paint.min(width/2,paint.width(ranked[i].0)+2)) }
+    let rest = 0.0
+    let more = 0u64
+    for i in 0..ranked.len() {
+        let (label,n) = ranked[i]
+        if n <= 0.0 { continue }
+        if i >= 5 && ranked.len() > 6 { rest += n; more += 1; continue }
+        bar_row(mut rows,label,column,n,ranked[0].1,full_amount(r.unit,n),"",width,.Accent,"",7)
+    }
+    if more > 0 { bar_row(mut rows,"$more more",paint.max(column,9),rest,ranked[0].1,full_amount(r.unit,rest),"",width,.Rest,"",7) }
+    if r.state == .Failed { say(mut rows,"Could not refresh this.  $AGAIN",width) }
+}
+
+// The windows of the last week, and what used most of each.
+priv fn window_rows(mut rows: Vec<paint.Row>,w: Workspace,width: u64) {
+    let i = report_at(w,"plan",0,"") ?? { nothing(mut rows,w,"Earlier limits",.None,"",width); return }
+    let r = w.a.ledger.reports[i]
+    if r.periods.is_empty() {
+        nothing(mut rows,w,"Earlier limits",.Some(i),"No earlier limits to show yet.",width)
+        return
+    }
+    let half = half_of(width)
+    let left: Vec<paint.Row> = []
+    let right: Vec<paint.Row> = []
+    window_list(mut left,w,r,5,half)
+    window_list(mut right,w,r,168,half)
+    pair(mut rows,left,right,half,width)
+    if r.state == .Failed { say(mut rows,"Could not refresh this.  $AGAIN",width) }
+}
+// The products and models that used most of one window.
+priv fn window_parts(p: session.Period) -> str {
+    let text = ""
+    for part in p.parts {
+        if part.by != "thread_source" && part.by != "model" || part.share < 0.5 { continue }
+        if !text.is_empty() { text.push("   ") }
+        text.push("${part.name} ${session.rounded(part.share)}%")
+    }
+    text
+}
+priv fn window_list(mut rows: Vec<paint.Row>,w: Workspace,r: session.Report,hours: u64,width: u64) {
+    headline(mut rows,if hours == 5 { "Earlier 5h limits" } else { "Earlier weekly limits" },"",width)
+    let shown = 0u64
+    let more = 0u64
+    let now = w.a.now_ms
+    for p in r.periods {
+        if p.hours != hours { continue }
+        if shown == 5 { more += 1; continue }
+        shown += 1
+        let when = if p.end > now { "running" } else { "${session.age(now-p.end)} ago" }
+        let value = "—"
+        let size = 0.0
+        if p.used is .Some(n) { value = "${session.rounded(n)}%"; size = n }
+        if !p.complete { value = "at least $value" }
+        bar_row(mut rows,"${session.short_date(session.day_of(p.start))}  $when",18,size,100.0,value,"",width)
+        let text = window_parts(p)
+        if !text.is_empty() { rows.push(paint.line("  ${ui.tokens.fit(text,paint.sub(width,2),.Right)}",.Muted)) }
+    }
+    if shown == 0 { say(mut rows,"None in the last 7 days.",width) }
+    if more > 0 { say(mut rows,"$more earlier in the last 7 days.",width) }
+}
+
+priv fn chat_value(c: session.ChatUse,way: str) -> Option<f64> { if way == "weekly" { c.weekly } else if way == "five" { c.five } else { c.credits } }
+priv fn chat_text(c: session.ChatUse,way: str) -> str {
+    let n = chat_value(c,way) ?? { return "—" }
+    if way == "credits" { session.amount(n) } else if n > 0.0 && n < 0.1 { "<0.1%" } else { "${std.text.fmt_f64_fixed(n,1)}%" }
+}
+// The kinds of amount that are known for at least one chat, best first.
+priv fn chat_ways(r: session.Report) -> Vec<str> {
+    let ways: Vec<str> = []
+    for way in ["weekly","five","credits"] { for c in r.chats { if c.known && chat_value(c,way) is .Some(_) { ways.push(way.clone()); break } } }
+    ways
+}
+// The chats from the largest amount down, and how many have none.
+priv fn chat_order(r: session.Report,way: str) -> (Vec<u64>,u64) {
+    let order: Vec<u64> = []
+    let unknown = 0u64
+    for k in 0..r.chats.len() {
+        let n = chat_value(r.chats[k],way) ?? { unknown += 1; continue }
+        if !r.chats[k].known { unknown += 1; continue }
+        let at = 0u64
+        while at < order.len() && (chat_value(r.chats[order[at]],way) ?? 0.0) >= n { at += 1 }
+        order.insert(at,k) ?? { break }
+    }
+    (order,unknown)
+}
+priv fn chat_rows(mut rows: Vec<paint.Row>,w: Workspace,width: u64) {
+    let i = report_at(w,"chats",0,"") ?? { nothing(mut rows,w,"Recent chats",.None,"",width); return }
+    let r = w.a.ledger.reports[i]
+    if !has_data(r) {
+        nothing(mut rows,w,"Recent chats",.Some(i),"No chats in the last 30 days.",width)
+        return
+    }
+    // Ordered by the first of these that is known. The others are columns.
+    let ways = chat_ways(r)
+    let way = if ways.is_empty() { "credits" } else { ways[0].clone() }
+    let (order,unknown) = chat_order(r,way)
+    headline(mut rows,"Recent chats",match way { "weekly" => "share of your weekly limit", "five" => "share of your 5h limit", _ => "estimated credits" },width)
+    let beside = if width >= 72 { ways.len() } else { 1u64 }
+    if beside > 1 {
+        let names = right("Weekly",10)
+        for k in 1..beside { names.push(right(if ways[k] == "five" { "5h" } else { "Credits" },10)) }
+        rows.push(paint.line(right("$names       ",width),.Muted))
+    }
+    let column = paint.max(10,width*2/5)
+    let shown = if w.page.every_chat { order.len() } else { paint.min(10,order.len()) }
+    let top = if order.is_empty() { 0.0 } else { chat_value(r.chats[order[0]],way) ?? 0.0 }
+    for k in 0..shown {
+        let c = r.chats[order[k]]
+        let extra = ""
+        for j in 1..beside { extra.push(right(chat_text(c,ways[j]),10)) }
+        extra.push(right(if c.updated > 0 && w.a.now_ms/1000 > c.updated { session.age(w.a.now_ms-c.updated*1000) } else { "" },7))
+        bar_row(mut rows,c.title.replace("\n"," "),column,chat_value(c,way) ?? 0.0,top,chat_text(c,way),extra,width)
+    }
+    if order.len() > 10 {
+        breathe(mut rows,w)
+        let more = paint.line(if w.page.every_chat { "c Show fewer" } else { "c Show all ${order.len()}" },.Soft)
+        more.action = .UsagePage(.Chats)
+        rows.push(move more)
+    }
+    breathe(mut rows,w)
+    if unknown > 0 { say(mut rows,if order.is_empty() { "Chat usage unavailable." } else { "${if unknown == 1 { "1 more chat has" } else { "$unknown more chats have" }} no usage to show." },width) }
+    say(mut rows,if session.account_family(w.a.ledger.plan) == "personal" { "Your 50 latest chats of the last 30 days, each with its subagents." } else { "Your chats of the last 30 days, without their subagents." },width)
+}

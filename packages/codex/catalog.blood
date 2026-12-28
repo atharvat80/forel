@@ -1,0 +1,558 @@
+namespace engine
+
+priv fn field(obj: std.json.Value, key: str) -> str {
+    let v = obj.get(key) ?? .Null
+    v.as_str() ?? ""
+}
+priv fn option(mut a: session.App, label: str, description: str, value: str,current: bool = false) {
+    a.options.push(session.Choice { label: label.clone(), description: description.clone(), value: value.clone(),current })
+}
+
+pub fn request(mut a: session.App, method: str, params: str = "{}", context: str = "") {
+    call(mut a,session.Call { id:"",method:method.clone(),context:context.clone() },params)
+}
+priv fn call(mut a: session.App,move wanted: session.Call,params: str) {
+    let method = wanted.method.clone()
+    let context = wanted.context.clone()
+    if a.demo || !a.ready { a.hint = "Requires a live Codex connection"; return }
+    let id = next_id(mut a)
+    if context == "reviewers" && method == "configRequirements/read" || method.ends_with("/list") && !context.is_empty() &&
+        context != "refresh" && context != "complete" && !context.starts_with("select/") && !context.starts_with("usage/") && !context.starts_with("mentions/") {
+        if context == "reviewers" && !a.listing.id.is_empty() { a.listing.id = id.clone() }
+        else {
+            a.listing = session.Listing { name:if context == "reviewers" { a.reviewers.menu.clone() } else { context.clone() },
+                id:id.clone(), method:method.clone(), params:params.clone() }
+        }
+    }
+    wanted.id = id.clone()
+    wanted.generation = a.generation
+    a.rpc.push(move wanted)
+    send_rpc(mut a,id,method,params)
+}
+
+// Drop only the call owned by this picker. Esc followed by reopening the
+// same list must not deliver the first reply to the second instance.
+pub fn cancel_listing(mut a: session.App) {
+    for i in 0..a.rpc.len() {
+        if a.rpc[i].id == a.listing.id {
+            let _ = a.rpc.remove(i) ?? { break }
+            break
+        }
+    }
+    a.reviewers.menu = ""
+    a.listing = session.Listing {}
+    a.picker = ""
+}
+pub fn check_picker(mut a: session.App,now: u64) -> bool {
+    if a.listing.id.is_empty() { return false }
+    if a.listing.started == 0 { a.listing.started = now }
+    if !a.offline && now < a.listing.started+12_000_000_000 { return false }
+    let listing = a.listing.clone()
+    cancel_listing(mut a)
+    listing.error = if a.offline { "Disconnected" } else { "Request timed out" }
+    listing.id = ""
+    a.listing = move listing
+    true
+}
+// Codex may know several accounts on this computer. A list to choose from holds
+// only the current one, whatever the folder. An ID or a name still finds the rest.
+const MINE: str = "\"currentAccountOnly\":true"
+// Whose sessions a list holds. A branch goes to the provider in use, and without
+// any other word Codex lists the sessions of that one.
+@derive(Copy,std.Eq)
+pub enum Providers { Every, InUse }
+// One page of the sessions to resume, newest first. `more` continues the list.
+pub fn list_sessions(mut a: session.App,scope: str,query: str,more: bool,from: Providers = .Every) {
+    let cwd = if scope == "All" { "null" } else { std.json.encode(a.project) }
+    let params = "{\"limit\":60,\"sortKey\":\"updated_at\",$MINE,\"cwd\":$cwd"
+    if from == .Every { params.push(",\"modelProviders\":[]") }
+    if !query.is_empty() { params.push(",\"searchTerm\":${std.json.encode(query)}") }
+    if more { params.push(",\"cursor\":${std.json.encode(a.listing.cursor)}") }
+    params.push("}")
+    cancel_listing(mut a)
+    ask_sessions(mut a,params)
+    a.listing.query = query.clone()
+    a.listing.more = more
+}
+priv fn ask_sessions(mut a: session.App,params: str) { request(mut a,"thread/list",params,RESUME_MENU) }
+pub fn retry_listing(mut a: session.App) {
+    if !a.ready || a.demo { return }
+    let listing = a.listing.clone()
+    cancel_listing(mut a)
+    if listing.method == "model/list" { look_up(mut a,listing.name); return }
+    if listing.name == RESUME_MENU { ask_sessions(mut a,listing.params); a.listing.query = listing.query.clone(); a.listing.more = listing.more; return }
+    if listing.method == "skills/list" { listing.params = skills_params(a) }
+    if listing.method == "experimentalFeature/list" { reviewer_menu(mut a,listing.name) }
+    else { request(mut a,listing.method,listing.params,listing.name) }
+}
+priv fn publish_list(mut a: session.App,name: str) {
+    if name != a.listing.name { return }
+    a.listing.id = ""
+    a.listing.results = std.mem.take(mut a.options)
+    a.picker = name.clone()
+}
+
+pub fn switch_thread(mut a: session.App, method: str, params: str) {
+    if a.busy || !a.steering.is_empty() || !a.queued.is_empty() { a.hint = "Finish the current turn and queue first"; return }
+    if !a.ready || a.demo { a.hint = "Requires a live Codex connection"; return }
+    a.start_method = method.clone()
+    a.placed = false
+    request(mut a,method,params,"thread")
+    a.ready = false
+}
+
+priv fn restore_history(mut a: session.App, thread: std.json.Value) {
+    let turns = thread.get("turns") ?? .Null
+    a.catch_up = session.CatchUp {}
+    a.last_turn = ""
+    a.live_shells.clear()
+    for i in 0..turns.len() { restore_turn(mut a,turns.at(i) ?? .Null) }
+    a.turn_id = ""
+}
+priv fn restore_turn(mut a: session.App,turn: std.json.Value) {
+    if field(turn,"status") == "completed" { session.count_turn(mut a,true) }
+    a.turn_id = field(turn,"id")
+    a.last_turn = a.turn_id.clone()
+    a.turn_start = a.entries.len()
+    let start = turn.get("startedAt") ?? .Null
+    let sec = start.as_u64() ?? 0
+    let fallback = if sec < 9223372036 { sec*1000 } else { 0u64 }
+    let patches = ""
+    let items = turn.get("items") ?? .Null
+    for j in 0..items.len() {
+        let item = items.at(j) ?? .Null
+        if field(item,"type") == "userMessage" { restore_message(mut a,item,fallback) }
+        else { patches.push(restore_item(mut a,item,fallback)) }
+    }
+    if !patches.is_empty() { session.patch(mut a,patches,true) }
+    let finish = turn.get("completedAt") ?? .Null
+    let last = finish.as_u64() ?? 0
+    if last > 0 && last < 9223372036 && a.turn_start < a.entries.len() && a.entries[a.turn_start].role == .User {
+        a.entries[a.turn_start].ended = last*1000
+    }
+}
+priv fn message_text(content: std.json.Value) -> str {
+    let message = ""
+    for k in 0..content.len() {
+        let part = content.at(k) ?? .Null
+        if field(part,"type") == "text" { message.push(field(part,"text")) }
+        else { message.push("[attachment]") }
+    }
+    message
+}
+priv fn restore_message(mut a: session.App,item: std.json.Value,fallback: u64) {
+    let _ = message_read(mut a,field(item,"clientId"))
+    let content = item.get("content") ?? .Null
+    let message = message_text(content)
+    // Codex can compact before it records the message that opened the turn.
+    let only_compacted = for k in a.turn_start..a.entries.len() { if a.entries[k].kind != .ContextCompaction { break false } } else { true }
+    if only_compacted { a.turn_start = a.entries.len() }
+    let ts = item.get("startedAtMs") ?? .Null
+    let role: session.Role = .User
+    if saved_answer(message) is .Some(replies) {
+        message = restore_answers(mut a,replies)
+        if message.is_empty() { return }
+        if a.entries.len() > a.turn_start { role = .Notice }
+    }
+    let said = session.spoken_text(message)
+    if said is .Some(words) { message = words.clone() }
+    a.entries.push(session.Entry { role,id:field(item,"id"), spoken:said is .Some(_), steered:a.entries.len() > a.turn_start, text: move message, started: ts.as_u64() ?? fallback,turn: a.turn_id.clone(),images: content_images(content),skills: content_skills(content) })
+    let last = a.entries.len()-1
+    session.stash(mut a.blobs,mut a.entries[last])
+}
+// Returns the patch of a finished edit, for the diff of its turn.
+priv fn restore_item(mut a: session.App,item: std.json.Value,fallback: u64) -> str {
+    let decoded = try std.json.decode<Item>(item.encode())
+    if decoded is .Ok(value) {
+        on_item(mut a,value,true,0,0,fallback)
+        if field(item,"status") == "inProgress" { resume_shell(mut a,value) }
+        if value.r#type == "fileChange" && field(item,"status") == "completed" && value.changes is .Some(changes) { return patch_text(changes) }
+    }
+    ""
+}
+
+priv fn load_thread(mut a: session.App, result: std.json.Value) {
+    let thread = result.get("thread") ?? .Null
+    let id = field(thread,"id")
+    if id.is_empty() { session.disconnected(mut a); return }
+    a.inventory = session.Inventory {}
+    let again = a.thread_id == id
+    if !again { a.denials.clear(); cancel_naming(mut a) }
+    a.thread_id = move id
+    a.vacant = false
+    a.away = ""
+    let temporary = thread.get("ephemeral") ?? .Null
+    a.ephemeral = temporary.as_bool() ?? false
+    a.legacy = field(thread,"historyMode") == "legacy"
+    a.shells.clear()
+    a.guard = protection(result)
+    let chosen = if a.reviewers.selected == a.guard.reviewer { a.reviewers.selected.clone() } else { "" }
+    a.reviewers = session.Reviewers { selected:move chosen }
+    let folder = field(result,"cwd")
+    // The list of recent sessions stays on screen until the new one is here.
+    let known = session.Insights {}
+    if a.info.recent_scope == "All" || a.project.is_empty() || a.project == folder { session.share_recent(a.info,mut known) }
+    if a.start_method == "thread/start" && !a.placed && !folder.is_empty() { a.launched = folder.clone() }
+    a.project = move folder
+    a.model = field(result,"model")
+    a.provider = field(result,"modelProvider")
+    a.effort = field(result,"reasoningEffort")
+    a.tier = field(result,"serviceTier")
+    a.policy = ""
+    a.permission = ""
+    a.plan_known = false
+    a.tag = field(thread,"name")
+    a.entries.clear()
+    session.trim(mut a.blobs,0)
+    a.book = session.ReviewBook {}
+    a.dirty = false
+    a.planning = false
+    a.kind = .Code
+    a.working_diff = ""
+    a.working_issue = ""
+    // Each new/resumed conversation has its own App. Keep anything the user
+    // added to its composer while waiting for the server to return the ID.
+    a.queue_paused = false
+    a.skills.clear()
+    forget_mentions(mut a)
+    // One that was still being looked into has to be asked for again.
+    if again && !a.goal.next.is_empty() { a.goal.draft = "/goal ${a.goal.next}" } else if !again { a.goal.draft = "" }
+    if std.mem.replace(mut a.held,.None) is .Some(held) { session.give_back(mut a,held) }
+    a.goal.next = ""
+    a.goal.ask = false
+    a.goal.edit = false
+    a.token_count = 0
+    a.growth.clear()
+    a.usage = session.Usage {}
+    session.new_ledger_thread(mut a.ledger)
+    a.info = move known
+    a.inbox.clear()
+    a.replying.clear()
+    a.answer_start = ""
+    a.branch = field(thread.get("gitInfo") ?? .Null,"branch")
+    a.focus = .Chat
+    a.following = true
+    a.ready = true
+    session.voice_off(mut a)
+    a.generation += 1
+    a.recovered_batch = ""
+    if a.pages.complete { install_history(mut a) }
+    else { a.pages = session.Pages {}; restore_history(mut a,thread) }
+    resume_turn(mut a,thread)
+    // It already got the choices that a turn has carried.
+    let mine = session.unsent(a)
+    if again { drop_changed(mut a) }
+    else {
+        a.begun = session.Start { picks:a.picks.clone(),reviewer:a.reviewers.selected.clone(),model:a.model.clone(),effort:a.effort.clone(),tier:a.tier.clone(),
+            changed:a.begun.changed || a.start_method != "thread/start" }
+    }
+    a.carried = session.Unsent {}
+    apply_picks(mut a)
+    if again { a.unsent = mine }
+    show_warnings(mut a)
+    a.version += 1
+}
+
+priv fn read_config(mut a: session.App, result: std.json.Value) {
+    let cfg = result.get("config") ?? .Null
+    a.config = field(cfg,"model_reasoning_summary")
+    if a.config.is_empty() { a.config = "auto" }
+    a.config_version = ""
+    let layers = result.get("layers") ?? .Null
+    for j in 0..layers.len() {
+        let layer = layers.at(j) ?? .Null
+        let name = layer.get("name") ?? .Null
+        if field(name,"type") == "user" { a.config_version = field(layer,"version") }
+    }
+    if a.config_status != "Overridden" {
+        a.config_status = if !a.config_retry.is_empty() { "Unsaved" }
+            else if a.config_version.is_empty() { "Read only" }
+            else { "Ready" }
+    }
+}
+
+pub fn load_summary(mut a: session.App) {
+    if !a.ready || a.demo || a.writing || a.config_status == "Loading" { return }
+    a.config_status = "Loading"
+    request(mut a,"config/read","{\"includeLayers\":true}")
+}
+
+pub fn retry_summary(mut a: session.App) {
+    if !a.config_retry.is_empty() && !a.config_version.is_empty() {
+        let value = a.config_retry.clone()
+        write_summary(mut a,value)
+    } else { load_summary(mut a) }
+}
+
+pub fn write_summary(mut a: session.App, value: str) {
+    if a.demo || !a.ready || a.config_version.is_empty() || a.writing || a.config_status == "Loading" {
+        a.hint = "Waiting for a writable Codex config version"
+        return
+    }
+    let version = std.json.encode(a.config_version)
+    let encoded = std.json.encode(value)
+    let params = "{\"keyPath\":\"model_reasoning_summary\",\"value\":$encoded,\"mergeStrategy\":\"replace\",\"expectedVersion\":$version}"
+    request(mut a,"config/value/write",params,value)
+    a.writing = true
+    a.config_status = "Saving"
+    a.config_retry = value.clone()
+}
+
+priv fn read_list(mut a: session.App, method: str, context: str, result: std.json.Value) {
+    let data = result.get("data") ?? .Null
+    a.options.clear()
+    if method == "hooks/list" {
+        read_hooks(mut a,data)
+        publish_list(mut a,context)
+        return
+    }
+    for i in 0..data.len() { list_row(mut a,method,data.at(i) ?? .Null) }
+    if method == "thread/list" { a.listing.cursor = field(result,"nextCursor") }
+    if method == "skills/list" {
+        a.skills = a.options.clone()
+        if context == "refresh" { a.hint = "Reloaded ${a.skills.len()} skills"; return }
+        if context == "complete" { a.skills_ready = true; return }
+    }
+    if !context.is_empty() { publish_list(mut a,context) }
+}
+priv fn list_row(mut a: session.App,method: str,item: std.json.Value) {
+    let id = field(item,"id")
+    let name = field(item,"name")
+    match method {
+        "permissionProfile/list" => {
+            let allowed = item.get("allowed") ?? .Null
+            if allowed.as_bool() ?? false { option(mut a,id,field(item,"description"),id) }
+        }
+        "thread/backgroundTerminals/list" => option(mut a,field(item,"command"),field(item,"cwd"),field(item,"processId"))
+        "thread/list" => {
+            let preview = session.plain_text(field(item,"preview"))
+            if id.is_empty() || !field(item,"parentThreadId").is_empty() { return }
+            a.options.push(session.Choice { label:if !name.is_empty() { name.clone() } else if !preview.is_empty() { preview.clone() } else { id.clone() },
+                description:field(item,"cwd"),value:id.clone(),updated:number(item,"updatedAt") ?? 0 })
+        }
+        "modelProvider/list" => option(mut a,name,id,id)
+        "skills/list" => {
+            let children = item.get("skills") ?? .Null
+            for k in 0..children.len() {
+                let child = children.at(k) ?? .Null
+                let enabled = child.get("enabled") ?? .Null
+                if enabled.as_bool() ?? true { option(mut a,field(child,"name"),field(child,"description"),field(child,"path")) }
+            }
+        }
+        _ => option(mut a,name,field(item,"description"),id)
+    }
+}
+
+priv fn route_response(mut a: session.App, call: session.Call, result: std.json.Value, err: std.json.Value) -> bool {
+    if call.context.starts_with("recap/") { recap_response(mut a,call.context,call.method,result,err); return true }
+    if call.context.starts_with("naming/") { naming_response(mut a,call.context,call.method,result,err); return true }
+    // Do not apply a late profile, name or goal to a different session.
+    if call.generation != a.generation && !call.method.starts_with("config/") && !call.method.starts_with("feedback/") { return true }
+    if call.context == "pages" {
+        if call.id != a.pages.request || a.pages.thread.is_empty() { return false }
+        let before = a.pages.preview.len()
+        paged(mut a,call.method,result,err)
+        // Intermediate pages only buffer history and queue the next request.
+        // Completion or failure releases the buffer and changes the screen.
+        if !a.pages.thread.is_empty() { return before != a.pages.preview.len() }
+        a.version += 1
+        return true
+    }
+    if call.context.starts_with("usage/") { usage_reply(mut a,call,result,err); return true }
+    a.version += 1
+    if call.method == "model/list" { models_reply(mut a,call,result,err); return true }
+    if call.id == a.listing.id && (!err.is_null() || !result.is_object() || call.method.ends_with("/list") && !(result.get("data") ?? .Null).is_array()) {
+        let error = field(err,"message")
+        a.listing.error = if error.is_empty() { "Invalid list response" } else { error.clone() }
+        a.listing.id = ""
+        a.reviewers.menu = ""
+        return true
+    }
+    // The first of these that knows the call takes it, whether it failed or not.
+    if turn_reply(mut a,call,result,err) || feature_reply(mut a,call,result,err) || thread_reply(mut a,call,result,err) { return true }
+    if call.method == "thread/archive" { a.ready = true }
+    if call.method == "config/value/write" { a.writing = false }
+    if field(err,"message").is_empty() { succeeded(mut a,call,result) } else { refused(mut a,call,field(err,"message")) }
+    true
+}
+// Replies about who reviews, voice, agents and messages into a running turn.
+priv fn turn_reply(mut a: session.App,call: session.Call,result: std.json.Value,err: std.json.Value) -> bool {
+    let method = call.method.clone()
+    if call.context == "reviewers" && (method == "experimentalFeature/list" || method == "configRequirements/read" || method == "permissionProfile/list") {
+        reviewer_response(mut a,method,result)
+        return true
+    }
+    if method.starts_with("thread/realtime/") || method.starts_with("account/voiceSettings/") {
+        voice_reply(mut a,method,call.context,result,err)
+        return true
+    }
+    if method == "turn/settings/update" {
+        if call.context.starts_with("agent-reviewer/") { agent_reviewer_updated(mut a,call.context,result,err) }
+        else { turn_reviewer_updated(mut a,call.context,result,err) }
+        return true
+    }
+    if method == "thread/settings/update" {
+        if call.context == HELD { held_reply(mut a,result,err) } else { reviewer_updated(mut a,call.context,result,err) }
+        return true
+    }
+    if call.context.starts_with("agent/") { agent_told(mut a,call,field(err,"message")); return true }
+    if method == "turn/steer" {
+        if call.context.starts_with("async/") { answer_taken(mut a,call.context,field(result,"turnId")) }
+        else { steer_answered(mut a,call.context,field(result,"turnId"),err); send_returned(mut a) }
+        return true
+    }
+    false
+}
+priv fn agent_told(mut a: session.App,call: session.Call,problem: str) {
+    if problem.is_empty() { return }
+    a.hint = problem.clone()
+    if call.text.is_empty() { return }
+    session.return_note(mut a,call.context[6..].clone(),call.text)
+    a.hint = "Not sent. $problem   m Edit message"
+}
+// Replies to the parts of Forel that keep their own place in a longer exchange.
+priv fn feature_reply(mut a: session.App,call: session.Call,result: std.json.Value,err: std.json.Value) -> bool {
+    let method = call.method.clone()
+    let context = call.context.clone()
+    if context == "rewind" {
+        if method == "thread/revert" { rewound(mut a,result,err) } else { rewind_checked(mut a,result,err) }
+        return true
+    }
+    if context == "seek" { seek_reply(mut a,method,result,err); return true }
+    if context == "trees" || context.starts_with("tree/") { trees_reply(mut a,method,context,result,err); return true }
+    if context.starts_with("default/") { default_reply(mut a,method,context,result,err); return true }
+    if context.starts_with("plugin/") { plugin_reply(mut a,method,context,result,err); return true }
+    if context.starts_with("mentions/") { mentions_reply(mut a,context,result,err); return true }
+    if context.starts_with("hooks/") { hooks_reply(mut a,context,err); return true }
+    if context == "keys" || context.starts_with("keys/") { keys_reply(mut a,context,result,err); return true }
+    if context == "mcp" { mcp_reply(mut a,method,result,err); return true }
+    if context == "delete" { delete_reply(mut a,method,result,err); return true }
+    if context == "moved" { return true }
+    if context == "gate" { gate_reply(mut a,method,result,err); return true }
+    false
+}
+// Replies about opening a conversation and its history, and those that mean
+// something else when they fail.
+pub fn diagnostics_params(a: session.App,path: str) -> str {
+    let params = "{\"classification\":\"bug\",\"includeLogs\":true"
+    if !a.thread_id.is_empty() { params.push(",\"threadId\":${std.json.encode(a.thread_id)}") }
+    if !path.is_empty() { params.push(",\"savePath\":${std.json.encode(path)}") }
+    params.push("}")
+    params
+}
+// The file goes into the feedback folder of Codex, where stock Codex puts it.
+// That folder is made first, and the reply to that asks for the file.
+pub fn save_diagnostics(mut a: session.App) {
+    if a.codex_home.is_empty() { a.hint = "Codex did not say where it keeps its files"; return }
+    let dir = "${a.codex_home}/feedback"
+    request(mut a,"fs/createDirectory","{\"path\":${std.json.encode(dir)},\"recursive\":true}","feedback/$dir/codex-diagnostics-${a.now_ms}.zip")
+    if a.demo || !a.ready { return }
+    a.hint = "Saving diagnostics…"
+}
+priv fn thread_reply(mut a: session.App,call: session.Call,result: std.json.Value,err: std.json.Value) -> bool {
+    let method = call.method.clone()
+    let context = call.context.clone()
+    let problem = field(err,"message")
+    let dropped = dropped_thread(err)
+    if context == "thread" && !err.is_null() && dropped.is_empty() { not_opened(mut a,problem); return true }
+    if (context == "thread" || context.starts_with("reload/")) && !dropped.is_empty() { page_history(mut a,context,dropped); return true }
+    if context.starts_with("reload/") { reloaded(mut a,context[7..].clone(),result,problem); return true }
+    if context == "unarchive" { unarchived(mut a,err); return true }
+    if method == "thread/approveGuardianDeniedAction" { denial_approved(mut a,context,problem); return true }
+    if method == "fs/createDirectory" && context.starts_with("feedback/") {
+        if err.is_null() { request(mut a,"feedback/save",diagnostics_params(a,context[9..].clone())) }
+        else { a.hint = "Could not create the feedback folder. $problem" }
+        return true
+    }
+    if method.starts_with("fs/") && context.starts_with("goal/") { goal_file_reply(mut a,context,result,err); return true }
+    if method == "account/rateLimits/read" { limits_reply(mut a,result,err); return true }
+    if method == "thread/shellCommand" {
+        if !err.is_null() { shell_refused(mut a,context,problem) }
+        return true
+    }
+    false
+}
+priv fn refused(mut a: session.App,call: session.Call,problem: str) {
+    let method = call.method.clone()
+    if call.context == "release" { a.closing = false; a.ready = true; a.next_name = "" }
+    if method == "thread/compact/start" && a.compacting { session.finish_turn(mut a) }
+    if method == "config/read" { a.config_status = "Failed"; a.config_version = "" }
+    if method == "config/value/write" { a.config_version = ""; load_summary(mut a) }
+    if method.starts_with("thread/goal/") { goal_refused(mut a,call.context) }
+    if call.context.starts_with("select/") { access_kept(mut a) }
+    a.hint = problem.clone()
+    session.notice(mut a,problem)
+}
+priv fn succeeded(mut a: session.App,call: session.Call,result: std.json.Value) {
+    if call.context == "thread" { opened(mut a,result); return }
+    match call.method {
+        "thread/unsubscribe" => if call.context == "release" { a.closed = true } else { listed(mut a,call,result) }
+        "thread/backgroundTerminals/clean" => a.hint = "Background terminals stopped"
+        "thread/goal/set" => {
+            record_goal(mut a,result.get("goal") ?? .Null)
+            if call.context.starts_with("new/") { a.goal.files = session.GoalFiles {}; a.goal.images.clear() }
+            a.hint = if call.context == "interrupt" { "Goal paused  /goal resume to continue" } else { "Goal updated" }
+        }
+        "thread/goal/clear" => goal_cleared(mut a,call.context,result)
+        "thread/goal/get" => goal_answered(mut a,call.context,result.get("goal") ?? .Null)
+        "feedback/save" | "feedback/upload" => {
+            let report = feedback_report(call.method,result)
+            session.notice(mut a,report)
+            a.hint = report.clone()
+        }
+        "config/read" => read_config(mut a,result)
+        "config/value/write" => summary_written(mut a,call.context,result)
+        "thread/name/set" => {
+            a.tag = call.text.clone()
+            a.hint = "Thread renamed"
+        }
+        "thread/archive" => replace_thread(mut a)
+        "account/read" => account_reply(mut a,result)
+        "config/mcpServer/reload" => a.hint = "MCP reload requested"
+        // Its turn reports from here.
+        "thread/compact/start" => ()
+        _ => listed(mut a,call,result)
+    }
+}
+priv fn listed(mut a: session.App,call: session.Call,result: std.json.Value) {
+    if call.context == ACCESS { access_reply(mut a,call.text,result) }
+    else { read_list(mut a,call.method,call.context,result) }
+}
+priv fn goal_cleared(mut a: session.App,context: str,result: std.json.Value) {
+    if context == "replace" { start_goal(mut a); return }
+    record_goal(mut a,.Null)
+    let cleared = result.get("cleared") ?? .Null
+    a.hint = if cleared.as_bool() ?? false { "Goal cleared" } else { "No active goal" }
+}
+priv fn goal_answered(mut a: session.App,context: str,goal: std.json.Value) {
+    record_goal(mut a,goal)
+    let objective = field(goal,"objective")
+    if context == "new" { goal_found(mut a,goal) }
+    else if context == "edit" && !objective.is_empty() { draft_goal(mut a,objective) }
+    else if objective.is_empty() { a.hint = "No active goal" }
+    else { session.notice(mut a,objective) }
+}
+priv fn feedback_report(method: str,result: std.json.Value) -> str {
+    let path = field(result,"savedPath")
+    let receipt = field(result,"threadId")
+    if method == "feedback/save" && !path.is_empty() { "Diagnostics saved to $path" }
+    else if method == "feedback/upload" && !receipt.is_empty() { "Diagnostics sent to OpenAI   $receipt" }
+    else { "Codex did not confirm diagnostics" }
+}
+priv fn summary_written(mut a: session.App,value: str,result: std.json.Value) {
+    a.config_version = field(result,"version")
+    if field(result,"status") == "okOverridden" {
+        a.config_status = "Overridden"
+        a.config_retry = ""
+        a.hint = "Saved, but another Codex config layer takes precedence"
+        request(mut a,"config/read","{\"includeLayers\":true}")
+    } else if a.config_version.is_empty() {
+        load_summary(mut a)
+    } else {
+        a.config_status = "Saved"
+        a.config_retry = ""
+        a.summary = value.clone()
+        a.config = value.clone()
+        a.hint = "Saved to Codex"
+    }
+}

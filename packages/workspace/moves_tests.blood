@@ -1,0 +1,190 @@
+namespace desk
+
+// A conversation with something in it, as Codex reported it.
+priv fn moving_talk(id: str) -> Workspace {
+    let w = create(prefs.defaults(),false)
+    w.a.ready = true
+    w.a.thread_id = id.clone()
+    w.a.project = "/work/one"
+    w.a.provider = "B"
+    w.a.model = "shared"
+    w.a.effort = "high"
+    w.a.tier = "flex"
+    w.a.entries.push(session.Entry { role:.User,text:"Hello" })
+    w
+}
+priv fn last_asked(w: Workspace) -> str { w.a.outbox[w.a.outbox.len()-1].clone() }
+priv fn asked_params(w: Workspace) -> std.json.Value { (std.json.Value.parse(last_asked(w)) ?? .Null).get("params") ?? .Null }
+priv fn param(p: std.json.Value,key: str) -> str { let v = p.get(key) ?? .Null; v.as_str() ?? "" }
+priv fn go(mut w: Workspace,mut d: Sides,action: str,target: str) {
+    w.navigation = action.clone()
+    w.destination = target.clone()
+    change_thread(mut w,mut d)
+}
+
+test "a branch keeps the provider, model, speed and level in use" {
+    let w = moving_talk("source")
+    let d = Sides {}
+    go(mut w,mut d,"fork","")
+    let p = asked_params(w)
+    assert last_asked(w).contains("thread/fork") && param(p,"threadId") == "source"
+    assert param(p,"modelProvider") == "B" && param(p,"model") == "shared" && param(p,"serviceTier") == "flex"
+    assert param(p.get("config") ?? .Null,"model_reasoning_effort") == "high"
+    // A goal starts over only where the conversation itself moves.
+    assert !last_asked(w).contains("deferGoalContinuation")
+    // A choice that no turn has carried yet wins, and is there once.
+    let x = moving_talk("source")
+    engine.pick_model(mut x.a,"mine")
+    engine.pick_effort(mut x.a,"low")
+    let none = Sides {}
+    go(mut x,mut none,"fork","")
+    let q = asked_params(x)
+    assert param(q,"modelProvider") == "B" && param(q,"model") == "mine" && !last_asked(x).contains("shared")
+    assert param(q.get("config") ?? .Null,"model_reasoning_effort") == "low"
+}
+
+test "a conversation takes its provider and its goal to another folder" {
+    let w = moving_talk("source")
+    let d = Sides {}
+    go(mut w,mut d,"move","/work/two")
+    engine.folder_found(mut w.a,"/work/two",["/work/two"])
+    engine.receive(mut w.a,"{\"id\":${w.a.rpc[w.a.rpc.len()-1].id},\"result\":{\"data\":[]}}")
+    engine.receive(mut w.a,"{\"id\":${w.a.rpc[w.a.rpc.len()-1].id},\"result\":{\"config\":{\"projects\":{\"/work/two\":{\"trust_level\":\"trusted\"}}}}}")
+    let p = asked_params(w)
+    assert last_asked(w).contains("thread/fork") && param(p,"cwd") == "/work/two" && param(p,"threadId") == "source"
+    assert param(p,"modelProvider") == "B" && param(p,"model") == "shared"
+    let goal = p.get("deferGoalContinuation") ?? .Null
+    assert goal.as_bool() ?? false
+    // The original is there to go back to: it is neither archived nor deleted.
+    assert d.mains.len() == 1 && d.mains[0].a.thread_id == "source" && d.mains[0].a.outbox.is_empty()
+}
+
+// What Codex reports about access. The profile keeps its name throughout.
+priv fn access_reply(id: str,cwd: str,roots: str,sandbox: str,rest: str = "\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\"") -> str {
+    "\"result\":{\"thread\":{\"id\":\"$id\",\"turns\":[]},\"cwd\":\"$cwd\",\"model\":\"shared\",\"modelProvider\":\"B\",\"runtimeWorkspaceRoots\":$roots,\"activePermissionProfile\":{\"id\":\":workspace\"},\"sandbox\":$sandbox,$rest}"
+}
+priv fn answer_last(mut w: Workspace,body: str) { engine.receive(mut w.a,"{\"id\":${w.a.rpc[w.a.rpc.len()-1].id},$body}") }
+const NARROW: str = "{\"type\":\"workspaceWrite\",\"writableRoots\":[\"/data\"],\"networkAccess\":false,\"excludeSlashTmp\":true}"
+priv fn guarded_talk(folder: str) -> Workspace {
+    let w = moving_talk("source")
+    w.a.project = folder.clone()
+    w.a.guard = session.Guard { policy:"\"on-request\"",reviewer:"user",profile:":workspace",roots:"[\"$folder\"]",sandbox:NARROW.clone() }
+    w
+}
+priv fn branched(body: str) -> (Workspace,Sides) {
+    let w = guarded_talk("/work/one")
+    let d = Sides {}
+    go(mut w,mut d,"fork","")
+    answer_last(mut w,body)
+    sync_threads(mut w,mut d)
+    (move w,move d)
+}
+priv fn moved_with(from: str,to: str,body: str) -> (Workspace,Sides) {
+    let w = guarded_talk(from)
+    let d = Sides {}
+    go(mut w,mut d,"move",to)
+    engine.folder_found(mut w.a,to,[to.clone()])
+    answer_last(mut w,"\"result\":{\"data\":[]}")
+    answer_last(mut w,"\"result\":{\"config\":{\"projects\":{\"$to\":{\"trust_level\":\"trusted\"}}}}")
+    answer_last(mut w,body)
+    sync_threads(mut w,mut d)
+    (move w,move d)
+}
+// The original is on screen and usable again, and the copy is given up.
+priv fn kept_original(w: Workspace,d: Sides,why: str) -> bool {
+    let sent = std.text.join(w.a.outbox,"\n")
+    w.a.thread_id == "source" && w.a.ready && d.mains.is_empty() && w.a.hint.contains(why) && !sent.contains("\"source\"") &&
+        sent.contains("thread/unsubscribe") && sent.contains("thread/archive") && sent.contains("\"copy\"")
+}
+
+test "a branch waits until a change of access is confirmed" {
+    let w = guarded_talk("/work/one")
+    let d = Sides {}
+    w.a.reviewers.updating = true
+    w.prompt.set_text("/fork Try again")
+    submit(mut w)
+    assert w.navigation.is_empty() && w.a.hint == engine.SETTLING && w.prompt.text() == "/fork Try again"
+    // From the list of thread actions as well.
+    go(mut w,mut d,"fork","")
+    assert w.a.thread_id == "source" && w.a.outbox.is_empty() && d.mains.is_empty() && w.a.hint == engine.SETTLING
+    w.a.reviewers.updating = false
+    go(mut w,mut d,"fork","")
+    assert d.mains.len() == 1 && last_asked(w).contains("thread/fork")
+}
+
+test "a branch with other access than its original is not used" {
+    let same = "[\"/work/one\"]"
+    let (w,d) = branched(access_reply("copy","/work/one",same,NARROW))
+    assert w.a.thread_id == "copy" && d.mains.len() == 1 && d.mains[0].a.thread_id == "source"
+    for (body,why) in [
+        (access_reply("copy","/work/one",same,NARROW.replace("\"/data\"","\"/data\",\"/other\"")),"/other"),
+        (access_reply("copy","/work/one",same,NARROW.replace("\"excludeSlashTmp\":true","\"excludeSlashTmp\":false")),"temporary"),
+        (access_reply("copy","/work/one",same,NARROW.replace("\"networkAccess\":false","\"networkAccess\":true")),"network"),
+        (access_reply("copy","/work/one",same,"{\"type\":\"dangerFullAccess\"}"),"more"),
+        (access_reply("copy","/work/one",same,"null"),"what it could change"),
+        (access_reply("copy","/work/one","[\"/work/one\",\"/other\"]",NARROW),"folders"),
+        (access_reply("copy","/work/one","[]",NARROW),"folders"),
+        (access_reply("copy","/work/two",same,NARROW),"/work/two"),
+        (access_reply("copy","/work/one",same,NARROW,"\"approvalPolicy\":\"never\",\"approvalsReviewer\":\"user\""),"approval"),
+        (access_reply("copy","/work/one",same,NARROW,"\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"auto_review\""),"reviewer")] {
+        let (x,e) = branched(body)
+        assert kept_original(x,e,why) && x.a.hint.starts_with("Not forked")
+    }
+    // Access chosen here for the next message goes into the request, so more is no surprise.
+    let y = guarded_talk("/work/one")
+    let f = Sides {}
+    engine.pick_permission(mut y.a,session.FULL_ACCESS)
+    go(mut y,mut f,"fork","")
+    answer_last(mut y,access_reply("copy","/work/one",same,"{\"type\":\"dangerFullAccess\"}").replace(":workspace",session.FULL_ACCESS))
+    sync_threads(mut y,mut f)
+    assert y.a.thread_id == "copy" && f.mains.len() == 1
+}
+
+test "a move under the same profile name does not add anything to change" {
+    let (w,d) = moved_with("/work/one","/far",access_reply("copy","/far","[\"/far\"]",NARROW))
+    assert w.a.thread_id == "copy" && d.mains.is_empty() && w.a.hint.contains("Working in far")
+    // The new folder can be listed as well.
+    let (v,_) = moved_with("/work/one","/far",access_reply("copy","/far","[\"/far\"]",NARROW.replace("\"/data\"","\"/data\",\"/far\"")))
+    assert v.a.thread_id == "copy"
+    for (body,why) in [
+        (access_reply("copy","/far","[\"/far\"]",NARROW.replace("\"/data\"","\"/data\",\"/other\"")),"/other"),
+        (access_reply("copy","/far","[\"/far\"]","{\"type\":\"dangerFullAccess\"}"),"more"),
+        (access_reply("copy","/far","[]",NARROW),"which folders")] {
+        let (x,e) = moved_with("/work/one","/far",body)
+        assert kept_original(x,e,why) && x.a.hint.starts_with("Stayed in this folder")
+    }
+    // From inside a repository to the folder around it, whose own .git is then only a file like others.
+    let (y,g) = moved_with("/work/one","/work",access_reply("copy","/work","[\"/work\"]",NARROW))
+    assert kept_original(y,g,".git") && y.a.hint.contains("/work/one")
+    let (z,_) = moved_with("/work/one","/work/one/sub",access_reply("copy","/work/one/sub","[\"/work/one/sub\"]",NARROW))
+    assert z.a.thread_id == "copy"
+}
+
+test "declined trust leaves the first prompt with the user" {
+    for menu in [TRUST,UNTRUSTED] {
+        let w = create(prefs.defaults(),false)
+        let d = Sides {}
+        w.a.began = "/work/app"
+        open_with(mut w,"go on",[],"")
+        engine.enter_first(mut w.a,false)
+        engine.receive(mut w.a,"{\"id\":1,\"result\":{}}")
+        engine.folder_found(mut w.a,"/work/app",["/work/app"],true)
+        answer_last(mut w,"\"result\":{\"config\":{\"projects\":{${if menu == TRUST { "" } else { "\"/work/app\":{\"trust_level\":\"untrusted\"}" }}}}}")
+        sync(mut w)
+        assert w.menu == menu && w.items[0].label == (if menu == TRUST { "Do not open it" } else { "Open it without its settings" })
+        // Esc is a no to either question.
+        press(mut w,terminal.KEY_ESCAPE)
+        sync(mut w)
+        sync_threads(mut w,mut d)
+        assert w.menu.is_empty() && stranded(w) && !w.opening.send && w.prompt.text() == "go on" && !sent_turn(w)
+        assert !std.text.join(w.a.outbox,"\n").contains("thread/start")
+        // Sent by hand it asks again, and then goes out once.
+        submit(mut w)
+        engine.folder_found(mut w.a,"/work/app",["/work/app"],true)
+        answer_last(mut w,"\"result\":{\"config\":{\"projects\":{\"/work/app\":{\"trust_level\":\"trusted\"}}}}")
+        answer_last(mut w,"\"result\":{\"thread\":{\"id\":\"n\",\"turns\":[]},\"cwd\":\"/work/app\"}")
+        w.loaded_thread = "n"
+        sync(mut w)
+        assert sent_turn(w) && w.prompt.is_empty()
+    }
+}

@@ -1,0 +1,43 @@
+namespace desk
+
+test "for two seconds after an interrupt Ctrl-C keeps the draft, whatever stopped the turn" {
+    for way in ["Ctrl-C","Esc","mouse","command","remapped","decline"] {
+        let b = bench()
+        if way == "command" { b.write("/interrupt") } else { b.write("half a thought") }
+        b.wait(3000)
+        match way {
+            "Ctrl-C" => b.tap('c',CTRL)
+            "Esc" => b.tap(terminal.KEY_ESCAPE)
+            "mouse" => b.click(.Stop)
+            "command" => b.tap(terminal.KEY_ENTER)
+            "remapped" => {
+                set_keys(mut b.w,[session.Remap { id:"chat.interrupt_turn",keys:["f6"] }])
+                b.tap(terminal.KEY_F1+5)
+            }
+            _ => {
+                b.ask(RUN.replace("\"decline\"","\"cancel\""))
+                b.wait(3000)
+                b.tap('n')
+                assert b.w.a.requests.is_empty() && b.w.a.outbox[b.w.a.outbox.len()-1].contains("cancel")
+            }
+        }
+        assert b.w.a.stopping || way == "decline"
+        // Codex is done before the second press of a double Ctrl-C.
+        session.finish_turn(mut b.w.a)
+        if way == "command" { b.write("half a thought",0) }
+        b.wait(300)
+        b.tap('c',CTRL)
+        assert b.w.prompt.text() == "half a thought" && !b.w.a.quit
+        b.wait(2000)
+        b.tap('c',CTRL)
+        assert b.w.prompt.is_empty() && !b.w.a.quit
+    }
+}
+
+test "a stop that had nothing to stop leaves Ctrl-C alone" {
+    let b = idle_bench()
+    b.write("half")
+    stop(mut b.w)
+    b.tap('c',CTRL)
+    assert b.w.prompt.is_empty()
+}

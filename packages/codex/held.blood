@@ -1,0 +1,82 @@
+namespace engine
+
+// A message carries the access, model and speed you chose. A review, a goal and
+// compaction cannot, so a choice that no message has carried yet goes to Codex
+// first, and what was asked for waits here until Codex has it.
+
+priv fn hold(mut a: session.App,move held: session.Held) {
+    if settling(a) { give_up(mut a,held,SETTLING); return }
+    let access = a.unsent.permission || a.unsent.policy
+    let model = !a.model.is_empty() && (a.unsent.model || a.unsent.effort)
+    if !access && !model && !a.unsent.tier { let_go(mut a,held); return }
+    held.permission = a.permission.clone()
+    held.policy = a.policy.clone()
+    held.model = a.model.clone()
+    held.effort = a.effort.clone()
+    held.tier = a.picks.tier.clone()
+    let params = "{\"threadId\":${std.json.encode(a.thread_id)}"
+    if access && !a.permission.is_empty() { params.push(",\"permissions\":${std.json.encode(a.permission)}") }
+    if access && !a.policy.is_empty() { params.push(",\"approvalPolicy\":${std.json.encode(a.policy)}") }
+    if model { params.push(model_settings(a)) }
+    if a.unsent.tier && !a.picks.tier.is_empty() { params.push(",\"serviceTier\":${std.json.encode(wanted_tier(a))}") }
+    params.push("}")
+    request(mut a,"thread/settings/update",params,HELD)
+    a.held = .Some(move held)
+    a.hint = "Applying your ${unsent_name(a)} first…"
+}
+priv fn unsent_name(a: session.App) -> str {
+    let access = a.unsent.permission || a.unsent.policy
+    if !access { "model choices" } else if a.unsent.model || a.unsent.effort || a.unsent.tier { "choices" } else { "permissions" }
+}
+// The level belongs to the mode, which stays as it is.
+priv fn model_settings(a: session.App) -> str {
+    let model = std.json.encode(a.model)
+    let mode = if a.plan_known { "plan" } else { "default" }
+    let effort = if a.effort.is_empty() { "null" } else { std.json.encode(a.effort) }
+    ",\"model\":$model,\"collaborationMode\":{\"mode\":\"$mode\",\"settings\":{\"model\":$model,\"reasoning_effort\":$effort,\"developer_instructions\":null}}"
+}
+const HELD: str = "held"
+
+priv fn let_go(mut a: session.App,held: session.Held) {
+    if held.method == COMPACT { start_compacting(mut a); return }
+    let .Some(review) = held.review else { request(mut a,held.method,held.params,held.context); return }
+    if a.busy { give_up(mut a,held,"Wait for the turn to finish"); return }
+    a.review_instructions = held.instructions.clone()
+    a.review_target = held.target.clone()
+    begin_turn(mut a,review.text,.Review,false,review.editable)
+}
+priv fn give_up(mut a: session.App,held: session.Held,why: str) {
+    session.give_back(mut a,held)
+    a.hint = why.clone()
+}
+
+// Codex answers once the settings hold. An unchanged one gets no notice.
+priv fn held_reply(mut a: session.App,result: std.json.Value,err: std.json.Value) {
+    let .Some(held) = std.mem.replace(mut a.held,.None) else { return }
+    if !err.is_null() || !result.is_object() {
+        let why = field(err,"message")
+        give_up(mut a,held,"Not started. Your ${unsent_name(a)} were not accepted${if why.is_empty() { "" } else { ": $why" }}")
+        session.notice(mut a,a.hint.clone())
+        return
+    }
+    a.begun.changed = true
+    // One that changed again in the meantime has yet to go.
+    if a.permission == held.permission {
+        a.unsent.permission = false
+        if !held.permission.is_empty() && !session.uses_profile(a.guard,held.permission) { a.guard.profile = held.permission.clone(); a.guard.sandbox = "" }
+    }
+    if a.policy == held.policy {
+        a.unsent.policy = false
+        if !held.policy.is_empty() { a.guard.policy = std.json.encode(held.policy) }
+    }
+    if a.model == held.model && a.effort == held.effort { a.unsent.model = false; a.unsent.effort = false }
+    if a.picks.tier == held.tier { a.unsent.tier = false }
+    a.hint = ""
+    hold(mut a,move held)
+}
+
+pub fn review(mut a: session.App,prompt: str,editable: str) {
+    let target = std.mem.take(mut a.review_target)
+    let asked = session.Queued { text:prompt.clone(),kind:.Review,editable:editable.clone() }
+    hold(mut a,session.Held { review:.Some(move asked),instructions:a.review_instructions.clone(),target })
+}

@@ -1,0 +1,565 @@
+namespace engine
+
+priv fn number(v: std.json.Value,key: str) -> Option<u64> {
+    let n = v.get(key) ?? .Null
+    n.as_u64()
+}
+priv fn usage_snapshot(v: std.json.Value) -> session.Usage {
+    let last = v.get("last") ?? .Null
+    let total = v.get("total") ?? .Null
+    session.Usage { context: number(last,"totalTokens"), capacity: number(v,"modelContextWindow"),
+        last_input: number(last,"inputTokens"), last_cached: number(last,"cachedInputTokens"), last_output: number(last,"outputTokens"),
+        total: number(total,"totalTokens"), input: number(total,"inputTokens"), cached: number(total,"cachedInputTokens"),
+        writes: number(total,"cacheWriteInputTokens"), output: number(total,"outputTokens"), reasoning: number(total,"reasoningOutputTokens") }
+}
+
+priv fn agent(mut a: session.App,id: str,parent: str) -> u64 {
+    let i = session.agent_index(a,id)
+    if i == a.info.agents.len() {
+        a.info.agents.push(session.Agent { id: id.clone(),parent: parent.clone() })
+        a.info.unnamed.push(id.clone())
+        a.info.agents_version += 1
+    }
+    else if !parent.is_empty() { a.info.agents[i].parent = parent.clone() }
+    i
+}
+
+priv fn keep(mut text: str,value: str) { if !value.is_empty() { text = value.clone() } }
+// Codex's word for the state of an agent is read here and nowhere else.
+pub fn agent_state(word: str) -> session.AgentState {
+    match word {
+        "unknown" => .Unknown
+        "pendingInit" => .PendingInit
+        "running" => .Running
+        "waiting" => .Waiting
+        "completed" => .Completed
+        "shutdown" => .Shutdown
+        "interrupted" => .Interrupted
+        "errored" => .Errored
+        "notFound" => .NotFound
+        _ => .Other(word.clone())
+    }
+}
+
+priv fn agent_item(mut a: session.App,item: Item,source: u64,owner_thread: str = "") {
+    a.info.agents_version += 1
+    if item.r#type == "subAgentActivity" { agent_activity(mut a,item,source,owner_thread); return }
+    let tool = value_or_empty(item.tool)
+    let sender = value_or_empty(item.senderThreadId)
+    let parent = if sender.is_empty() { a.thread_id.clone() } else { sender.clone() }
+    let owner = if tool == "spawnAgent" { parent.clone() } else { "" }
+    let ids = item.receiverThreadIds ?? []
+    let states = item.agentsStates ?? .Null
+    if states is .Object { keys,.. } {
+        for k in 0..keys.len() { if !ids.contains(keys[k]) { ids.push(keys[k].clone()) } }
+    }
+    for id in ids {
+        if id.is_empty() || id == a.thread_id { continue }
+        let i = agent(mut a,id,owner)
+        let row = a.info.agents[i].clone()
+        if tool == "spawnAgent" || tool == "followupTask" {
+            keep(mut row.assignment,value_or_empty(item.prompt))
+            keep(mut row.model,value_or_empty(item.model))
+            row.source = source
+            if row.state == .Unknown || tool == "followupTask" { row.state = .PendingInit }
+        }
+        let state = states.get(id) ?? .Null
+        let said = field(state,"status")
+        if !said.is_empty() { row.state = agent_state(said) }
+        keep(mut row.result,field(state,"message"))
+        row.revision += 1
+        a.info.agents[i] = move row
+    }
+}
+priv fn agent_activity(mut a: session.App,item: Item,source: u64,owner_thread: str) {
+    let id = value_or_empty(item.agentThreadId)
+    if id.is_empty() || id == a.thread_id { return }
+    let i = agent(mut a,id,"")
+    let row = a.info.agents[i].clone()
+    if row.parent.is_empty() { row.parent = if owner_thread.is_empty() { a.thread_id.clone() } else { owner_thread.clone() } }
+    if source > 0 && row.source == 0 { row.source = source }
+    keep(mut row.path,value_or_empty(item.agentPath))
+    keep(mut row.model,value_or_empty(item.model))
+    let kind = value_or_empty(item.kind)
+    if kind == "started" { row.state = .Running }
+    else if kind == "completed" || kind == "interrupted" { row.state = agent_state(kind); row.action = "" }
+    row.revision += 1
+    a.info.agents[i] = move row
+}
+
+priv fn runtime_status(mut row: session.Agent,v: std.json.Value) {
+    let kind = field(v,"type")
+    if kind == "active" {
+        let flags = v.get("activeFlags") ?? .Null
+        row.state = if flags.len() > 0 { .Waiting } else { .Running }
+    } else if kind == "systemError" { row.state = .Errored }
+}
+
+// Saved history can say that an agent started without saying how it ended.
+// An idle agent has no turn running, so its last turn holds the answer.
+priv fn unsettle(mut a: session.App,i: u64,v: std.json.Value) {
+    let kind = field(v,"type")
+    let id = a.info.agents[i].id.clone()
+    if kind != "idle" && kind != "notLoaded" || session.agent_finished(a.info.agents[i]) {
+        for j in 0..a.info.unsettled.len() { if a.info.unsettled[j] == id { let _ = a.info.unsettled.remove(j) ?? { return }; return } }
+        return
+    }
+    if !a.info.unsettled.contains(id) { a.info.unsettled.push(move id) }
+}
+
+priv fn settle(mut a: session.App,data: std.json.Value,call: session.Read) {
+    let i = session.agent_index(a,call.target)
+    if i == a.info.agents.len() || a.info.agents[i].revision != call.revision { return }
+    let row = a.info.agents[i].clone()
+    let turn = data.at(0) ?? .Null
+    let status = field(turn,"status")
+    if status == "inProgress" { return }
+    if turn.is_null() {
+        // It never got to work. While the task runs, it still may.
+        if a.busy { return }
+        status = "interrupted"
+    }
+    row.state = if status == "completed" || status == "interrupted" { agent_state(status) } else { .Errored }
+    let items = turn.get("items") ?? .Null
+    for j in 0..items.len() {
+        let item = items.at(j) ?? .Null
+        if field(item,"type") == "agentMessage" { keep(mut row.result,field(item,"text")) }
+    }
+    if row.state == .Errored { keep(mut row.result,field(turn.get("error") ?? .Null,"message")) }
+    let started = number(turn,"startedAt") ?? 0
+    let ended = number(turn,"completedAt") ?? 0
+    if started > 0 && ended >= started && ended < 9223372036 { row.started = started*1000; row.ended = ended*1000 }
+    row.action = ""
+    row.action_id = ""
+    row.revision += 1
+    a.info.agents[i] = move row
+    a.info.agents_version += 1
+}
+
+// A thread that only writes a recap or a name. It is no conversation or agent.
+pub fn temporary(a: session.App,id: str) -> bool { !id.is_empty() && (id == a.recap.thread || id == a.naming.thread) }
+
+priv fn metadata(mut a: session.App,t: std.json.Value,revision: u64) {
+    let id = field(t,"id")
+    let parent = field(t,"parentThreadId")
+    let source = t.get("source") ?? .Null
+    let sub = source.get("subAgent") ?? .Null
+    let spawn = sub.get("thread_spawn") ?? .Null
+    if parent.is_empty() { parent = field(spawn,"parent_thread_id") }
+    if id.is_empty() || id == a.thread_id || temporary(a,id) || field(t,"threadSource") == "tui_side_chat" { return }
+    if parent.is_empty() && session.agent_index(a,id) == a.info.agents.len() { return }
+    let i = agent(mut a,id,parent)
+    let row = a.info.agents[i].clone()
+    keep(mut row.name,field(t,"agentNickname"))
+    keep(mut row.role,field(t,"agentRole"))
+    keep(mut row.model,field(t,"model"))
+    keep(mut row.effort,field(t,"reasoningEffort"))
+    keep(mut row.folder,field(t,"cwd"))
+    keep(mut row.path,field(spawn,"agent_path"))
+    let direct = t.get("canAcceptDirectInput") ?? .Null
+    row.direct = direct.as_bool() ?? false
+    if row.assignment.is_empty() { row.assignment = session.plain_text(field(t,"preview")) }
+    let status = t.get("status") ?? .Null
+    let current = revision == row.revision
+    if current { runtime_status(mut row,status) }
+    a.info.agents[i] = move row
+    if current { unsettle(mut a,i,status) }
+    a.info.agents_version += 1
+}
+
+// Observe notifications only. Never claim a server request or subscribe to
+// another thread to populate a read-only view.
+pub fn observe(mut a: session.App,method: str,p: std.json.Value) {
+    if !a.ready || a.thread_id.is_empty() { return }
+    if method == "thread/started" {
+        let t = p.get("thread") ?? .Null
+        let parent = field(t,"parentThreadId")
+        if parent == a.thread_id || session.agent_depth(a,session.agent_index(a,parent)) > 0 { metadata(mut a,t,0) }
+        return
+    }
+    let id = field(p,"threadId")
+    let i = session.agent_index(a,id)
+    if i == a.info.agents.len() { return }
+    a.info.agents_version += 1
+    if method == "thread/status/changed" {
+        let status = p.get("status") ?? .Null
+        runtime_status(mut a.info.agents[i],status)
+        a.info.agents[i].revision += 1
+        unsettle(mut a,i,status)
+    } else if method == "thread/tokenUsage/updated" {
+        let usage = usage_snapshot(p.get("tokenUsage") ?? .Null)
+        a.info.agents[i].tokens = usage.total
+        a.info.agents[i].usage = move usage
+    } else if method == "thread/closed" {
+        if !session.agent_finished(a.info.agents[i]) { a.info.agents[i].state = .Shutdown }
+        a.info.agents[i].revision += 1
+    }
+}
+
+// Whether a usage update came with its typed event, which has all it says.
+pub fn typed_usage(target: Destination) -> bool {
+    target.method == "thread/tokenUsage/updated" && target.event is .Some(_)
+}
+// `observe` for a routed packet. `p` is read only when `typed_usage` is false.
+pub fn observe_routed(mut a: session.App,target: Destination,p: std.json.Value) {
+    if !typed_usage(target) { observe(mut a,target.method,p); return }
+    if !a.ready || a.thread_id.is_empty() { return }
+    if target.event is .Some(event) {
+        let i = session.agent_index(a,event.threadId)
+        if i == a.info.agents.len() { return }
+        a.info.agents_version += 1
+        let usage = if event.tokenUsage is .Some(v) { usage_snapshot(v) } else { usage_snapshot(.Null) }
+        a.info.agents[i].tokens = usage.total
+        a.info.agents[i].usage = move usage
+    }
+}
+
+pub fn reading(a: session.App,kind: str) -> bool {
+    for call in a.info.reads { if call.kind == kind { return true } }
+    false
+}
+pub fn reading_more(a: session.App) -> bool {
+    for call in a.info.reads { if call.kind == "recent" && call.target == "more" { return true } }
+    false
+}
+priv fn read_panel(mut a: session.App,kind: str,params: str,target: str = "") {
+    let method = match kind {
+        "recent" => "thread/list"
+        "discover" => "thread/loaded/list"
+        "goal" => "thread/goal/get"
+        "latest" | "older" => "thread/items/list"
+        "candidate" | "metadata" | "name" => "thread/read"
+        "ending" => "thread/turns/list"
+        _ => { return }
+    }
+    if !a.ready || a.demo || a.offline || reading(a,kind) { return }
+    let id = next_id(mut a)
+    let i = session.agent_index(a,target)
+    let revision = if i < a.info.agents.len() { a.info.agents[i].revision } else { 0u64 }
+    a.info.reads.push(session.Read { id: id.clone(),kind: kind.clone(),target: target.clone(),revision })
+    send_rpc(mut a,id,method,params)
+}
+pub fn cancel_read(mut a: session.App,kind: str) {
+    for i in 0..a.info.reads.len() {
+        if a.info.reads[i].kind == kind { let _ = a.info.reads.remove(i) ?? { return }; return }
+    }
+}
+pub fn recent(mut a: session.App,scope: str,query: str,more: bool) {
+    if !more {
+        cancel_read(mut a,"recent")
+    }
+    a.info.recent_query = query.clone()
+    a.info.recent_scope = scope.clone()
+    a.info.recent_error = ""
+    a.info.recent_loaded = true
+    let cwd = if scope == "All" { "null" } else { std.json.encode(a.project) }
+    let params = "{\"limit\":30,\"sortKey\":\"updated_at\",\"modelProviders\":[],$MINE,\"cwd\":$cwd"
+    if !query.is_empty() { params.push(",\"searchTerm\":${std.json.encode(query)}") }
+    if more { params.push(",\"cursor\":${std.json.encode(a.info.recent_cursor)}") }
+    params.push("}")
+    read_panel(mut a,"recent",params,if more { "more" } else { "" })
+}
+pub fn discover(mut a: session.App,cursor: str = "") {
+    a.info.agent_error = ""
+    let params = if cursor.is_empty() { "{\"limit\":50}" } else { "{\"limit\":50,\"cursor\":${std.json.encode(cursor)}}" }
+    read_panel(mut a,"discover",params)
+}
+pub fn get_goal(mut a: session.App) {
+    read_panel(mut a,"goal","{\"threadId\":${std.json.encode(a.thread_id)}}")
+}
+priv fn record_goal(mut a: session.App,g: std.json.Value) {
+    a.info.goal = field(g,"objective")
+    a.info.goal_state = field(g,"status")
+    if number(g,"tokenBudget") is .Some(budget) {
+        let used = number(g,"tokensUsed") ?? 0
+        a.info.goal_state.push("  $used/$budget tokens")
+    }
+}
+
+pub fn agent_page(mut a: session.App,more: bool) {
+    if reading(a,"older") || reading(a,"latest") || more && a.info.cursor.is_empty() { return }
+    let target = a.info.selected.clone()
+    if session.agent_depth(a,session.agent_index(a,target)) == 0 { return }
+    let size: u64 = if more { 100 } else { 25 }
+    let params = "{\"threadId\":${std.json.encode(target)},\"limit\":$size,\"sortDirection\":\"desc\""
+    if more { params.push(",\"cursor\":${std.json.encode(a.info.cursor)}") }
+    params.push("}")
+    a.info.history_error = ""
+    if !more {
+        let open: Vec<session.LiveItem> = []
+        for item in a.info.fresh { if item.open { open.push(item.clone()) } }
+        a.info.fresh = move open
+    }
+    read_panel(mut a,if more { "older" } else { "latest" },params,target)
+}
+pub fn inspect_agent(mut a: session.App,target: str) {
+    cancel_read(mut a,"latest")
+    cancel_read(mut a,"older")
+    cancel_read(mut a,"metadata")
+    a.info.selected = target.clone()
+    a.info.refresh_at = 0
+    a.info.transcript.clear()
+    a.info.fresh.clear()
+    a.info.transcript_version += 1
+    a.info.cursor = ""
+    a.info.history_error = ""
+    if !target.is_empty() { agent_page(mut a,false) }
+}
+
+// History is a snapshot. Replaying these items through on_item would route
+// child questions, plans and agent lifecycle changes into the root thread.
+priv fn transcript_item(v: std.json.Value) -> Option<session.Entry> {
+    let .Some(raw) = v.get_view("item") else { return .None }
+    let turn = field(v,"turnId")
+    let id = field(raw,"id")
+    if turn.is_empty() || id.is_empty() { return .None }
+    // Item IDs can repeat in other turns. Length-prefix the turn so arbitrary
+    // separators in either ID cannot collide.
+    let key = "${turn.len()}:$turn$id"
+    let started = number(raw,"startedAtMs") ?? number(v,"startedAtMs") ?? 0
+    let ended = number(raw,"completedAtMs") ?? number(v,"completedAtMs") ?? 0
+    let entry = session.Entry { role:.Tool,turn:move turn,id:move id,key:move key,started,ended,status:.Completed }
+    let kind = field(raw,"type")
+    if kind == "userMessage" {
+        entry.role = .User
+        if raw.get_view("content") is .Some(parts) {
+            for k in 0..parts.len() {
+                let .Some(part) = parts.at_view(k) else { continue }
+                if field(part,"type") == "text" { entry.text.push(field(part,"text")) }
+                else { entry.text.push("[attachment]") }
+            }
+            entry.images = content_images(parts)
+        }
+        entry.spoken = session.spoken_text(entry.text) is .Some(_)
+        entry.text = session.plain_text(entry.text)
+    } else if kind == "functionCallOutput" {
+        entry.title = field(raw,"name")
+        if raw.get_view("output") is .Some(output) { entry.text = output.as_str() ?? content_text(output) }
+    } else {
+        let item = std.json.decode<Item>(raw.encode()) ?? { return .None }
+        if !fill_entry(mut entry,item) { return .None }
+    }
+    .Some(move entry)
+}
+// False for a kind of item that has nothing to show.
+priv fn fill_entry(mut entry: session.Entry,item: Item) -> bool {
+    let kind = item.r#type
+    if item.status is .Some(status) && !status.is_empty() { entry.status = entry_status(status) }
+    if kind == "agentMessage" || kind == "plan" || kind == "exitedReviewMode" {
+        entry.role = if kind == "plan" { .Plan } else { .Assistant }
+        entry.text = if kind == "exitedReviewMode" { value_or_empty(item.review) } else { value_or_empty(item.text) }
+        if item.questions is .Some(questions) { question_titles(mut entry.text,questions) }
+        return true
+    }
+    let title = tool_title(item) ?? { return false }
+    let done = entry.status != .InProgress && entry.status != .Running
+    let (started,ended) = (entry.started,entry.ended)
+    project_tool(mut entry,item,move title,done,started,ended)
+    true
+}
+
+priv fn transcript_index(entries: Vec<session.Entry>, key: str) -> Option<u64> {
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        if entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn read_items(mut a: session.App,data: std.json.Value,cursor: str,call: session.Read) {
+    let i = session.agent_index(a,call.target)
+    let more = call.kind == "older"
+    if !data.is_array() { a.info.history_error = "Invalid agent history"; return }
+    let rows: Vec<session.Entry> = []
+    let prefix = a.info.transcript.len()
+    // The wire page is newest first. Keep that copy of any in-page duplicate.
+    for k in 0..data.len() {
+        let .Some(v) = data.at_view(k) else { continue }
+        let item = transcript_item(v) ?? { continue }
+        if transcript_index(rows,item.key) is .Some(_) { continue }
+        if transcript_index(a.info.transcript,item.key) is .Some(at) {
+            if more { continue }
+            if at < prefix { prefix = at }
+            if is_fresh(a,item.key) { rows.push(a.info.transcript[at].clone()); continue }
+            keep_view(mut item,a.info.transcript[at])
+        }
+        session.stash(mut a.blobs,mut item)
+        if !more && rows.is_empty() && a.info.fresh.is_empty() { note_latest(mut a,i,item,call.revision) }
+        rows.push(move item)
+    }
+    rows.reverse()
+    if more {
+        rows.append_move(std.mem.take(mut a.info.transcript))
+        a.info.transcript = move rows
+        a.info.cursor = if cursor == a.info.cursor { "" } else { cursor.clone() }
+    } else { join_page(mut a,move rows,prefix,cursor) }
+    if a.info.cursor.is_empty() { seal_note(mut a,i) }
+    a.info.transcript_version += 1
+}
+// What a refresh must not undo.
+priv fn keep_view(mut item: session.Entry,old: session.Entry) {
+    item.fold = old.fold
+    item.summary_fold = old.summary_fold
+    // A refresh repeats inline images that already have names.
+    if old.images.len() != item.images.len() { return }
+    for j in 0..old.images.len() { if old.images[j].starts_with("blob:") { item.images[j] = old.images[j].clone() } }
+}
+priv fn note_latest(mut a: session.App,i: u64,item: session.Entry,revision: u64) {
+    let title = match item.role {
+        .User => "Assignment"
+        .Plan => "Plan"
+        .Assistant => item.text.clone()
+        _ => if item.summary.is_empty() { session.command_text(item.title) } else { item.summary.clone() }
+    }
+    a.info.agents[i].activity = move title
+    if item.role == .Assistant && a.info.agents[i].state == .Completed && revision == a.info.agents[i].revision {
+        a.info.agents[i].result = item.text.clone()
+    }
+}
+// Refresh replaces the overlapping suffix. Only an actual shared item
+// connects the older prefix and its cursor to this new page.
+priv fn join_page(mut a: session.App,move rows: Vec<session.Entry>,shared: u64,cursor: str) {
+    let prefix = if shared == a.info.transcript.len() { 0u64 } else { shared }
+    // What came in since is not in the page, or not finished there. Each
+    // such item keeps its place before the next one that both have.
+    let place = rows.len()
+    let k = a.info.transcript.len()
+    while k > prefix {
+        k -= 1
+        let mine = a.info.transcript[k]
+        if transcript_index(rows,mine.key) is .Some(at) { place = at }
+        else if is_fresh(a,mine.key) { rows.insert(place,mine.clone()) ?? { continue } }
+    }
+    a.info.transcript.truncate(prefix)
+    a.info.transcript.append_move(move rows)
+    if prefix == 0 { a.info.cursor = cursor.clone() }
+}
+
+// The conversation with an agent opens with what it was asked. Say so when
+// that text is not available, instead of starting with its first command.
+priv fn seal_note(mut a: session.App,i: u64) {
+    if a.info.transcript.is_empty() || !session.agent_sealed(a.info.agents[i]) { return }
+    for e in a.info.transcript { if e.role == .User || e.key == "sealed" { return } }
+    let task = session.agent_task(a.info.agents[i])
+    a.info.transcript.insert(0,session.Entry { key:"sealed",role:.User,status:.Sealed,text:move task }) ?? { return }
+}
+
+priv fn panel_failure(mut a: session.App,kind: str,message: str) {
+    if kind == "recent" { a.info.recent_error = message.clone() }
+    else if kind == "latest" || kind == "older" { a.info.history_error = message.clone() }
+    else if kind == "goal" { a.info.goal_state = message.clone() }
+    else if kind == "name" || kind == "ending" { return }
+    else { a.info.agent_error = message.clone() }
+}
+
+priv fn panel_reply(mut a: session.App,target: Destination) -> bool {
+    let id = target.id
+    let i = for n in 0..a.info.reads.len() { if a.info.reads[n].id == id { break n } } else { return false }
+    let call = a.info.reads.remove(i) ?? { return true }
+    if call.kind == "latest" || call.kind == "older" || call.kind == "metadata" {
+        if call.target != a.info.selected || session.agent_depth(a,session.agent_index(a,call.target)) == 0 { return true }
+    }
+    let result = target.result
+    if result.is_null() {
+        let why = field(target.error,"message")
+        panel_failure(mut a,call.kind,if why.is_empty() { "Invalid response" } else { why.clone() })
+        return true
+    }
+    let data = result.get("data") ?? .Null
+    let cursor = field(result,"nextCursor")
+    match call.kind {
+        "recent" => read_recent(mut a,data,cursor,call.target == "more")
+        "discover" => read_candidates(mut a,data,cursor)
+        "metadata" | "candidate" | "name" => {
+            let t = result.get("thread") ?? .Null
+            if field(t,"id") == call.target { metadata(mut a,t,call.revision) }
+        }
+        "goal" => record_goal(mut a,result.get("goal") ?? .Null)
+        "ending" => if data.is_array() { settle(mut a,data,call) }
+        "latest" | "older" => {
+            read_items(mut a,data,cursor,call)
+            // The prompt is the oldest item, so fetch the rest without being asked.
+            if a.info.history_error.is_empty() && !a.info.cursor.is_empty() && a.info.transcript.len() < 400 { agent_page(mut a,true) }
+        }
+        _ => ()
+    }
+    true
+}
+priv fn read_recent(mut a: session.App,data: std.json.Value,cursor: str,more: bool) {
+    // The old rows stayed until now, so a refresh never empties the list.
+    a.info.recent_known = true
+    if !more { a.info.recent.clear() }
+    for j in 0..data.len() {
+        let t = data.at(j) ?? .Null
+        let tid = field(t,"id")
+        if tid.is_empty() || !field(t,"parentThreadId").is_empty() { continue }
+        let name = field(t,"name")
+        if name.is_empty() { name = session.plain_text(field(t,"preview")) }
+        if name.is_empty() { name = tid.clone() }
+        a.info.recent.push(session.Choice { label: move name,description: field(t,"cwd"),value: move tid,updated: number(t,"updatedAt") ?? 0 })
+    }
+    a.info.recent_cursor = cursor.clone()
+}
+priv fn read_candidates(mut a: session.App,data: std.json.Value,cursor: str) {
+    for j in 0..data.len() {
+        let v = data.at(j) ?? .Null
+        let tid = v.as_str() ?? ""
+        if tid.is_empty() || tid == a.thread_id || temporary(a,tid) || a.info.candidates.contains(tid) { continue }
+        a.info.candidates.push(tid.clone())
+    }
+    if !cursor.is_empty() { discover(mut a,cursor) }
+}
+
+pub fn tick_panels(mut a: session.App,now: u64,details: bool) -> bool {
+    let dirty = false
+    let j = a.info.reads.len()
+    while j > 0 {
+        j -= 1
+        if a.info.reads[j].started == 0 { a.info.reads[j].started = now }
+        if a.offline || now >= a.info.reads[j].started+12_000_000_000 {
+            let call = a.info.reads.remove(j) ?? { continue }
+            panel_failure(mut a,call.kind,if a.offline { "Disconnected" } else { "Request timed out" })
+            dirty = true
+        }
+    }
+    if !a.ready || a.offline || a.demo { return dirty }
+    look_up_agents(mut a)
+    if details && !a.info.selected.is_empty() && now >= a.info.refresh_at && !reading(a,"metadata") { refresh_agent(mut a,now) }
+    dirty
+}
+// One at a time of each kind.
+priv fn look_up_agents(mut a: session.App) {
+    if !a.info.candidates.is_empty() && !reading(a,"candidate") {
+        let id = a.info.candidates.remove(0) ?? { return }
+        read_panel(mut a,"candidate","{\"threadId\":${std.json.encode(id)},\"includeTurns\":false}",id)
+    }
+    // Spawn events carry no nickname or role. Look each up once.
+    if !a.info.unnamed.is_empty() && !reading(a,"name") {
+        let id = a.info.unnamed.remove(0) ?? { return }
+        let i = session.agent_index(a,id)
+        if session.agent_depth(a,i) > 0 && a.info.agents[i].name.is_empty() {
+            read_panel(mut a,"name","{\"threadId\":${std.json.encode(id)},\"includeTurns\":false}",id)
+        }
+    }
+    if !a.info.unsettled.is_empty() && !reading(a,"ending") {
+        let id = a.info.unsettled.remove(0) ?? { return }
+        let i = session.agent_index(a,id)
+        if session.agent_depth(a,i) > 0 && !session.agent_finished(a.info.agents[i]) {
+            read_panel(mut a,"ending","{\"threadId\":${std.json.encode(id)},\"limit\":1,\"sortDirection\":\"desc\"}",id)
+        }
+    }
+}
+priv fn refresh_agent(mut a: session.App,now: u64) {
+    let id = a.info.selected.clone()
+    let i = session.agent_index(a,id)
+    if session.agent_depth(a,i) == 0 { return }
+    let first = a.info.refresh_at == 0
+    let state = a.info.agents[i].state.clone()
+    let working = state == .Running || state == .PendingInit
+    // Live events already keep a running agent current.
+    if !first && (a.info.agents[i].live || !working && state != .Waiting) { return }
+    read_panel(mut a,"metadata","{\"threadId\":${std.json.encode(id)},\"includeTurns\":false}",id)
+    if !first && working && a.info.history_error.is_empty() { agent_page(mut a,false) }
+    a.info.refresh_at = now+2_000_000_000
+}

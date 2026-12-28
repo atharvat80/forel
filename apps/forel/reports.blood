@@ -1,0 +1,84 @@
+namespace forel
+
+// Fetches what only OpenAI's backend knows, one request at a time. curl reads
+// its settings from a pipe, so the token never shows in a process list or on
+// disk. It goes to one host over HTTPS, and redirects are not followed.
+priv const BACKEND: str = "https://chatgpt.com/backend-api/wham/"
+priv const REPLY_ROOM: u64 = 16_777_216
+priv const REPORT_LIMIT: u64 = 25_000_000_000
+// Whose request is running. No id means none.
+@derive(Copy)
+priv struct Courier { id: u64 = 0, client: u64 = 0, serial: u64 = 0 }
+
+priv fn quoted(text: str) -> str { "\"${text.replace("\\","\\\\").replace("\"","\\\"").replace("\n","\\n").replace("\r","\\r")}\"" }
+priv fn curl_config(e: session.Errand) -> str {
+    let out = "url = ${quoted("$BACKEND${e.path}")}\nsilent\nproto = \"=https\"\nconnect-timeout = 5\nmax-time = 20\nmax-filesize = $REPLY_ROOM\nuser-agent = \"codex-cli\"\n"
+    out.push("header = ${quoted("Authorization: Bearer ${e.token}")}\nheader = ${quoted("ChatGPT-Account-ID: ${e.account}")}\n")
+    if e.fedramp { out.push("header = \"X-OpenAI-Fedramp: true\"\n") }
+    if !e.body.is_empty() { out.push("header = \"Content-Type: application/json\"\ndata = ${quoted(e.body)}\n") }
+    out.push("write-out = \"\\n%{http_code}\"\n")
+    out
+}
+// The status follows the body on a line of its own.
+priv fn split_reply(raw: str) -> (u64,str) {
+    let at = raw.rfind("\n") ?? { return (0,"") }
+    (std.num.parse_u64(raw[at+1..].trim()) ?? 0,raw[0..at].clone())
+}
+
+priv fn asks(a: session.App,run: Courier) -> bool { a.client == run.client && a.side.serial == run.serial && engine.wants_answer(a,run.id) }
+// The next request of this conversation, with what curl is told for it.
+priv fn take_from(mut a: session.App,mut run: Courier,mut config: std.bytes.Bytes) -> bool {
+    let e = engine.take_errand(mut a) ?? { return false }
+    run = Courier { id:e.id,client:a.client,serial:a.side.serial }
+    config.push_str(curl_config(e))
+    true
+}
+priv fn finish_report(mut w: desk.Workspace,mut sides: desk.Sides,mut run: Courier,status: u64,body: str) {
+    let done = std.mem.replace(mut run,Courier {})
+    if asks(w.a,done) { engine.errand_done(mut w.a,done.id,status,body); return }
+    for chat in mut sides.chats { if asks(chat.a,done) { engine.errand_done(mut chat.a,done.id,status,body); return } }
+    for other in mut sides.mains { if asks(other.a,done) { engine.errand_done(mut other.a,done.id,status,body); return } }
+}
+
+priv fn next_report(mut w: desk.Workspace,mut sides: desk.Sides,mut run: Courier,mut config: std.bytes.Bytes) -> bool {
+    if take_from(mut w.a,mut run,mut config) { return true }
+    for chat in mut sides.chats { if take_from(mut chat.a,mut run,mut config) { return true } }
+    for other in mut sides.mains { if take_from(mut other.a,mut run,mut config) { return true } }
+    false
+}
+priv fn still_asks(w: desk.Workspace,sides: desk.Sides,run: Courier) -> bool {
+    if asks(w.a,run) { return true }
+    for chat in sides.chats { if asks(chat.a,run) { return true } }
+    for other in sides.mains { if asks(other.a,run) { return true } }
+    false
+}
+// Moves the running request forward or starts the next one. True when a page
+// has something new to show.
+priv fn reports(mut w: desk.Workspace,mut sides: desk.Sides,mut runner: Job,mut run: Courier,now: u64) -> bool
+    needs { std.sys.Process, std.os.Libc } {
+    if run.id == 0 {
+        let config = std.bytes.Bytes.new()
+        if !next_report(mut w,mut sides,mut run,mut config) { return false }
+        let cmd = std.sys.command("curl")
+        // -q leaves out the user's own curl settings.
+        cmd.args = ["-q","-K","-"]
+        if runner.start(cmd,.Some(move config),Room { all:REPLY_ROOM+16,tick:REPLY_ROOM+17 },REPORT_LIMIT,now) { return false }
+        finish_report(mut w,mut sides,mut run,0,"")
+        return true
+    }
+    if runner.running() && !still_asks(w,sides,run) { runner.stop(); run = Courier {}; return false }
+    let raw = runner.tick(now).text() ?? { return false }
+    let (status,body) = split_reply(raw)
+    finish_report(mut w,mut sides,mut run,status,body)
+    true
+}
+
+test "the request keeps to one host and quotes what it carries" {
+    let text = curl_config(session.Errand { path:"usage/thread_usage/query",body:"{\"thread_ids\":[\"a\\\\b\"]}",token:"t.o.k",account:"acc" })
+    assert text.starts_with("url = \"https://chatgpt.com/backend-api/wham/usage/thread_usage/query\"\n") && text.contains("proto = \"=https\"")
+    assert text.contains("header = \"Authorization: Bearer t.o.k\"\n") && text.contains("header = \"ChatGPT-Account-ID: acc\"\n")
+    assert text.contains("data = \"{\\\"thread_ids\\\":[\\\"a\\\\\\\\b\\\"]}\"\n") && !text.contains("location") && !text.contains("Fedramp")
+    assert !curl_config(session.Errand { path:"profiles/me" }).contains("data =")
+    let (status,body) = split_reply("{\n}\n200")
+    assert status == 200 && body == "{\n}" && split_reply("").0 == 0 && split_reply("\n000").0 == 0
+}

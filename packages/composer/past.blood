@@ -1,0 +1,215 @@
+namespace composer
+
+// How much a composer remembers. It is enough to return to a paragraph
+// deleted a page of typing ago. Deleted pastes may take as much again.
+const EDITS: u64 = 4096
+const REMEMBERED: u64 = 4_194_304
+
+// The labels that one edit took out and put in, where they were at the time.
+priv struct Swap { step: u64, out: Vec<Fold>, into: Vec<Fold> }
+// Images that went away with a clear. When there was no text to clear, it lies
+// between two edits, after the one it names.
+priv struct Aside { step: u64, quiet: bool, images: Vec<str>, gone: bool = true, moved: bool = true, brought: Vec<str> = [] }
+
+// The library's history knows only text. This holds what belongs to the same
+// edits, by the number of the edit. Undo counts back and redo counts on.
+priv struct Past {
+    step: u64 = 0
+    // Undo stops here, because what it needs next was given up.
+    floor: u64 = 0
+    swaps: Vec<Swap> = []
+    // Every long paste that is in the text, or that undo or redo can return.
+    pastes: Vec<Paste> = []
+    made: u64 = 0
+    asides: Vec<Aside> = []
+}
+
+priv fn put_back(mut e: Editor,list: Vec<Fold>) {
+    for f in list {
+        let i = e.folds.len()
+        while i > 0 && e.folds[i-1].at > f.at { i -= 1 }
+        let _ = e.folds.insert(i,f) ?? {}
+    }
+}
+
+// Moves the labels along with one change of the text. A label that was in the
+// changed part is gone, and its remains are ordinary letters.
+priv fn follow(mut e: Editor,edit: tui.InputEdit,into: Vec<Fold> = []) {
+    let d = edit.delta
+    let out: Vec<Fold> = []
+    let i = e.folds.len()
+    while i > 0 {
+        i -= 1
+        let f = e.folds[i]
+        if f.at+f.size <= d.at { break }
+        if f.at >= d.at+d.deleted_len { e.folds[i].at = f.at-d.deleted_len+d.inserted_len }
+        else { let _ = e.folds.remove(i) ?? { continue }; out.push(f) }
+    }
+    if edit.kind == .Replace {
+        // A new edit ends what redo could return.
+        while !e.past.swaps.is_empty() && e.past.swaps[e.past.swaps.len()-1].step > e.past.step { let _ = e.past.swaps.pop() ?? { break } }
+        e.past.asides.retain(|a| a.gone)
+        e.past.step += 1
+        if out.is_empty() && into.is_empty() { return }
+        put_back(mut e,into)
+        e.past.swaps.push(Swap { step:e.past.step,out:move out,into:into.clone() })
+        return
+    }
+    let redo = edit.kind == .Redo
+    if redo { e.past.step += 1 }
+    let back: Vec<Fold> = for s in e.past.swaps { if s.step == e.past.step { break if redo { s.into.clone() } else { s.out.clone() } } } else { [] }
+    put_back(mut e,back)
+    for a in mut e.past.asides { if !a.quiet && a.step == e.past.step { a.gone = redo } }
+    if !redo { e.past.step -= 1 }
+}
+
+// How many edits undo or redo may go through at once. A clear is a step of
+// its own, and undo never passes the oldest edit that is still whole.
+priv fn reach(e: Editor,redo: bool) -> u64 {
+    let now = e.past.step
+    let most = if redo { STEPS } else { now-e.past.floor }
+    for a in e.past.asides {
+        if a.gone == redo { continue }
+        let away = if redo { paint.sub(a.step,now) } else { paint.sub(now,a.step) }
+        if redo && !a.quiet { away = paint.sub(away,1) }
+        // Next to it, a clear with text is the one edit to go through.
+        if away == 0 && !a.quiet { away = 1 }
+        most = paint.min(most,away)
+    }
+    most
+}
+
+// Undo or redo of a clear that had no text.
+priv fn quiet_step(mut e: Editor,redo: bool) -> bool {
+    let found = e.past.asides.len()
+    for i in 0..e.past.asides.len() {
+        let a = e.past.asides[i]
+        if !a.quiet || a.step != e.past.step || a.gone == redo { continue }
+        found = i
+        if redo { break }
+    }
+    if found == e.past.asides.len() { return false }
+    e.past.asides[found].gone = redo
+    true
+}
+
+// Empties the draft along with its images, as one edit that undo returns from.
+pub fn Editor.set_aside(mut e: Editor,mut images: Vec<str>) {
+    let quiet = e.is_empty()
+    if !quiet { let _ = e.replace_range(0,e.text().len(),"") }
+    if images.is_empty() { return }
+    let step = e.past.step
+    if quiet { e.past.asides.retain(|a| a.gone || !a.quiet || a.step != step) }
+    e.past.asides.push(Aside { step,quiet,images:std.mem.take(mut images) })
+    forget(mut e)
+}
+// Puts another message in place of the draft, with its own images. Undo returns
+// both, and takes along the images that came with it.
+pub fn Editor.swap_draft(mut e: Editor,text: str,mut images: Vec<str>,next: Vec<str>) {
+    let quiet = e.text() == text
+    if !quiet { let _ = e.replace_range(0,e.text().len(),text) }
+    let brought: Vec<str> = []
+    let left: Vec<str> = []
+    for path in next { if !images.contains(path) { brought.push(path.clone()) } }
+    for path in images { if !next.contains(path) { left.push(path.clone()) } }
+    images = next.clone()
+    if brought.is_empty() && left.is_empty() { return }
+    let step = e.past.step
+    if quiet { e.past.asides.retain(|a| a.gone || !a.quiet || a.step != step) }
+    e.past.asides.push(Aside { step,quiet,images:left,brought })
+    forget(mut e)
+}
+// Moves the images of every clear that undo or redo went through since the
+// last call. Only images that the clear took are ever added or removed.
+pub fn Editor.settle(mut e: Editor,mut images: Vec<str>) {
+    for i in 0..e.past.asides.len() {
+        let gone = e.past.asides[i].gone
+        if gone == e.past.asides[i].moved { continue }
+        let took: Vec<str> = []
+        for path in e.past.asides[i].images {
+            let here = images.contains(path)
+            if gone && here { took.push(path.clone()) }
+            if !gone && !here { images.push(path.clone()) }
+        }
+        e.past.asides[i].moved = gone
+        for path in e.past.asides[i].brought {
+            if !gone { images.retain(|x| x != path) } else if !images.contains(path) { images.push(path.clone()) }
+        }
+        if !gone { continue }
+        images.retain(|path| !took.contains(path))
+        // One that was removed by hand meanwhile stays removed.
+        e.past.asides[i].images = move took
+    }
+}
+
+// Lets go of pastes that neither the text nor undo or redo can show again.
+priv fn forget(mut e: Editor) {
+    if e.past.pastes.is_empty() && e.past.asides.is_empty() { return }
+    e.past.floor = paint.max(e.past.floor,paint.sub(e.past.step,e.buffer.undo_len()))
+    while true {
+        let gone = 0u64
+        while gone < e.past.swaps.len() && e.past.swaps[gone].step <= e.past.floor { gone += 1 }
+        e.past.swaps.drop_front(gone)
+        let floor = e.past.floor
+        e.past.asides.retain(|a| a.step > floor || a.quiet && a.step == floor)
+        // What only redo can return was all here a moment ago, so it is as
+        // much as fits already. It goes with the next edit.
+        if drop_pastes(mut e) <= REMEMBERED || e.past.swaps[0].step > e.past.step { return }
+        e.past.floor = e.past.swaps[0].step
+    }
+}
+// Keeps what the text or a step shows. Returns the size of what only steps do.
+priv fn drop_pastes(mut e: Editor) -> u64 {
+    let kept: Vec<u64> = []
+    for s in e.past.swaps {
+        for f in s.out { kept.push(f.paste) }
+        for f in s.into { kept.push(f.paste) }
+    }
+    let spare = 0u64
+    let i = e.past.pastes.len()
+    while i > 0 {
+        i -= 1
+        let id = e.past.pastes[i].id
+        if for f in e.folds { if f.paste == id { break true } } else { false } { continue }
+        if kept.contains(id) { spare += e.past.pastes[i].text.len() }
+        else { let _ = e.past.pastes.remove(i) ?? { continue } }
+    }
+    spare
+}
+
+// Every change of an editor's text is made by `splice` or `press`, so that
+// nothing tied to a place in it stays behind.
+priv fn splice(mut e: Editor,a: u64,b: u64,text: str,into: Vec<Fold> = []) -> bool {
+    let _ = e.buffer.replace_range(a,b,text)
+    let edit = e.buffer.take_last_edit() ?? { return false }
+    let placed: Vec<Fold> = []
+    for f in into { placed.push(Fold { paste:f.paste,n:f.n,at:edit.delta.at+f.at,size:f.size }) }
+    follow(mut e,edit,placed)
+    forget(mut e)
+    true
+}
+priv fn press(mut e: Editor,k: tui.KeyEvent) {
+    if k.kind == terminal.KEY_RELEASE { return }
+    if replaying(k) {
+        let log: Vec<tui.InputEdit> = []
+        let redo = forward(k)
+        if quiet_step(mut e,redo) { return }
+        travel(mut e.buffer,redo,mut log,reach(e,redo))
+        for edit in log { follow(mut e,edit) }
+        forget(mut e)
+        return
+    }
+    key(mut e.buffer,k)
+    let edit = e.buffer.take_last_edit() ?? { return }
+    let d = edit.delta
+    let (left,right) = whole(e,d.at,d.at+d.deleted_len)
+    if left != d.at || right != d.at+d.deleted_len {
+        // Part of a label changed. Take that back and change all of it, as
+        // the single edit that undo returns from.
+        let typed = e.buffer.text()[d.at..d.at+d.inserted_len].clone()
+        let _ = e.buffer.handle_key(tui.KeyEvent { code:'z',mods:terminal.MOD_CTRL })
+        if e.buffer.take_last_edit() is .Some(_) { let _ = splice(mut e,left,right,typed); return }
+    }
+    follow(mut e,edit)
+    forget(mut e)
+}

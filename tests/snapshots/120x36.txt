@@ -1,0 +1,36 @@
+
+  relay                       Fix reconnect handling
+  fix/reconnect               › The activity list sometimes duplicates a command when I wake my Mac. Can you reprodu…
+
+  Open                  1       ▸ Ran 1 command  1 failed
+  ◐ Fix reconnect
+    handling                  ◐ Main  3 agents  1 working, 1 failed, 1 done
+  + New thread                  ├ ● Atlas  Explorer  Inspecting the event cursor                   42s   18.2k   Open
+                                ├ ✓ Nova   Tester    All three regression tests passed.         1m 04s   22.4k   Open
+  ⌕ Search sessions             └ ✗ Vega   Worker    The websocket suite needs a free port.        38s     31k   Open
+
+  Recent                        The retry path reopened the stream at event 40 after the view had already rendered 41.
+    Offline replay              I moved the cursor outside the retry loop and added a guard before publish.
+
+                                  ts
+                                  if (event.id <= cursor) continue
+                                  cursor = event.id
+                                  publish(event)
+
+                                Scenario          Before         After                                                ▌
+                                ──────────────────────────────────────                                                ▌
+                                Wake from sleep   2 duplicates   Clean                                                ▌
+                                New session       Clean          Clean                                                ▌
+                                                                                                                      ▌
+                                The three reconnect tests pass. I still need to run the full integration suite.       ▌
+                                                                                                                      ▌
+                              ▪ Changed 2 files  +6  −2                                                     View diff ▌
+                                  src/client.ts      ■■■■■  +4  −2                                                    ▌
+                                  test/reconnect.ts  ■■■■■  +2                                                        ▌
+
+
+                              › Ask Codex or type / for commands
+
+
+  Settings   Shortcuts        Code   ▷ Replay   gpt-5.4 high   10% context            Shift-Tab mode   Ctrl-P commands
+

@@ -1,0 +1,7 @@
+Package {
+    name: "prefs"
+    deps: [
+        Dep { name: "session" }
+        Dep { name: "critters" }
+    ]
+}

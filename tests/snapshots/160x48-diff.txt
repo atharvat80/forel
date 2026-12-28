@@ -1,0 +1,48 @@
+                                                                │
+  relay  fix/reconnect  Fix reconnect handling        Settings  │  ‹ Back  Turn diff                                                          1 / 15  z Expand
+  › The activity list sometimes duplicates a command when I…    │
+                                                                │› ▾ src/client.ts  +4  −2
+  ▌ □ Compare output byte for byte                              │    @@ -42,3 +42,5 @@
+  ▌ □ Run the integration suite                                 │      42 -   const stream = open(url)          │   42 +   const stream = open(url, cursor)
+  ▌                                                             │      43     for await (const event of stream) │   43     for await (const event of stream)
+  ▌ Implement plan   Edit   Comment   Versions                  │           {                                   │        {
+  ▌                                                             │                                               │   44 +     if (event.id <= cursor)
+                                                                │                                               │      + continue
+  ▸ Steps  2 of 4 done  Preserve the event cursor               │                                               │   45 +     cursor = event.id
+                                                                │      44       publish(event)                  │   46       publish(event)
+    ▸ Thought for 8s  Tracing the retry path                    │    @@ -84,2 +86,2 @@
+    ▸ Edited src/client.ts  +2  −1                              │      84 -   return reconnect(url)             │   86 +   return reconnect(url, cursor)
+    ▸ Ran 1 command  1 failed                                   │  ▾ test/reconnect.ts  +2
+                                                                │    @@ -11,2 +11,4 @@
+  ◐ Main  3 agents  1 working, 1 failed, 1 done                 │                                               │   11 +   await disconnectAfter(41)
+    ├ ● Atlas  Inspecting the event cursor         42s   Open   │                                               │   12 +   expect(ids).toEqual([40, 41, 42])
+    ├ ✓ Nova   All three regression tests pas…  1m 04s   Open   │
+    └ ✗ Vega   The websocket suite needs a free…   38s   Open   │
+                                                              ▌ │
+    The retry path reopened the stream at event 40 after the  ▌ │
+    view had already rendered 41. I moved the cursor outside  ▌ │
+    the retry loop and added a guard before publish.          ▌ │
+                                                              ▌ │
+      ts                                                      ▌ │
+      if (event.id <= cursor) continue                        ▌ │
+      cursor = event.id                                       ▌ │
+      publish(event)                                          ▌ │
+                                                              ▌ │
+    Scenario          Before         After                    ▌ │
+    ──────────────────────────────────────                    ▌ │
+    Wake from sleep   2 duplicates   Clean                    ▌ │
+    New session       Clean          Clean                    ▌ │
+                                                              ▌ │
+    The three reconnect tests pass. I still need to run the   ▌ │
+    full integration suite.                                   ▌ │
+                                                              ▌ │
+  ▪ Changed 2 files  +6  −2                         View diff ▌ │
+      src/client.ts      ■■■■■  +4  −2                        ▌ │
+      test/reconnect.ts  ■■■■■  +2                            ▌ │
+                                                                │
+                                                                │
+  › Tab to reply…                                               │
+                                                                │  ↵ Fold file   w Scroll sideways
+                                                                │  c Add comment   f Comments    Tab Reply   y Copy   x Fold files    p Prev hunk  n Next hunk
+  Code   ▷ Replay   OpenAI gpt-5.4 high   10% context           │  Turn   Tree   g Files ▾   l Layout  Auto
+                                                                │

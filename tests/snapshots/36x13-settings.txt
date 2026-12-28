@@ -1,0 +1,13 @@
+  relay  Fix reconnect handling
+  ╭─ Settings ─────────────── ✕ ─╮
+  │  ‹  Appearance            ›  │
+  │  Auto matches the terminal.  │
+  │   Search all settings…       │
+  │                              │
+  │ › Theme              Auto  ▌ │
+  │   Density     Comfortable    │
+  │   Effects              On    │
+  │   Tips                 On    │
+  │ ←→ ↵ Change  Tab Group  Esc  │
+  ╰───────────────── ↓ 10 more ──╯
+  Code   ▷ Replay   gpt-5.4    10%

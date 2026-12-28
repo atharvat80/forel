@@ -1,0 +1,20 @@
+namespace forel
+
+// What the program offers, for tools/audit.py. Reading it from the program
+// keeps the audit from guessing at the source.
+@derive(std.Json)
+priv struct Described { name: str, alias: str = "", quiet: bool = false }
+@derive(std.Json)
+priv struct Catalog {
+    commands: Vec<Described> = []
+    stock_only: Vec<str> = []
+    preferences: Vec<str> = []
+}
+
+priv fn describe() -> u8 needs { std.os.Libc } {
+    let out = Catalog { stock_only:commands.STOCK_ONLY.split(" ") }
+    for item in commands.catalog() { out.commands.push(Described { name:item.label.clone(),alias:commands.alias(item.label),quiet:commands.quiet(item.label) }) }
+    for row in prefs.defaults().rows { out.preferences.push(row.key.name()) }
+    std.os.print("${std.json.encode(out)}\n") ?? { return 1 }
+    0
+}

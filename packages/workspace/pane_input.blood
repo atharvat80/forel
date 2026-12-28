@@ -1,0 +1,601 @@
+namespace desk
+
+// Back to the conversation, whatever stands in its column.
+priv fn leave_pane(mut p: Panes) { unfocus(mut p); close_reader(mut p) }
+priv fn unfocus(mut p: Panes) {
+    p.return_focus = .None
+    p.left.pinned = false
+    p.right.pinned = false
+    p.search = false
+    p.focus = ""
+    p.clicked = false
+    p.drawer = false
+}
+priv fn toggle_pane(mut w: Workspace,mut p: Panes,which: str) {
+    let left = p.dock_left > 0
+    let right = p.dock_right > 0
+    let hide = if which == "left" { left } else { right }
+    if p.drawer && p.focus == which { unfocus(mut p); return }
+    p.solo = false
+    let before = w.prefs.value(.Panes)
+    let columns = p.width+p.dock_left+p.dock_right
+    if p.toggled == which && p.toggled_to == before && p.toggled_cols == columns {
+        // Undone, so the layout is what it was, automatic or not.
+        w.prefs.set(.Panes,p.toggled_from)
+        p.toggled = ""
+        unfocus(mut p)
+        if !hide { p.focus = which.clone(); p.preferred = which.clone() }
+        return
+    }
+    if which == "left" { left = !left } else { right = !right }
+    let (l,r) = pane_widths(w.prefs,columns)
+    if !hide && columns < 64+l+r {
+        left = which == "left"
+        right = !left
+    }
+    if hide || columns >= 64+(if which == "left" { l } else { r }) {
+        w.prefs.set(.Panes,if left && right { "Both" } else if left { "Sessions" } else if right { "Inspector" } else { "Chat only" })
+        p.toggled = which.clone()
+        p.toggled_from = move before
+        p.toggled_to = w.prefs.value(.Panes)
+        p.toggled_cols = columns
+    }
+    unfocus(mut p)
+    if !hide { p.focus = which.clone(); p.preferred = which.clone() }
+}
+
+// Enter goes straight to another conversation when one is open. It can come
+// before the next frame, so the rows are read here and not when they are drawn.
+priv fn to_sessions(mut w: Workspace,mut d: Sides) {
+    let width = if d.panes.dock_left > 0 { d.panes.dock_left-1 } else { d.panes.width+d.panes.dock_right }
+    let next = sessions_panel(w,d,paint.max(24,width))
+    d.panes.left.lines = move next.lines
+    d.panes.left.seek = ""
+    d.panes.left.pinned = false
+    d.panes.left.top = 0
+    let at: Option<u64> = .None
+    for i in 0..d.panes.left.lines.len() {
+        let row = d.panes.left.lines[i]
+        if at is .Some(_) && row.heading { break }
+        if row.heading && row.value == "open" { at = .Some(i) }
+        else if at is .Some(_) && row.action == "thread" && !row.current { at = .Some(i); break }
+    }
+    d.panes.left.cursor = at ?? 0
+}
+
+priv fn usage_from_pane(mut w: Workspace,mut d: Sides,side: bool) {
+    // From a subagent's transcript, the page is about that subagent.
+    let who = if d.panes.reader { if side { d.chats[d.current].a.info.selected.clone() } else { w.a.info.selected.clone() } } else { "" }
+    leave_pane(mut d.panes)
+    if who.is_empty() { return }
+    if side { d.chats[d.current].page.agent = who } else { w.page.agent = who }
+}
+// Conversation, document, sessions, inspector.
+priv fn cycle_panes(mut w: Workspace,mut d: Sides,side: bool) {
+    let last = d.panes.focus.clone()
+    leave_pane(mut d.panes)
+    if last.is_empty() && beside(w) && !side {
+        if w.a.focus == .Chat { focus_doc(mut w,true); return }
+        focus_doc(mut w,false)
+    }
+    if last.is_empty() && d.panes.dock_left > 0 { d.panes.focus = "left" }
+    else if last != "right" && d.panes.dock_right > 0 { d.panes.focus = "right" }
+    else if last.is_empty() { w.a.hint = "Ctrl-X b Sessions   Ctrl-X i Inspector" }
+}
+// Whether a question takes over from the list of them.
+priv fn open_waiting(mut w: Workspace) -> bool {
+    if w.a.inbox.is_empty() { return false }
+    // The request in front has to be settled before another opens.
+    if !w.a.requests.is_empty() {
+        w.a.hint = if engine.asking(w.a) { "Answer this question first" } else { "Answer the approval first" }
+        return true
+    }
+    let id = w.a.inbox[0].id.clone()
+    show_question(mut w,id)
+    true
+}
+priv fn list_sessions_pane(mut w: Workspace,mut d: Sides,side: bool,questions: bool) {
+    d.panes.focus = "left"
+    d.panes.preferred = "left"
+    if !questions {
+        expand_section(mut d.panes.left,"open",true)
+        to_sessions(mut w,mut d)
+        return
+    }
+    expand_section(mut d.panes.left,"inbox",true)
+    d.panes.left.seek = "inbox"
+    if (if side { open_waiting(mut d.chats[d.current]) } else { open_waiting(mut w) }) { leave_pane(mut d.panes) }
+}
+// Whether the action was only about where the panes are.
+priv fn arrange_panes(mut w: Workspace,mut d: Sides,act: str) -> bool {
+    if act == "focus-info" {
+        d.panes.solo = false
+        d.panes.focus = "right"
+        d.panes.preferred = "right"
+        d.panes.search = false
+        return true
+    }
+    if act == "inspector" && d.visible && available(d) {
+        if d.panes.focus == "right" { leave_pane(mut d.panes) }
+        else { d.panes.focus = "right"; d.panes.search = false }
+        return true
+    }
+    if act != "left" && act != "inspector" { return false }
+    toggle_pane(mut w,mut d.panes,if act == "left" { "left" } else { "right" })
+    true
+}
+priv fn pane_actions(mut w: Workspace,mut d: Sides) {
+    let side = d.focused && available(d)
+    let act = w.pane_action.clone()
+    w.pane_action = ""
+    if side && !d.chats[d.current].pane_action.is_empty() {
+        act = d.chats[d.current].pane_action.clone()
+        d.chats[d.current].pane_action = ""
+    }
+    // Its page is open by now and has the keyboard, not a pane.
+    if act == "usage" { usage_from_pane(mut w,mut d,side); return }
+    if act.is_empty() || pane_modal(w,d) { return }
+    if act == "focus" { d.panes.solo = !d.panes.solo; leave_pane(mut d.panes); return }
+    if act == "cycle" { cycle_panes(mut w,mut d,side); return }
+    d.panes.clicked = false
+    if arrange_panes(mut w,mut d,act) { return }
+    d.panes.solo = false
+    d.panes.search = false
+    if act == "agent" {
+        unfocus(mut d.panes)
+        if side { open_reader(mut d.chats[d.current],mut d.panes) } else { open_reader(mut w,mut d.panes) }
+        return
+    }
+    close_reader(mut d.panes)
+    if act == "agents" {
+        leave_pane(mut d.panes)
+        if side { open_team(mut d.chats[d.current]) } else { open_team(mut w) }
+        return
+    }
+    if act == "questions" && pending(w,d) == 0 {
+        if side { d.chats[d.current].a.hint = "No pending questions" } else { w.a.hint = "No pending questions" }
+        return
+    }
+    if act == "sessions" || act == "questions" { list_sessions_pane(mut w,mut d,side,act == "questions"); return }
+    d.panes.focus = "right"
+    d.panes.preferred = "right"
+    d.panes.right.seek = act.clone()
+    expand_section(mut d.panes.right,act,true)
+}
+
+priv fn visit(mut w: Workspace,mut d: Sides,id: str) -> bool {
+    if w.a.thread_id != id && w.a.pages.thread != id {
+        w.navigation = "switch"
+        w.destination = id.clone()
+        change_thread(mut w,mut d)
+        if w.a.thread_id != id && w.a.pages.thread != id { return false }
+        d.parent = id.clone()
+        latest_side(mut d)
+    }
+    d.focused = false
+    true
+}
+priv fn open_attention(mut w: Workspace,mut d: Sides,thread: str,request: str) {
+    for j in 0..d.chats.len() {
+        if d.chats[j].a.thread_id != thread { continue }
+        let parent = d.chats[j].a.side.parent.clone()
+        let serial = d.chats[j].a.side.serial
+        if !visit(mut w,mut d,parent) { return }
+        shift_side(mut d,serial)
+        if !request.is_empty() { show_question(mut d.chats[j],request) }
+        return
+    }
+    if visit(mut w,mut d,thread) && !request.is_empty() { show_question(mut w,request) }
+}
+priv fn session_action(mut w: Workspace,mut d: Sides,row: PaneRow) {
+    let act = row.action
+    if act == "search" { expand_section(mut d.panes.left,"recent",true); d.panes.search = true; return }
+    if act == "search-clear" { d.panes.query.clear(); d.panes.search_at = 0; d.panes.search = false; return }
+    if act == "thread" && row.current && !d.focused {
+        thread_actions(mut w)
+        return
+    }
+    if act == "settings" || act == "help" {
+        d.focused = false
+        execute(mut w,act,row.value)
+        return
+    }
+    if act == "refresh" || act == "more" {
+        engine.recent(mut w.a,w.prefs.value(.Scope),d.panes.query.text(),act == "more")
+        return
+    }
+    leave_pane(mut d.panes)
+    if act == "thread" { let _ = visit(mut w,mut d,row.value) }
+    else if act == "side" {
+        let serial = std.num.parse_u64(row.value) ?? { return }
+        for j in 0..d.chats.len() {
+            if d.chats[j].a.side.serial != serial { continue }
+            let parent = d.chats[j].a.side.parent.clone()
+            if visit(mut w,mut d,parent) { shift_side(mut d,serial) }
+            return
+        }
+    } else if act == "question" {
+        let ids = std.json.decode<Vec<str>>(row.value) ?? { return }
+        if ids.len() == 2 { open_attention(mut w,mut d,ids[0],ids[1]) }
+    } else if act == "attention" { open_attention(mut w,mut d,row.value,"") }
+    else {
+        d.focused = false
+        execute(mut w,act,row.value)
+    }
+}
+
+priv fn reveal_activity(mut w: Workspace,i: u64) {
+    if i >= w.a.entries.len() { return }
+    let leader = session.group_leader(w.a.entries,i,w.a.activity)
+    w.a.entries[leader].summary_fold = 1
+    w.a.entries[i].fold = 1
+    w.jump_entry = i+1
+    invalidate_activity(mut w)
+}
+priv fn show_changed(mut w: Workspace,row: PaneRow) {
+    open_diff(mut w,std.num.parse_u64(row.value) ?? { return })
+    for k in 0..w.view.doc.paths.len() { if w.view.doc.paths[k] == row.field && k < w.view.doc.files.len() { go_to_file(mut w,k); break } }
+}
+priv fn inspector_action(mut w: Workspace,mut p: Panes,row: PaneRow) {
+    let act = row.action
+    if act == "discover" { engine.discover(mut w.a); return }
+    if act == "fetch-goal" { engine.get_goal(mut w.a); return }
+    if act == "main" {
+        // Back to this conversation from whatever took its place or its keys.
+        leave_pane(mut p)
+        close_team(mut w,true)
+        focus_doc(mut w,false)
+        return
+    }
+    if act == "agent" {
+        // Straight to what it did. Esc goes back to the conversation.
+        w.agent_target = row.value.clone()
+        unfocus(mut p)
+        open_reader(mut w,mut p)
+        return
+    }
+    if inspected(w,p) is .Some(i) {
+        // Its transcript stays open for what is about this agent.
+        let one = w.a.info.agents[i]
+        if act == "agent-file" { unfocus(mut p); reader_jump(mut p.agent,w.a,patch_key(w.a,row.field),mut w.agent_feedback); return }
+        if act == "copy-path" { w.ask(.Copy(one.folder.clone())); return }
+        if act == "copy-id" { w.ask(.Copy(one.id.clone())); return }
+    }
+    if act == "file" { leave_pane(mut p); show_changed(mut w,row); return }
+    if act == "copy-path" { w.ask(.Copy(w.a.project.clone())); return }
+    if act == "copy-id" { w.ask(.Copy(w.a.thread_id.clone())); return }
+    let who = if inspected(w,p) is .Some(i) { w.a.info.agents[i].id.clone() } else { "" }
+    if act == "thread-actions" { thread_actions(mut w); return }
+    if act == "usage" { leave_pane(mut p); execute(mut w,act,row.value); if row.value.is_empty() { w.page.agent = who }; return }
+    if act == "jump" { reveal_activity(mut w,std.num.parse_u64(row.value) ?? { return }) }
+    else { execute(mut w,act,row.value) }
+    if !dialog_open(w) { leave_pane(mut p) }
+}
+// Opening a section also asks for what it shows.
+priv fn toggle_section(mut w: Workspace,mut d: Sides,name: str,left: bool) {
+    if left { expand_section(mut d.panes.left,name,d.panes.left.collapsed.contains(name)); return }
+    let expand = d.panes.right.collapsed.contains(name)
+    if !d.panes.right.touched.contains(name) { d.panes.right.touched.push(name.clone()) }
+    expand_section(mut d.panes.right,name,expand)
+    if expand && name == "agents" {
+        if d.focused && available(d) { engine.discover(mut d.chats[d.current].a) }
+        else { engine.discover(mut w.a) }
+    }
+    if expand && name == "goal" { engine.get_goal(mut w.a) }
+}
+priv fn activate(mut w: Workspace,mut d: Sides,row: PaneRow) {
+    if row.action.is_empty() { return }
+    if row.action == "refresh-agents" { refresh_inspector(mut w,mut d); return }
+    let left = d.panes.focus == "left"
+    if left { d.panes.left.pinned = row.heading }
+    else { d.panes.right.pinned = row.heading }
+    if row.heading { toggle_section(mut w,mut d,row.value,left) }
+    else if left || row.action == "question" { session_action(mut w,mut d,row) }
+    else if d.focused && available(d) { inspector_action(mut d.chats[d.current],mut d.panes,row) }
+    else { inspector_action(mut w,mut d.panes,row) }
+}
+
+// What a width would give both panes at this size.
+priv fn docked_widths(d: Sides,prefs: prefs.Preferences,cols: u64,page: bool,doc: bool) -> (u64,u64) {
+    let p = Panes { solo:d.panes.solo,preferred:d.panes.preferred.clone(),mode:prefs.value(.Panes) }
+    geometry(mut p,prefs,cols,d.panes.height,available(d) && d.visible,page,doc)
+    (p.dock_left,p.dock_right)
+}
+// Both widths, with the pane that is meant in front.
+priv fn this_first(left: bool,both: (u64,u64)) -> (u64,u64) { if left { (both.0,both.1) } else { (both.1,both.0) } }
+// Only widths the pane really gets, and that leave the other one alone.
+priv fn adjust_width(mut w: Workspace,mut d: Sides,x: u64,cols: u64) {
+    let left = d.panes.resize == "left"
+    let key: prefs.Key = if left { .SessionsWidth } else { .InspectorWidth }
+    let wanted = if left { x } else { paint.sub(cols,x+1) }
+    let (now,other) = this_first(left,(d.panes.dock_left,d.panes.dock_right))
+    let side = d.focused && available(d)
+    let page = if side { full_page(d.chats[d.current]) } else { full_page(w) }
+    let doc = !side && beside(w)
+    let trial = w.prefs.clone()
+    let distance = cols+1
+    let value = ""
+    let width = now
+    let last = 0u64
+    for setting in w.prefs.rows {
+        if setting.key != key { continue }
+        for option in setting.options {
+            let n = std.num.parse_u64(option) ?? { continue }
+            let delta = paint.max(n,wanted)-paint.min(n,wanted)
+            trial.set(key,option)
+            let (got,beyond) = this_first(left,docked_widths(d,trial,cols,page,doc))
+            // Wider choices that end up no wider change nothing.
+            if got <= last { continue }
+            last = got
+            // Do not save a width much larger than the one on screen.
+            if n > got+1 { continue }
+            if beyond != other || delta >= distance { continue }
+            value = option.clone()
+            distance = delta
+            width = got
+        }
+    }
+    if !value.is_empty() && width != now { w.prefs.set(key,value) }
+}
+
+priv fn pane_track(mut p: Panel,h: u64,origin: u64,y: u64,drag: bool,mut grab: u64) -> bool {
+    let (offset,size) = paint.thumb(h,panel_extent(p,h),p.top)
+    p.pinned = false
+    if size == 0 { return false }
+    let top = offset+origin
+    let end = paint.sub(p.lines.len(),h)
+    if drag {
+        let track = paint.Track { y:origin,height:h,thumb:size,end }
+        p.top = track.position(y,grab)
+    } else if y < top { p.top = paint.sub(p.top,h-1) }
+    else if y >= top+size { p.top = paint.min(end,p.top+h-1) }
+    else { grab = y-top; return true }
+    p.cursor = pane_cursor(p,paint.max(p.top,paint.min(p.cursor,p.top+h-1)),p.cursor >= p.top+h-1)
+    false
+}
+// The pointer went elsewhere, or a key took over from it.
+priv fn leave_panel(mut p: Panel) {
+    p.hover = 0
+    p.pointer = 0
+    p.over_back = false
+    p.over_foot = 0
+    p.over_icon = false
+}
+// Which pane a column belongs to. None for the conversation.
+priv fn panel_at(p: Panes,cols: u64,x: u64) -> str {
+    if p.drawer { return p.focus.clone() }
+    if x < p.dock_left { "left" } else if x >= cols-p.dock_right { "right" } else { "" }
+}
+priv fn release_panel(mut p: Panes) -> bool {
+    let owned = p.capture.starts_with("track-") || !p.resize.is_empty() || p.capture == "left" || p.capture == "right"
+    p.resize = ""
+    p.capture = ""
+    owned
+}
+priv fn drag_panel(mut w: Workspace,mut d: Sides,s: paint.Scene,x: u64,y: u64) -> bool {
+    let origin = s.header_height+1
+    let h = s.rows-origin-1
+    if !d.panes.resize.is_empty() { adjust_width(mut w,mut d,x,s.cols); return true }
+    if d.panes.capture == "track-left" { let _ = pane_track(mut d.panes.left,h,origin,y,true,mut d.panes.grab) }
+    if d.panes.capture == "track-right" { let _ = pane_track(mut d.panes.right,h,origin,y,true,mut d.panes.grab) }
+    d.panes.capture != "chat"
+}
+priv fn press_track(mut p: Panes,which: str,h: u64,origin: u64,y: u64) {
+    let drag = if which == "left" { pane_track(mut p.left,h,origin,y,false,mut p.grab) }
+        else { pane_track(mut p.right,h,origin,y,false,mut p.grab) }
+    if drag { p.capture = "track-$which" }
+}
+// Whether there is something to press in this line.
+priv fn point_at(mut p: Panel,line: u64) -> bool {
+    p.pointer = p.top+line+1
+    let at = item_at(p,line)
+    at < p.lines.len() && !p.lines[at].action.is_empty()
+}
+// Marks the row under the pointer. A press also returns what it stands for.
+priv fn point_row(mut p: Panel,line: u64,x: u64,width: u64,whole: bool,press: bool) -> Option<PaneRow> {
+    let at = item_at(p,line)
+    if at >= p.lines.len() { return .None }
+    p.hover = at+1
+    // The lines below a heading share its hover but not its control.
+    p.over_icon = (whole || p.top+line == at) && on_icon(p.lines[at],width,x)
+    if !press { return .None }
+    p.cursor = at
+    if p.over_icon { return .Some(PaneRow { label:"",action:p.lines[at].icon_action.clone() }) }
+    .Some(p.lines[at].clone())
+}
+priv fn point_foot(mut w: Workspace,mut d: Sides,x: u64,press: bool) {
+    let i = foot_button(x)
+    d.panes.left.over_foot = i
+    if press && i > 0 { session_action(mut w,mut d,PaneRow { label:"",action:foot_buttons()[i-1].1.clone() }) }
+}
+priv fn panel_mouse(mut w: Workspace,mut d: Sides,s: paint.Scene,kind: u8,button: u8,x: u64,y: u64) -> bool {
+    let drawer = d.panes.drawer
+    let press = kind == terminal.MOUSE_PRESS && button == 0
+    let which = panel_at(d.panes,s.cols,x)
+    leave_panel(mut d.panes.left)
+    leave_panel(mut d.panes.right)
+    if kind == terminal.MOUSE_LEAVE || kind == terminal.MOUSE_RELEASE { return release_panel(mut d.panes) }
+    if kind == terminal.MOUSE_DRAG { return drag_panel(mut w,mut d,s,x,y) }
+    // The overlay spans both chats. Check it before routing into the
+    // divider or the side chat's separate hit list.
+    if which.is_empty() && y+1 == s.rows && s.at(paint.sub(x,d.panes.dock_left),y).action == .SessionName {
+        if press { d.panes.capture = "left" }
+        return true
+    }
+    if press && drawer { clear_hint(mut w,mut d) }
+    if press { d.panes.capture = if which.is_empty() { "chat" } else { which.clone() } }
+    if !which.is_empty() { panel_pointer(mut w,mut d,s,which,kind,press,x,y); return true }
+    if press { unfocus(mut d.panes) }
+    drawer
+}
+// Where a pane starts and how wide it is, without its edge.
+priv fn panel_span(p: Panes,cols: u64,left: bool) -> (u64,u64) {
+    if p.drawer { return (0u64,cols) }
+    if left { (0u64,p.dock_left-1) } else { (cols-p.dock_right+1,p.dock_right-1) }
+}
+priv fn panel_pointer(mut w: Workspace,mut d: Sides,s: paint.Scene,which: str,kind: u8,press: bool,x: u64,y: u64) {
+    let origin = s.header_height+1
+    let h = s.rows-origin-1
+    let drawer = d.panes.drawer
+    let l = which == "left"
+    let (start,width) = panel_span(d.panes,s.cols,l)
+    if !drawer && x == (if l { width } else { start-1 }) {
+        if press { d.panes.resize = which.clone() }
+        return
+    }
+    if kind == terminal.MOUSE_SCROLL_DOWN || kind == terminal.MOUSE_SCROLL_UP {
+        let up = kind == terminal.MOUSE_SCROLL_UP
+        let speed = std.num.parse_u64(w.prefs.value(.Speed)) ?? 3
+        if l { scroll_panel(mut d.panes.left,up,h,speed) } else { scroll_panel(mut d.panes.right,up,h,speed) }
+        return
+    }
+    if y >= origin && y < s.rows-1 { panel_line(mut w,mut d,which,h,origin,start,width,press,x,y); return }
+    if press && !(l && y == s.rows-1) { focus_panel(mut d.panes,which) }
+    if y < s.header_height && x >= start+width-(if drawer { 11 } else { 7 }) && x+1 < start+width {
+        if press { toggle_pane(mut w,mut d.panes,which) }
+        else if l { d.panes.left.over_back = true }
+        else { d.panes.right.over_back = true }
+        return
+    }
+    if y == s.rows-1 && l { point_foot(mut w,mut d,x,press) }
+}
+priv fn focus_panel(mut p: Panes,which: str) { p.focus = which.clone(); p.search = false; p.clicked = true }
+priv fn panel_line(mut w: Workspace,mut d: Sides,which: str,h: u64,origin: u64,start: u64,width: u64,press: bool,x: u64,y: u64) {
+    let l = which == "left"
+    let line = y-origin
+    let extent = if l { panel_extent(d.panes.left,h) } else { panel_extent(d.panes.right,h) }
+    if x >= start+width-(if l { 1 } else { 2 }) && extent > h {
+        if press { press_track(mut d.panes,which,h,origin,y) }
+        return
+    }
+    if !(if l { point_at(mut d.panes.left,line) } else { point_at(mut d.panes.right,line) }) { return }
+    if press { focus_panel(mut d.panes,which) }
+    let row = if l { point_row(mut d.panes.left,line,x,width,true,press) } else { point_row(mut d.panes.right,line,x-start,width,false,press) }
+    if row is .Some(one) { activate(mut w,mut d,one) }
+}
+priv fn scroll_panel(mut p: Panel,up: bool,h: u64,speed: u64) {
+    p.pinned = false
+    p.top = if up { paint.sub(p.top,speed) } else { paint.min(paint.sub(p.lines.len(),h),p.top+speed) }
+    p.cursor = pane_cursor(p,paint.max(p.top,paint.min(p.cursor,p.top+h-1)),p.cursor >= p.top+h-1)
+}
+// The list, and the transcript that was read last.
+priv fn refresh_agents(mut a: session.App) {
+    engine.discover(mut a)
+    if !a.info.selected.is_empty() { engine.agent_page(mut a,false); a.info.refresh_at = 0 }
+}
+priv fn refresh_inspector(mut w: Workspace,mut d: Sides) {
+    if d.focused && available(d) { refresh_agents(mut d.chats[d.current].a) } else { refresh_agents(mut w.a) }
+}
+// The tree has the keyboard, unless something was opened over it. A message
+// that is being written goes on below a request that just arrived.
+priv fn tree_takes(w: Workspace) -> bool {
+    if !w.team.open { return false }
+    if w.team.writing { return only_request(w) && !answering(w) || !overlay(w) && !answering(w) }
+    !overlay(w) && !(engine.asking(w.a) && answering(w))
+}
+priv fn tree_event(mut w: Workspace,ev: terminal.Event,rx: std.bytes.Bytes) -> bool { tree_takes(w) && team_event(mut w,ev,rx) }
+// The transcript of an agent leaves some keys to the rest of the workspace.
+priv fn reader_input(mut w: Workspace,mut p: Panes,s: paint.Scene,ev: terminal.Event,rx: std.bytes.Bytes) -> bool {
+    if ev is .Key { code,mods,.. } {
+        if w.a.prefix || (mods & terminal.MOD_CTRL) != 0 && (code == 'q' || code == 'x' || code == 'p') || toggle_binding(code,mods) { return false }
+    }
+    reader_event(mut w,mut p,ev,s,3,rx)
+    true
+}
+// Ctrl-C stops a turn first. Without one it leaves the pane.
+priv fn cancel_pane(mut p: Panes,active: bool,kind: u8) -> bool {
+    if active || p.focus.is_empty() { return false }
+    if kind != terminal.KEY_PRESS { return true }
+    if p.search && !p.query.is_empty() { p.query.clear(); p.search_at = 0 }
+    else { unfocus(mut p) }
+    true
+}
+priv fn types_text(ev: terminal.Event) -> bool {
+    let .Key { code,mods,kind,.. } = ev else { return ev is .Paste { .. } }
+    kind != terminal.KEY_RELEASE && mods & ~terminal.MOD_SHIFT == 0 && code >= 32 && code < 57344 && code != 127
+}
+priv fn clear_hint(mut w: Workspace,mut d: Sides) {
+    if d.focused && available(d) { d.chats[d.current].a.hint = "" } else { w.a.hint = "" }
+}
+priv fn sessions_key(mut w: Workspace,mut d: Sides,k: tui.KeyEvent) -> bool {
+    let act = if k.code == ',' && k.mods == 0 { "settings" } else if k.code == '?' { "help" } else if k.code == '/' { "search" } else { return false }
+    session_action(mut w,mut d,PaneRow { label:"",action:act })
+    true
+}
+priv fn press_panel_row(mut w: Workspace,mut d: Sides,code: u32,left: bool,i: u64) {
+    let row = if left { d.panes.left.lines[i].clone() } else { d.panes.right.lines[i].clone() }
+    let collapsed = if left { d.panes.left.collapsed.contains(row.value) } else { d.panes.right.collapsed.contains(row.value) }
+    if code == terminal.KEY_ENTER || row.heading && (code == terminal.KEY_LEFT && !collapsed || code == terminal.KEY_RIGHT && collapsed) {
+        activate(mut w,mut d,row)
+    }
+}
+priv fn move_panel(mut w: Workspace,mut d: Sides,k: tui.KeyEvent,left: bool,page: u64) {
+    let code = k.code
+    let up = code == terminal.KEY_UP || code == terminal.KEY_PAGE_UP
+    let step = if code == terminal.KEY_PAGE_DOWN || code == terminal.KEY_PAGE_UP { page } else { 1u64 }
+    let i = if left { d.panes.left.cursor } else { d.panes.right.cursor }
+    let total = if left { d.panes.left.lines.len() } else { d.panes.right.lines.len() }
+    if total == 0 { return }
+    if up { i = paint.sub(i,step) }
+    else if code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_DOWN { i = paint.min(total-1,i+step) }
+    else if i < total && k.kind == terminal.KEY_PRESS { press_panel_row(mut w,mut d,code,left,i); return }
+    d.panes.left.pinned = false
+    d.panes.right.pinned = false
+    d.panes.clicked = false
+    if left { d.panes.left.cursor = pane_cursor(d.panes.left,i,up) }
+    else { d.panes.right.cursor = pane_cursor(d.panes.right,i,up) }
+}
+priv fn panel_key(mut w: Workspace,mut d: Sides,k: tui.KeyEvent,page: u64) -> bool {
+    let code = k.code
+    let left = d.panes.focus == "left"
+    if k.kind == terminal.KEY_RELEASE { return true }
+    if d.panes.drawer { clear_hint(mut w,mut d) }
+    leave_panel(mut d.panes.left)
+    leave_panel(mut d.panes.right)
+    let ctrl = (k.mods & terminal.MOD_CTRL) != 0
+    if ctrl && code == 'x' || w.a.prefix || d.focused && available(d) && d.chats[d.current].a.prefix { return false }
+    if code == terminal.KEY_ESCAPE {
+        if d.panes.search || left && !d.panes.query.is_empty() { d.panes.query.clear(); d.panes.search = false }
+        else { unfocus(mut d.panes) }
+        return true
+    }
+    if left && d.panes.search {
+        if code == terminal.KEY_ENTER { d.panes.search = false; return true }
+        composer.key(mut d.panes.query,k)
+        d.panes.search_at = 0
+        return true
+    }
+    if left && sessions_key(mut w,mut d,k) { return true }
+    if !ctrl || code != 'r' { move_panel(mut w,mut d,k,left,page) }
+    else if left { engine.recent(mut w.a,w.prefs.value(.Scope),d.panes.query.text(),false) }
+    else { refresh_inspector(mut w,mut d) }
+    true
+}
+// What reaches a pane that has the keyboard.
+priv fn panel_input(mut w: Workspace,mut d: Sides,ev: terminal.Event,rx: std.bytes.Bytes,page: u64) -> bool {
+    if d.panes.clicked && !d.panes.drawer && !d.panes.search && types_text(ev) { unfocus(mut d.panes); return d.panes.reader }
+    if ev is .Paste { span } && d.panes.focus == "left" && d.panes.search {
+        let at = span.off.to_u64()
+        if at+span.len.to_u64() <= rx.len() { let _ = d.panes.query.insert(rx.to_str_range(at,at+span.len.to_u64()) ?? ""); d.panes.search_at = 0 }
+        return true
+    }
+    let .Key { code,mods,kind,.. } = ev else { return true }
+    panel_key(mut w,mut d,tui.KeyEvent { code,mods,kind },page)
+}
+priv fn pane_event(mut w: Workspace,mut d: Sides,s: paint.Scene,ev: terminal.Event,rx: std.bytes.Bytes) -> bool {
+    if ev is .Focus { .. } { d.panes.capture = ""; d.panes.resize = ""; return false }
+    let side = d.focused && available(d)
+    let mouse = ev is .Mouse { .. }
+    if !mouse && !d.panes.reader && d.panes.focus.is_empty() && (if side { tree_event(mut d.chats[d.current],ev,rx) } else { tree_event(mut w,ev,rx) }) { return true }
+    if pane_modal(w,d) || s.cols < 36 || s.rows < 13 { return false }
+    if d.panes.reader && d.panes.focus.is_empty() && !mouse {
+        return if side { reader_input(mut d.chats[d.current],mut d.panes,s,ev,rx) } else { reader_input(mut w,mut d.panes,s,ev,rx) }
+    }
+    if ev is .Key { code,mods,kind,.. } && (mods & terminal.MOD_CTRL) != 0 {
+        if code == 'q' { return false }
+        if code == 'c' { return cancel_pane(mut d.panes,if side { d.chats[d.current].a.busy } else { w.a.busy || session.recapping(w.a) },kind) }
+    }
+    if ev is .Mouse { kind,button,col,row,.. } { return panel_mouse(mut w,mut d,s,kind,button,col.to_u64(),row.to_u64()) }
+    if d.panes.focus.is_empty() { return false }
+    panel_input(mut w,mut d,ev,rx,s.rows-s.header_height-3)
+}

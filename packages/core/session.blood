@@ -1,0 +1,1127 @@
+namespace session
+
+@derive(Copy, std.Eq)
+pub enum TurnKind { Code, Plan, Review }
+@derive(Copy, std.Eq)
+pub enum Activity { Compact, Detailed }
+@derive(Copy, std.Eq)
+pub enum Focus { Chat, Plan, Changes, Usage, File, Editing, Confirm }
+@derive(Copy, std.Eq)
+pub enum Role { User, Assistant, Tool, Notice, Plan, Changes, Progress, Questions, Reasoning, Agents }
+
+pub struct FileChange {
+    path: str
+    verb: str = "Edited"
+    added: u64 = 0
+    removed: u64 = 0
+}
+
+@derive(std.Json)
+pub struct ProgressStep { step: str, status: str }
+
+// How far an entry has come. A tool's is the `status` of its item in Codex.
+// The rest is set here: a message being steered in is sending, accepted or
+// unconfirmed, a recorded diff can be partial, and an agent's task can be
+// sealed. `Other` keeps a word from a newer Codex, so that it is still shown.
+@derive(std.Eq)
+pub enum Status { None, Completed, InProgress, Failed, Declined, Interrupted, Cancelled, Running, Partial, Sending, Accepted, Sealed, Unconfirmed, Other(str) }
+// The words Codex has for these, which an export shows.
+pub fn Status.name(s: Status) -> str {
+    match s {
+        .None => ""
+        .Completed => "completed"
+        .InProgress => "inProgress"
+        .Failed => "failed"
+        .Declined => "declined"
+        .Interrupted => "interrupted"
+        .Cancelled => "cancelled"
+        .Running => "running"
+        .Partial => "partial"
+        .Sending => "sending"
+        .Accepted => "accepted"
+        .Sealed => "sealed"
+        .Unconfirmed => "unconfirmed"
+        .Other(word) => word.clone()
+    }
+}
+
+// What a tool entry is, after the `type` of its item in Codex. `Other` keeps a
+// type that a newer Codex has and this program does not know.
+@derive(std.Eq)
+pub enum Kind { None, CommandExecution, FileChange, McpToolCall, DynamicToolCall, CollabAgentToolCall, WebSearch, ImageView, ImageGeneration, ContextCompaction, Recap, Other(str) }
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .None => ""
+        .CommandExecution => "commandExecution"
+        .FileChange => "fileChange"
+        .McpToolCall => "mcpToolCall"
+        .DynamicToolCall => "dynamicToolCall"
+        .CollabAgentToolCall => "collabAgentToolCall"
+        .WebSearch => "webSearch"
+        .ImageView => "imageView"
+        .ImageGeneration => "imageGeneration"
+        .ContextCompaction => "contextCompaction"
+        .Recap => "recap"
+        .Other(word) => word.clone()
+    }
+}
+
+// Codex's parsed intent for part of a command: read, list or search.
+pub struct Action { kind: str, text: str }
+
+pub struct Entry {
+    steps: Vec<ProgressStep> = []
+    key: str = ""
+    original: str = ""
+    // What the user typed, when Forel sent more than that.
+    own: Option<str> = .None
+    edited: bool = false
+    can_plan: bool = false
+    fold: i32 = 0
+    summary_fold: i32 = 0
+    dialogue: Dialogue = Dialogue {}
+    question_seen: bool = false
+    steered: bool = false
+    // Said aloud, by you or by Codex.
+    spoken: bool = false
+    // Said on the way to the answer, as Codex itself labels it.
+    aside: bool = false
+    question_key: str = ""
+    // Typed by the user after "!". Then original holds the exact command.
+    shell: bool = false
+    changes: Vec<FileChange> = []
+    running: bool = false
+    started: u64 = 0
+    ended: u64 = 0
+    time: str = ""
+    submitted: bool = false
+    turn: str = ""
+    role: Role
+    id: str = ""
+    title: str = ""
+    summary: str = ""
+    text: str = ""
+    status: Status = .None
+    kind: Kind = .None
+    actions: Vec<Action> = []
+    // Threads started together, for an .Agents entry.
+    agents: Vec<str> = []
+    // Paths of images this entry shows, or "blob:" names of ones sent inline.
+    images: Vec<str> = []
+    // Skills that a message was sent with.
+    skills: Vec<Choice> = []
+}
+
+// Base64 image data Codex sent inside a message. The runtime takes it to decode.
+pub struct Blob { name: str, data: str, issue: str = "" }
+pub struct Blobs {
+    list: Vec<Blob> = []
+    // Every conversation has its own number, and a count that never starts
+    // over. Decoded images outlive both the data and the view that asked for
+    // them, so no two images may ever share a name.
+    store: u64 = 0
+    count: u64 = 0
+    // Held in `list`.
+    bytes: u64 = 0
+}
+// What may wait to be decoded, in all conversations together. With images
+// turned off nothing takes it, so it needs a limit of its own.
+pub const PENDING: u64 = 67_108_864
+
+// Keeps long base64 out of the transcript entries, which are copied often.
+pub fn stash(mut blobs: Blobs,mut e: Entry) {
+    for i in 0..e.images.len() {
+        if !e.images[i].starts_with("data:") { continue }
+        let data = std.mem.take(mut e.images[i])
+        let start = if data.contains(",") { (data.find(",") ?? 0)+1 } else { 5u64 }
+        blobs.count += 1
+        let name = "blob:${blobs.store}/${blobs.count}"
+        e.images[i] = name.clone()
+        // Refuse data the decoder would refuse anyway.
+        let issue = if data.len() > 44_000_000 { "Image over 32 MB" } else if data[start..].trim().is_empty() { "This image is empty" } else { "" }
+        if issue.is_empty() { data = data[start..].clone() } else { data = "" }
+        blobs.bytes += data.len()
+        blobs.list.push(Blob { name:move name,data:move data,issue:move issue })
+    }
+    trim(mut blobs,PENDING)
+}
+// Gives up the oldest images until the rest fits. Their names stay in the
+// entries, and the runtime says that they are gone.
+pub fn trim(mut blobs: Blobs,most: u64) {
+    let n = 0u64
+    while blobs.bytes > most && n < blobs.list.len() {
+        blobs.bytes -= blobs.list[n].data.len()
+        n += 1
+    }
+    blobs.list.drop_front(n)
+}
+pub fn take_blob(mut blobs: Blobs,name: str) -> Option<Blob> {
+    for i in 0..blobs.list.len() {
+        if blobs.list[i].name != name { continue }
+        blobs.bytes -= blobs.list[i].data.len()
+        return .Some(blobs.list.remove(i) ?? { return .None })
+    }
+    .None
+}
+
+// An extra choice Codex offers for one request, with the exact RPC result.
+pub struct Decision {
+    key: str
+    name: str
+    label: str
+    result: str
+    // Nothing of it outlives this request, so one key or click is enough.
+    once: bool = false
+    refuses: bool = false
+}
+
+pub struct ApprovalField {
+    label: str
+    value: str
+    access: bool = false
+}
+
+pub struct Pending {
+    // Original JSON scalar for server requests, local key for async messages.
+    id: str
+    title: str
+    details: str
+    approval_turn: str = ""
+    patch: bool = false
+    fields: Vec<ApprovalField> = []
+    raw: str = ""
+    entry: Option<u64> = .None
+    questions: Vec<Question> = []
+    deferred: bool = false
+    message_turn: str = ""
+    partial: Vec<str> = []
+    later_answers: Vec<str> = []
+    // The message that carries the answer, once it is sent into a running turn.
+    client_id: str = ""
+    accepted: bool = false
+    stopped: bool = false
+    expired: bool = false
+    draft: str = ""
+    // Set for a subagent's request. Empty means this conversation.
+    thread: str = ""
+    agent: str = ""
+    accept: str = "{\"decision\":\"accept\"}"
+    allows: str = "Allow once"
+    // The next Enter sends these answers with some left out.
+    blanks: bool = false
+    // The page an MCP server wants visited before it goes on.
+    link: str = ""
+    decline: str = "{\"decision\":\"decline\"}"
+    choices: Vec<Decision> = []
+    // A form's answers are returned to an MCP server as typed fields.
+    form: Vec<FormField> = []
+}
+
+// The limits are JSON numbers, for the value or for its length, or "" for none.
+pub struct FormField { name: str, kind: str, optional: bool = false, low: str = "", high: str = "" }
+
+// What the user chose here, as opposed to what Codex reported. A new thread
+// starts from these. An effort of "" means the model's own default.
+pub struct Picks {
+    model: str = ""
+    effort: Option<str> = .None
+    permission: str = ""
+    policy: str = ""
+    // "" follows Codex. Otherwise the tier to send with every message.
+    tier: str = ""
+}
+
+// Which choices no accepted turn has carried yet. Those win over anything
+// Codex reports. All others follow it.
+@derive(Copy)
+pub struct Unsent { model: bool = false, effort: bool = false, tier: bool = false, permission: bool = false, policy: bool = false }
+pub fn unsent(a: App) -> Unsent {
+    let (x,y) = (a.unsent,a.carried)
+    Unsent { model:x.model || y.model,effort:x.effort || y.effort,tier:x.tier || y.tier,permission:x.permission || y.permission,policy:x.policy || y.policy }
+}
+
+// What Codex starts by itself, waiting until it has the choices made for it.
+pub struct Held {
+    method: str = ""
+    params: str = ""
+    context: str = ""
+    review: Option<Queued> = .None
+    instructions: str = ""
+    target: str = ""
+    goal: str = ""
+    permission: str = ""
+    policy: str = ""
+    model: str = ""
+    effort: str = ""
+    tier: str = ""
+}
+// Where a goal goes that Codex cannot take as text. `objective` names the files.
+pub struct GoalFiles { dir: str = "", objective: str = "", next: str = "", steps: Vec<(str,str)> = [], ready: bool = false }
+// A goal being written or sent, as opposed to the one Codex has.
+pub struct Goal {
+    draft: str = ""
+    // A goal on its way to Codex, and whether it needs your word first.
+    next: str = ""
+    ask: bool = false
+    images: Vec<str> = []
+    files: GoalFiles = GoalFiles {}
+    // The draft changes the goal there is instead of starting another.
+    edit: bool = false
+}
+
+// Nothing you wrote is lost when it does not start.
+pub fn give_back(mut a: App,held: Held) {
+    if held.review is .Some(review) { a.restore = .Some(review.clone()) }
+    else if !held.goal.is_empty() { a.goal.next = ""; a.goal.draft = "/goal ${held.goal}" }
+}
+
+// How Codex set up a thread when it started, with the choices that went along.
+// While it holds nothing yet, it can go back to this and take other choices.
+pub struct Start {
+    picks: Picks = Picks {}
+    reviewer: str = ""
+    model: str = ""
+    effort: str = ""
+    tier: str = ""
+    // It was opened in another way, or Codex has other settings for it since.
+    changed: bool = false
+}
+
+// One model Codex offers. Each effort has its value and what Codex says of it.
+pub struct Model {
+    name: str
+    display: str = ""
+    description: str = ""
+    normal: str = ""
+    efforts: Vec<Choice> = []
+    // The tier behind Fast mode, "" when the model has none.
+    fast: str = ""
+    fast_note: str = ""
+    tier: str = ""
+    tiers: Vec<Choice> = []
+    hidden: bool = false
+    // Codex says that it reads no pictures.
+    blind: bool = false
+}
+// The models of one provider. They say nothing about another one.
+@derive(Copy,std.Eq)
+pub enum Lookup { Unread, Failed, Ready }
+pub struct Catalog { provider: str = "", state: Lookup = .Unread, models: Vec<Model> = [] }
+
+// A contiguous run of version increments that only append text to the
+// last entry. Any intervening change forces the reader to reflow normally.
+@derive(Copy)
+pub struct TailDeltas { first: u64 = 0, last: u64 = 0 }
+pub fn TailDeltas.extend(mut d: TailDeltas,version: u64) {
+    if d.last != version { d.first = version }
+    d.last = version+1
+}
+pub fn TailDeltas.covers(d: TailDeltas,before: u64,after: u64) -> bool {
+    d.last == after && before >= d.first && before < after
+}
+
+// A turn being stopped: the request for it, and what to do if it does not end.
+pub struct Interrupt {
+    id: str = ""
+    target: str = ""
+    retry: bool = false
+    retried: bool = false
+    stop_at: u64 = 0
+    force_stop: bool = false
+}
+pub struct App {
+    deltas: TailDeltas = TailDeltas {}
+    demo: bool = false
+    cols: u64 = 80
+    rows: u64 = 24
+    project: str = ""
+    model: str = ""
+    provider: str = ""
+    thread_id: str = ""
+    client: u64 = 0
+    // Codex was asked to let go of this thread, and then it did.
+    closing: bool = false
+    closed: bool = false
+    // Another client archived or deleted this thread, so nothing can go to it.
+    away: str = ""
+    ephemeral: bool = false
+    next_name: str = ""
+    goal: Goal = Goal {}
+    // Where Codex keeps its own files.
+    codex_home: str = ""
+    review_instructions: str = ""
+    // A branch or commit to review, as Codex takes it.
+    review_target: str = ""
+    recap: Recap = Recap {}
+    naming: Naming = Naming {}
+    voice: Voice = Voice {}
+    catch_up: CatchUp = CatchUp {}
+    guard: Guard = Guard {}
+    reviewers: Reviewers = Reviewers {}
+    denials: Vec<Denial> = []
+    side: Side = Side {}
+    start_method: str = "thread/start"
+    start_params: str = "{}"
+    summary: str = ""
+    queue_paused: bool = false
+    pause_reason: str = ""
+    // The turn is being stopped to send the messages that wait in it.
+    resend: bool = false
+    turn_id: str = ""
+    ready: bool = false
+    busy: bool = false
+    stopping: bool = false
+    offline: bool = false
+    quit: bool = false
+    prefix: bool = false
+    hint: str = ""
+    focus: Focus = .Chat
+    activity: Activity = .Compact
+    entries: Vec<Entry> = []
+    kind: TurnKind = .Code
+    planning: bool = false
+    book: ReviewBook = ReviewBook {}
+    dirty: bool = false
+    sending: bool = false
+    feedback_sent: bool = false
+    turn_start: u64 = 0
+    // When a turn that Codex started began. It has no message to hold the time.
+    turn_ms: u64 = 0
+    // The running turn only compacts, so it takes no messages.
+    compacting: bool = false
+    // The compaction under way, in its own turn or inside another.
+    compaction: str = ""
+    compaction_ms: u64 = 0
+    // A live reasoning item need not have a public summary or transcript row.
+    reasoning_id: str = ""
+    // What Codex says while it retries a dropped request.
+    retrying: str = ""
+    // The failure already shown for this turn. Its completion repeats it.
+    problem: str = ""
+    // Warnings that arrived before the conversation loaded.
+    warnings: Vec<str> = []
+    picks: Picks = Picks {}
+    begun: Start = Start {}
+    unsent: Unsent = Unsent {}
+    held: Option<Held> = .None
+    // The choices in a turn that Codex has not accepted yet.
+    carried: Unsent = Unsent {}
+    // Codex has this thread in Plan mode. The next message can differ.
+    plan_known: bool = false
+    now_ms: u64 = 0
+    today: str = ""
+    pending_plan: str = ""
+    pending_text: str = ""
+    refresh_history: bool = false
+    scroll: u64 = 0
+    requests: Vec<Pending> = []
+    inbox: Vec<Pending> = []
+    replying: Vec<Pending> = []
+    answer_start: str = ""
+    usage: Usage = Usage {}
+    info: Insights = Insights {}
+    answers: Vec<str> = []
+    request_scroll: u64 = 0
+    request_end: u64 = 1
+    outbox: Vec<str> = []
+    sequence: u64 = 2
+    start_id: str = ""
+    interrupt: Interrupt = Interrupt {}
+    reviewing: bool = false
+    delegate_id: str = ""
+    retry: Queued = Queued { text:"",kind:.Code }
+    answer: str = ""
+    restore: Option<Queued> = .None
+    effort: str = ""
+    // The processing tier Codex reported, "" for the model's own default.
+    tier: str = ""
+    catalog: Catalog = Catalog {}
+    close_model_picker: bool = false
+    // A shell command that is a turn of its own, and commands Codex has not
+    // acknowledged yet.
+    shell: bool = false
+    shells: Vec<str> = []
+    // Shell commands that are running, by their item and turn.
+    live_shells: Vec<LiveShell> = []
+    // The running turn that came with the history. Its end may never be
+    // announced, so for this one alone an idle thread also means the end.
+    restored: str = ""
+    // The newest turn Codex and this screen agree on.
+    last_turn: str = ""
+    // Codex still has to announce a rewind that was made here.
+    own_revert: bool = false
+    rewind_turn: str = ""
+    rewind_text: str = ""
+    rewind_images: Vec<str> = []
+    // Messages to agents that were not delivered or not finished.
+    notes: Vec<Note> = []
+    rewound: bool = false
+    legacy: bool = false
+    branch: str = ""
+    generation: u64 = 0
+    writing: bool = false
+    skills_ready: bool = false
+    mentioned: Vec<Choice> = []
+    // The plugins and apps a message can name, once Codex has listed them.
+    plugins: Vec<Choice> = []
+    plugins_known: bool = false
+    apps: Vec<Choice> = []
+    apps_known: bool = false
+    mentions_ready: bool = false
+    account: str = ""
+    tag: str = ""
+    policy: str = ""
+    permission: str = ""
+    // An allowed profile that lifts every limit and waits for a second yes.
+    unlimited: bool = false
+    token_count: u64 = 0
+    // Context size at the end of each turn seen here, newest last.
+    growth: Vec<u64> = []
+    limits: Vec<Limit> = []
+    ledger: Ledger = Ledger {}
+    // Start of the local day, for grouping by date. Zero until known.
+    midnight: u64 = 0
+    queued: Vec<Queued> = []
+    steering: Vec<Queued> = []
+    inventory: Inventory = Inventory {}
+    mcp: Mcp = Mcp {}
+    // The plugin being installed or changed, and whether the list is out of date.
+    plugin_busy: str = ""
+    plugins_changed: bool = false
+    keymap: Vec<Remap> = []
+    keys_version: str = ""
+    keys_asked: bool = false
+    keys_changed: bool = false
+    hooks: Vec<Hook> = []
+    hooks_changed: bool = false
+    // An address Codex wants opened, such as a sign-in page.
+    browse: str = ""
+    pages: Pages = Pages {}
+    recovered_batch: str = ""
+    seek: Seek = Seek {}
+    gate: Gate = Gate {}
+    doomed: Doomed = Doomed {}
+    trees: Trees = Trees {}
+    // A thread that is gone. The host forgets what it kept for it.
+    deleted: str = ""
+    // The thread here was deleted or archived, and has no successor yet.
+    vacant: bool = false
+    // The thread this one took over from, to be closed once this one is open.
+    moved_from: str = ""
+    // The folder that was asked for.
+    moved_to: str = ""
+    // Where Codex puts a thread that names no folder. Empty until there is a
+    // decision about that folder, which is the one Forel was started in.
+    launched: str = ""
+    began: str = ""
+    // The thread being opened does name one.
+    placed: bool = false
+    options: Vec<Choice> = []
+    picker: str = ""
+    listing: Listing = Listing {}
+    rpc: Vec<Call> = []
+    attachments: Vec<str> = []
+    blobs: Blobs = Blobs {}
+    skills: Vec<Choice> = []
+    config: str = ""
+    config_version: str = ""
+    config_status: str = ""
+    config_retry: str = ""
+    version: u64 = 0
+    bell: bool = false
+    following: bool = true
+    working_diff: str = ""
+    working_issue: str = ""
+}
+
+pub struct LiveShell { id: str, turn: str }
+
+pub struct Queued {
+    recover_only: bool = false
+    text: str
+    kind: TurnKind
+    // Original command syntax, before /plan expansion or review confirmation.
+    editable: str = ""
+    images: Vec<str> = []
+    skills: Vec<Choice> = []
+    client_id: str = ""
+    turn: str = ""
+    entry: u64 = 0
+    // Codex took it for the running turn, but has not read it yet.
+    accepted: bool = false
+    // Its turn was stopped before Codex answered.
+    stopped: bool = false
+    retried: bool = false
+    // Esc stopped its turn so that it goes out at once, even past a paused queue.
+    resend: bool = false
+}
+
+// An action Codex refused on the user's behalf. The event goes back to Codex
+// word for word when the user allows a retry.
+pub struct Denial { id: str, thread: str, agent: str, label: str, details: str, why: str, event: str, sent: bool = false }
+
+// `back` is how much of the text came back from Codex, or came before that.
+pub struct Note { agent: str, text: str, back: u64 = 0 }
+// A draft, which goes in front of what is kept already.
+pub fn keep_note(mut a: App,agent: str,text: str) {
+    if text.trim().is_empty() { return }
+    for n in mut a.notes { if n.agent == agent { n.text = "$text\n${n.text}"; if n.back > 0 { n.back += text.len()+1 }; return } }
+    a.notes.push(Note { agent:agent.clone(),text:text.clone() })
+}
+// Messages that were not delivered keep the order they were sent in. They come
+// before anything written since.
+pub fn return_note(mut a: App,agent: str,text: str) {
+    for n in mut a.notes {
+        if n.agent != agent { continue }
+        if n.back == 0 { n.text = "$text\n${n.text}"; n.back = text.len() }
+        else { n.text = "${n.text[..n.back]}\n$text${n.text[n.back..]}"; n.back += text.len()+1 }
+        return
+    }
+    a.notes.push(Note { agent:agent.clone(),text:text.clone(),back:text.len() })
+}
+pub fn take_note(mut a: App,agent: str) -> str {
+    for i in 0..a.notes.len() {
+        if a.notes[i].agent != agent { continue }
+        let n = a.notes.remove(i) ?? { return "" }
+        return n.text.clone()
+    }
+    ""
+}
+
+// A message can be nothing but images.
+pub fn wording(text: str,images: Vec<str>) -> str {
+    if !text.trim().is_empty() || images.is_empty() { return text.clone() }
+    if images.len() == 1 { "1 image" } else { "${images.len()} images" }
+}
+
+pub fn notice(mut a: App, text: str) {
+    a.version += 1
+    a.entries.push(Entry { role: .Notice, text: text.clone() })
+}
+
+pub fn pause_queue(mut a: App, reason: str) {
+    a.queue_paused = true
+    a.pause_reason = reason.clone()
+    drop_resend(mut a)
+}
+priv fn drop_resend(mut a: App) {
+    a.resend = false
+    for q in mut a.queued { q.resend = false }
+}
+
+// A message for a running turn that did not reach it goes before the ones that
+// were queued for later, in the order they were sent.
+pub fn put_back(mut a: App,move q: Queued) {
+    q.accepted = false
+    q.stopped = false
+    q.retried = false
+    let at = 0u64
+    while at < a.queued.len() && !a.queued[at].client_id.is_empty() && a.queued[at].entry < q.entry { at += 1 }
+    a.queued.insert(at,move q) ?? ()
+}
+
+pub fn find_entry(a: App,id: str,role: Role) -> Option<u64> {
+    let i = a.entries.len()
+    while i > 0 {
+        i -= 1
+        // Some servers reuse item IDs in later turns.
+        if i < a.turn_start || a.entries[i].role == .User && !a.entries[i].steered { break }
+        if a.entries[i].role == role && a.entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn entry_index(mut a: App, id: str, role: Role) -> u64 {
+    if find_entry(a,id,role) is .Some(i) { return i }
+    a.entries.push(Entry { role, id: id.clone(), turn: a.turn_id.clone() })
+    a.entries.len() - 1
+}
+
+pub fn clear_request_choice(mut a: App) {
+    a.answer = ""
+    a.answers.clear()
+    a.request_scroll = 0
+    a.request_end = 1
+}
+
+pub fn turn_started(a: App) -> u64 {
+    if a.turn_ms > 0 { return a.turn_ms }
+    if a.turn_start < a.entries.len() { a.entries[a.turn_start].started } else { 0 }
+}
+
+pub fn finish_turn(mut a: App) {
+    for i in a.turn_start..a.entries.len() {
+        // A shell command can outlive the turn it joined.
+        if a.entries[i].running && !a.entries[i].shell {
+            a.entries[i].running = false
+            a.entries[i].status = .Interrupted
+        }
+    }
+    if a.busy && a.turn_start < a.entries.len() && a.entries[a.turn_start].role == .User { a.entries[a.turn_start].ended = a.now_ms }
+    if !a.pending_plan.is_empty() { a.refresh_history = true }
+    a.pending_plan = ""
+    a.pending_text = ""
+    if a.sending { for c in mut a.book.comments { c.sent = false } }
+    a.sending = false
+    a.shell = false
+    a.busy = false
+    a.turn_ms = 0
+    a.compacting = false
+    a.compaction = ""
+    a.reasoning_id = ""
+    a.retrying = ""
+    a.problem = ""
+    // These describe the turn that just ended.
+    if a.hint.starts_with("Stopping  ") || a.hint == "This turn is already finishing" { a.hint = "" }
+    a.stopping = false
+    a.start_id = ""
+    // A turn that never started has not delivered its choices.
+    a.unsent = unsent(a)
+    a.carried = Unsent {}
+    a.interrupt.id = ""
+    a.interrupt.target = ""
+    a.reviewing = false
+    a.delegate_id = ""
+    a.interrupt.retry = false
+    a.interrupt.retried = false
+    a.interrupt.stop_at = 0
+    a.interrupt.force_stop = false
+    a.turn_id = ""
+    a.restored = ""
+    a.reviewers.turn_reviewer = ""
+    a.reviewers.wanted = ""
+    // A late reply must not change the reviewer of a queued turn. A thread
+    // preset, in contrast, can finish saving after this turn ends.
+    if a.reviewers.updating { drop_reviewer_change(mut a) }
+    a.retry = Queued { text:"",kind:.Code }
+    expire_requests(mut a)
+}
+priv fn drop_reviewer_change(mut a: App) {
+    let taken = ""
+    for i in 0..a.rpc.len() {
+        if a.rpc[i].method == "turn/settings/update" && !a.rpc[i].context.starts_with("agent-reviewer/") {
+            // This one was left behind by an earlier turn, with agents of its own.
+            if a.rpc[i].context.contains("\n") { taken.push(a.rpc[i].context); continue }
+            a.reviewers.updating = false
+            // Its reply still has to reach the agents that outlive the turn.
+            if a.rpc[i].context.starts_with(FOR_AGENTS) { a.rpc[i].context.push("\n${running_agents(a,taken)}"); break }
+            let _ = a.rpc.remove(i) ?? { break }
+            a.reviewers.updating = false
+            break
+        }
+    }
+}
+priv fn expire_requests(mut a: App) {
+    // An answer editor owns input until explicitly closed, even if the
+    // server finishes the turn between two keystrokes. A subagent can outlive
+    // this turn, so its requests stay until that agent resolves them.
+    let front = if a.requests.is_empty() { "" } else { a.requests[0].id.clone() }
+    let index = a.requests.len()
+    while index > 0 {
+        index -= 1
+        if !a.requests[index].thread.is_empty() { continue }
+        if index == 0 && !a.requests[0].questions.is_empty() {
+            if a.requests[0].message_turn.is_empty() { a.requests[0].expired = true }
+            continue
+        }
+        let _ = a.requests.remove(index) ?? { continue }
+    }
+    index = a.inbox.len()
+    while index > 0 {
+        index -= 1
+        if a.inbox[index].message_turn.is_empty() && a.inbox[index].thread.is_empty() { let _ = a.inbox.remove(index) ?? { continue } }
+    }
+    if a.requests.is_empty() || a.requests[0].id != front { clear_request_choice(mut a) }
+}
+
+pub fn recovery() -> str { "Disconnected. Restart forel to reconnect." }
+
+// Only offer shell-ready text for opaque, safe identifiers.
+pub fn resume_command(a: App) -> str {
+    if a.demo || a.thread_id.is_empty() || a.ephemeral || a.side.serial > 0 || a.away == "deleted" { return "" }
+    for i in 0..a.thread_id.len() {
+        let c = a.thread_id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return "" }
+    }
+    "forel resume ${a.thread_id}"
+}
+
+// An objective that Codex has not confirmed.
+pub fn pending_goal(a: App) -> str {
+    if !a.goal.next.is_empty() { return a.goal.next.clone() }
+    if a.held is .Some(held) && !held.goal.is_empty() { return held.goal.clone() }
+    for call in a.rpc { if call.method == "thread/goal/set" && call.context.starts_with("new/") { return call.context[4..].clone() } }
+    ""
+}
+
+// EOF before the acknowledgement leaves delivery uncertain. Keep everything the
+// user wrote where it can be read, copied or edited, each in one place, and
+// never send it again. The end of the turn clears what this goes by, so it
+// comes first.
+priv fn recover_unconfirmed(mut a: App) {
+    let goal = pending_goal(a)
+    a.goal.next = ""
+    a.goal.ask = false
+    if !goal.is_empty() { a.goal.draft = "/goal $goal"; notice(mut a,"Delivery unconfirmed. Your goal is back as a draft.") }
+    if a.busy && a.turn_id.is_empty() {
+        let prompt = !a.retry.text.is_empty() || !a.retry.images.is_empty() || !a.retry.skills.is_empty()
+        // An answer returns to its question and comments to their plan.
+        let queue = prompt && a.pending_plan.is_empty() && !a.sending && a.answer_start.is_empty()
+        if (queue || !a.answer_start.is_empty()) && a.turn_start < a.entries.len() { a.entries[a.turn_start].status = .Unconfirmed }
+        if queue { a.queued.push(a.retry.clone()) }
+    }
+    a.answer_start = ""
+    for pending in a.steering {
+        if pending.entry < a.entries.len() { a.entries[pending.entry].status = .Unconfirmed }
+        put_back(mut a,pending.clone())
+    }
+    a.steering.clear()
+    if !a.replying.is_empty() { notice(mut a,"Delivery unconfirmed. Your answer is saved in Questions.") }
+    for q in mut a.replying {
+        q.draft = q.partial.remove(q.partial.len()-1) ?? ""
+        a.inbox.push(q.clone())
+        a.refresh_history = true
+    }
+    a.replying.clear()
+    for command in a.shells {
+        a.entries.push(Entry { role:.Tool,kind:.CommandExecution,shell:true,status:.Failed,title:command.clone(),
+            original:command.clone(),text:"Delivery unconfirmed",started:a.now_ms,ended:a.now_ms })
+    }
+    a.shells.clear()
+    for i in 0..a.rpc.len() {
+        let call = a.rpc[i].clone()
+        if call.context.starts_with("agent/") && !call.text.is_empty() { return_note(mut a,call.context[6..].clone(),call.text) }
+    }
+}
+
+pub const LOST: str = "Codex disconnected. Check codex login and restart forel. Ctrl-Q exits."
+pub fn disconnected(mut a: App, message: str = LOST) {
+    a.pages = Pages {}
+    halt(mut a)
+    a.offline = true
+    // A saved async answer stays available to read and copy offline.
+    for q in mut a.inbox { q.expired = true }
+    if !a.requests.is_empty() { a.requests[0].expired = true }
+    pause_queue(mut a,"Disconnected")
+    a.outbox.clear()
+    let resume = resume_command(a)
+    notice(mut a,if resume.is_empty() { message.clone() } else { "$message\n$resume   /copy resume" })
+}
+// Codex no longer works on this thread. Nothing that ran there goes on.
+pub fn halt(mut a: App) {
+    drop_resend(mut a)
+    recover_unconfirmed(mut a)
+    // The end of a turn drops the questions that Codex would withdraw then.
+    // Without a connection, one with a half-written answer stays to copy.
+    let written: Vec<Pending> = []
+    for q in a.inbox {
+        if q.message_turn.is_empty() && q.thread.is_empty() && (!q.partial.is_empty() || !q.draft.is_empty()) { written.push(q.clone()) }
+    }
+    finish_turn(mut a)
+    for q in written { a.inbox.push(q.clone()) }
+    for e in mut a.entries { if e.running && e.shell { e.running = false; e.status = .Interrupted } }
+    a.live_shells.clear()
+    if std.mem.replace(mut a.held,.None) is .Some(held) { give_back(mut a,held); a.hint = "" }
+    a.ready = false
+    a.closing = false
+    voice_off(mut a)
+    // Nothing can approve a subagent's action after the connection is gone.
+    let index = a.requests.len()
+    while index > 0 {
+        index -= 1
+        if a.requests[index].thread.is_empty() || !a.requests[index].questions.is_empty() { continue }
+        let _ = a.requests.remove(index) ?? { continue }
+        if index == 0 { clear_request_choice(mut a) }
+    }
+    for row in mut a.info.agents {
+        if row.state == .Running || row.state == .Waiting || row.state == .PendingInit { row.state = .Unknown; row.action = "" }
+    }
+    a.info.agents_version += 1
+}
+
+// `context` says what a request is for, in words of this program only. What it
+// is about goes into `text`, or a name such as "delete" would act like one.
+pub struct Call { id: str, method: str, context: str = "", text: str = "", generation: u64 = 0, started: u64 = 0
+    // Choices that were made after this one and wait for the same list.
+    then: Vec<str> = []
+}
+pub struct Listing {
+    name: str = ""
+    id: str = ""
+    method: str = ""
+    params: str = ""
+    error: str = ""
+    started: u64 = 0
+    // For the list of sessions: what was searched, and where the next page is.
+    query: str = ""
+    cursor: str = ""
+    more: bool = false
+    results: Vec<Choice> = []
+}
+@derive(std.Json)
+pub struct Choice { label: str, description: str, value: str = "", updated: u64 = 0, current: bool = false }
+// What a message names besides files. Codex finds each by its value, not by the name on screen.
+pub fn names_plugin(c: Choice) -> bool { c.value.starts_with("plugin://") }
+pub fn names_app(c: Choice) -> bool { c.value.starts_with("app://") }
+// A plugin is written with @, a skill or an app with $.
+pub fn mention_sign(c: Choice) -> str { if names_plugin(c) { "@" } else { "$" } }
+@derive(std.Json)
+pub struct Question {
+    header: Option<str> = .None
+    id: str
+    question: str
+    isSecret: Option<bool>
+    options: Option<Vec<Choice>>
+}
+
+@derive(std.Json)
+pub struct Typo {
+    word: str, offset: u64, guesses: Vec<str> = [], message: str = "", grammar: bool = false
+    // Whether the guesses are known. Finding them takes longer than the word.
+    ready: bool = false
+}
+@derive(std.Json)
+pub struct Language { code: str, name: str }
+@derive(std.Json)
+pub struct Spelling { source: str, issues: Vec<Typo> = [], languages: Vec<Language> = [] }
+// What the interface asks its worker, and the worker the macOS helper. The op
+// is check, suggest, learn or languages.
+@derive(std.Json)
+pub struct SpellRequest { op: str, text: str = "", language: str = "", offset: u64 = 0, length: u64 = 0 }
+
+
+// A reviewer chosen on an agent's request, followed by its value and turn.
+// Once that turn ends, a line for each agent turn it leaves behind follows.
+pub const FOR_AGENTS: str = "for-agents/"
+
+pub struct Reviewers {
+    menu: str = ""
+    request: str = ""
+    auto_issue: str = ""
+    manual_issue: str = ""
+    selected: str = ""
+    turn_reviewer: str = ""
+    updating: bool = false
+    // A choice made before Codex named the running turn.
+    wanted: str = ""
+    // Agents keep the reviewer they started with, and so do those the running
+    // task starts later. Once a choice comes late, each one has to be told.
+    late: bool = false
+}
+
+pub struct Guard {
+    policy: str = ""
+    reviewer: str = ""
+    sandbox: str = ""
+    profile: str = ""
+    roots: str = ""
+}
+
+@derive(Copy,std.Eq)
+pub enum Phase { None, Forking, Injecting, Open, Closing, Closed, Failed }
+pub struct Side {
+    serial: u64 = 0
+    parent: str = ""
+    phase: Phase = .None
+    id: str = ""
+    question: str = ""
+    error: str = ""
+    deadline: u64 = 0
+    close_after_stop: bool = false
+}
+
+
+pub struct Recap {
+    token: str = ""
+    thread: str = ""
+    parent: str = ""
+    text: str = ""
+    turn: str = ""
+    deadline: u64 = 0
+    running: bool = false
+    // Started because you were away, not because you asked.
+    auto: bool = false
+    // Completed turns when it started.
+    turns: u64 = 0
+}
+
+// A name being written for a conversation that has none, or for the dialog.
+pub struct Naming {
+    // The message that names the conversation, until that is done.
+    due: str = ""
+    running: bool = false
+    token: str = ""
+    parent: str = ""
+    thread: str = ""
+    turn: str = ""
+    prompt: str = ""
+    // What Codex wrote, then the name while it is saved.
+    text: str = ""
+    // When the present step began. The runtime owns the clock.
+    since: u64 = 0
+    save: bool = false
+    saving: bool = false
+    // The rename dialog waits for it, then offers this.
+    suggest: bool = false
+    suggestion: str = ""
+}
+
+// An earlier session on its way to being opened.
+pub struct Seek {
+    method: str = ""
+    // An ID or a name, and later always the ID.
+    target: str = ""
+    latest: bool = false
+    anywhere: bool = false
+    // The folder in use now, the session's own, and what to do if they differ.
+    here: str = ""
+    cwd: str = ""
+    folder: str = ""
+    // What is on screen already. One of them can only be gone to.
+    opened: Vec<str> = []
+    elsewhere: str = ""
+    // Only sessions of this provider count. Empty for all of them.
+    provider: str = ""
+    cursor: str = ""
+    // Every place in the list that was asked for. One that returns ends it.
+    followed: Vec<str> = []
+    // Sessions that may have the name, the one being read, and one that does.
+    matches: Vec<str> = []
+    checking: str = ""
+    label: str = ""
+    found: str = ""
+    unknown: bool = false
+    // The list was wrong about a session, may have skipped some, or never ended.
+    stale: bool = false
+    loose: bool = false
+    cut: bool = false
+    // Two names can stand for one folder, which only the host can tell.
+    compare: bool = false
+    choose: bool = false
+}
+
+// Git worktrees that Codex manages for this repository.
+pub struct Tree { root: str = "", cwd: str = "", owner: str = "", title: str = "", updated: u64 = 0, archived: bool = false, asked: bool = false }
+pub struct Trees {
+    // What to do once the settings are read, and then what the host has to do.
+    want: str = ""
+    job: str = ""
+    pool: str = ""
+    // The folders that Codex has a decision about, trusted or not, as JSON.
+    projects: str = ""
+    root: str = ""
+    list: Vec<Tree> = []
+    issue: str = ""
+    changed: bool = false
+    // The new worktree is for a new conversation, not for this one.
+    fresh: bool = false
+}
+
+// One finished sign-in to an MCP server.
+pub struct McpLogin { name: str = "", id: str = "", ok: bool = false, error: str = "" }
+pub struct Mcp {
+    reading: bool = false
+    cursor: str = ""
+    listing: str = ""
+    // Asked for, but Codex has not said yet which attempt this is.
+    starting: bool = false
+    name: str = ""
+    login: str = ""
+    early: Vec<McpLogin> = []
+}
+
+// A thread being deleted, and the saved side chats that go with it.
+pub struct Doomed { id: str = "", children: Vec<str> = [], archived: bool = false, cursors: Vec<str> = [] }
+
+// A thread on its way to a folder that may not be trusted yet.
+@derive(Copy, std.Eq)
+pub enum GateStage { Closed, Find, Check, Ask }
+pub struct Gate {
+    stage: GateStage = .Closed
+    method: str = ""
+    params: str = ""
+    cwd: str = ""
+    // Where a decision about it can be saved, the best place first.
+    keys: Vec<str> = []
+    from: str = ""
+    // A thread in the folder Forel was started in names none. This may be it.
+    home: bool = false
+    // The host says that it is.
+    began: bool = false
+    // The request is complete, and Codex knows the folder without being told.
+    bare: bool = false
+    // It opens a conversation, instead of leaving one for another folder.
+    opens: bool = false
+    // A list to choose from comes next, so there is nothing to ask yet.
+    quiet: bool = false
+    // Codex is still starting. What was found has to wait for it.
+    early: bool = false
+    // The user marked the folder as untrusted, and is told what that means.
+    restricted: bool = false
+}
+
+// A conversation too large for one reply, while its pages arrive.
+@derive(std.Default)
+pub struct Pages {
+    context: str = ""
+    thread: str = ""
+    limit: u64 = 0
+    cursor: str = ""
+    // Repeated cursors mean the list may be incomplete.
+    followed: Map<str,bool> = Map.new<str,bool>()
+    request: str = ""
+    bootstrap: bool = true
+    full: bool = false
+    preview: Vec<Entry> = []
+    reply: std.json.Value = .Null
+    staged: Recovered = Recovered {}
+    complete: bool = false
+    changed: bool = false
+    restarted: bool = false
+    live: Vec<str> = []
+    live_bytes: u64 = 0
+    before_resume: u64 = 0
+    covered: Map<str,u64> = Map.new<str,u64>()
+    // Items still without their turn, by its ID.
+    items: Map<str,Vec<std.json.Value>> = Map.new<str,Vec<std.json.Value>>()
+    // Codex reports the context size once, before the pages are here.
+    usage: str = ""
+}
+
+// The state produced by restore_turn. It is private to recovery until all
+// cursors have been exhausted, so a failed reload leaves the old view intact.
+pub struct Recovered {
+    batch: str = ""
+    entries: Vec<Entry> = []
+    blobs: Blobs = Blobs {}
+    agents: Vec<Agent> = []
+    unnamed: Vec<str> = []
+    agents_version: u64 = 0
+    shells: Vec<LiveShell> = []
+    counts: CatchUp = CatchUp {}
+    start: u64 = 0
+    last: std.json.Value = .Null
+    ids: Map<str,bool> = Map.new<str,bool>()
+    clients: Vec<str> = []
+}
+
+// What decides when a recap is due on its own. The runtime owns the clock.
+pub struct CatchUp {
+    // Since when the terminal has been out of focus. Zero while you are here.
+    away: u64 = 0
+    finished: u64 = 0
+    completed: u64 = 0
+    recapped: Option<u64> = .None
+    revision: u64 = 0
+    seen: u64 = 0
+    failures: u64 = 0
+    retry: u64 = 0
+}
+
+// A recap you asked for. One made while you are away works silently.
+pub fn recapping(a: App) -> bool { a.recap.running && !a.recap.auto }
+
+pub fn count_turn(mut a: App,completed: bool) {
+    if completed { a.catch_up.completed += 1 }
+    a.catch_up.revision += 1
+}

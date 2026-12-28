@@ -1,0 +1,117 @@
+namespace desk
+
+// Conversations in a Git worktree of their own, in the pool Codex uses.
+
+priv fn trees_menu(mut w: Workspace) {
+    open(mut w,TREES,[
+        session.Choice { label:"Continue this conversation",description:"In a new worktree",value:"continue" },
+        session.Choice { label:"Start a new conversation",description:"In a new worktree",value:"new" }])
+    w.a.trees.list.clear()
+    w.a.trees.issue = ""
+    if !making_tree(w) { engine.want_tree(mut w.a,"list") }
+}
+priv fn makes_tree(value: str) -> bool { value == "continue" || value == "new" }
+// Reading the list can be dropped for something else. The rest has to finish.
+priv fn making_tree(w: Workspace) -> bool {
+    !w.a.trees.want.is_empty() && w.a.trees.want != "list" || !w.a.trees.job.is_empty() && w.a.trees.job != "list"
+}
+priv fn choose_trees(mut w: Workspace,value: str) {
+    if !makes_tree(value) { show_tree(mut w,value); return }
+    if blocked(mut w,"worktree") { return }
+    if making_tree(w) { w.a.hint = "Another worktree is still in progress"; return }
+    w.a.trees.fresh = value == "new"
+    engine.want_tree(mut w.a,"create")
+    w.a.hint = "Creating a worktree…"
+}
+
+priv fn show_trees(mut w: Workspace) {
+    if !w.a.trees.changed { return }
+    w.a.trees.changed = false
+    if w.menu != TREES { return }
+    let selected = if w.selected < w.order.len() { w.items[w.order[w.selected]].value.clone() } else { "" }
+    let top = w.picker.top
+    while w.items.len() > 2 { let _ = w.items.pop() ?? { break } }
+    for tree in w.a.trees.list {
+        let about = if !tree.title.is_empty() {
+            let then = tree.updated*1000
+            let age = if then > 0 && w.a.now_ms > then { "${session.age(w.a.now_ms-then)}   " } else { "" }
+            "${if tree.archived { "Archived   " } else { "" }}$age${ui.tokens.fit(tree.cwd,if age.is_empty() { 38 } else { 30 },.Left)}"
+        } else if tree.asked { "Loading…" } else if tree.owner.is_empty() { "No conversation" } else { "Its conversation is gone" }
+        w.items.push(session.Choice { label:if tree.title.is_empty() { ui.tokens.fit(tree.cwd,32,.Left) } else { tree.title.clone() },description:about,value:tree.root.clone() })
+    }
+    refilter(mut w)
+    for i in 0..w.order.len() { if w.items[w.order[i]].value == selected { w.selected = i; break } }
+    w.picker.top = top
+    reveal(mut w)
+}
+// Beside the keys, as long as there are no worktrees to show.
+priv fn trees_note(w: Workspace) -> str {
+    if !w.a.trees.list.is_empty() { "" }
+        else if !w.a.trees.want.is_empty() || !w.a.trees.job.is_empty() { "Loading worktrees…" }
+        else if !w.a.trees.issue.is_empty() { w.a.trees.issue.clone() } else { "No worktrees yet" }
+}
+
+priv fn show_tree(mut w: Workspace,root: str) {
+    for tree in w.a.trees.list {
+        if tree.root != root { continue }
+        let list: Vec<session.Choice> = []
+        if !tree.title.is_empty() && !tree.archived { list.push(session.Choice { label:"Resume its conversation",description:tree.title.clone(),value:"resume" }) }
+        list.push(session.Choice { label:"Copy its path",description:ui.tokens.fit(tree.cwd,36,.Left),value:"copy" })
+        if !within(w.a.project,tree.root) { list.push(session.Choice { label:"Delete worktree…",description:"The conversation stays",value:"delete" }) }
+        w.a.trees.root = root.clone()
+        open(mut w,TREE,move list)
+        return
+    }
+}
+// Only by name. The host looks at the folders themselves before it deletes one.
+priv fn within(path: str,folder: str) -> bool {
+    path == folder || path.starts_with("$folder/")
+}
+priv fn choose_tree(mut w: Workspace,value: str) {
+    for tree in w.a.trees.list {
+        if tree.root != w.a.trees.root { continue }
+        if value == "copy" { w.ask(.Copy(tree.cwd.clone())) }
+        else if value == "resume" { let id = tree.owner.clone(); execute(mut w,"resume",id) }
+        else if value == "delete" {
+            open(mut w,DROP_TREE,[
+                session.Choice { label:"Cancel",description:"${tree.root}\n\nCodex keeps the conversation, but can no longer work here. Git refuses if there are changes that are not committed." },
+                session.Choice { label:"Delete worktree",description:"" }])
+        }
+        return
+    }
+}
+priv fn drop_tree(mut w: Workspace,d: Sides) {
+    let root = w.a.trees.root.clone()
+    for other in d.mains {
+        if within(other.a.project,root) { w.a.hint = "Close “${thread_title(other)}” first. It works there"; return }
+    }
+    if making_tree(w) { w.a.hint = "Another worktree is still in progress"; return }
+    engine.want_tree(mut w.a,"remove",root)
+}
+
+pub struct TreeAnswer { issue: str = "", root: str = "", cwd: str = "", record: str = "", list: Vec<session.Tree> = [] }
+// What the host did, for the conversation that asked. `front` is the one on screen.
+pub fn tree_done(mut w: Workspace,front: bool,job: str,move answer: TreeAnswer) {
+    // The list may have been dropped for a job that has yet to start.
+    if w.a.trees.job == job { w.a.trees.job = "" }
+    if !answer.issue.is_empty() {
+        w.a.trees.issue = answer.issue.clone()
+        w.a.trees.changed = true
+        if job != "list" { w.a.hint = "The worktree was not ${job}d"; session.notice(mut w.a,"${w.a.hint}. ${answer.issue}") }
+        return
+    }
+    if job == "list" { engine.trees_found(mut w.a,move answer.list); return }
+    if job == "remove" { w.a.hint = "Worktree deleted"; return }
+    w.new_tree = answer.root.clone()
+    w.tree_record = answer.record.clone()
+    if !front || !w.navigation.is_empty() { tree_waits(mut w,answer.cwd); return }
+    w.navigation = if w.a.trees.fresh { "new-in" } else { "move" }
+    w.destination = answer.cwd.clone()
+}
+// Nothing is lost when the conversation cannot go there after all.
+priv fn tree_waits(mut w: Workspace,cwd: str) {
+    w.new_tree = ""
+    session.notice(mut w.a,"The new worktree is ready, but nothing was moved into it. Use /cd $cwd to continue there, or /worktree to delete it.")
+}
+// Outside of a key press, nothing else would act on it.
+pub fn enter_tree(mut w: Workspace,mut d: Sides) { if !w.navigation.is_empty() { change_thread(mut w,mut d) } }

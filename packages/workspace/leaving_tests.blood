@@ -1,0 +1,76 @@
+namespace desk
+
+// The conversation that has the keyboard, in main or in a side chat.
+priv fn front(b: Bench) -> view Workspace from { b } { if b.d.focused { b.d.chats[b.d.current] } else { b.w } }
+priv fn stay_with_message(side: bool,reader: bool,note: bool) {
+    let b = team_bench(.Completed)
+    if side {
+        b.w.side_question = ""
+        launch(mut b.w,mut b.d)
+        let chat = b.d.chats.len()-1
+        b.d.chats[chat].a.side.phase = .Open
+        b.d.chats[chat].a.thread_id = "aside"
+        b.d.chats[chat].a.ready = true
+        b.d.chats[chat].a.entries.push(session.Entry { role:.User,text:"Look" })
+        b.d.chats[chat].a.info.agents = b.w.a.info.agents.clone()
+        b.d.chats[chat].a.info.agents[0].parent = "aside"
+    }
+    b.tap('x',CTRL)
+    b.tap('g')
+    if reader { b.tap(terminal.KEY_ENTER); assert b.d.panes.reader }
+    b.tap('m')
+    assert front(b).team.writing
+    b.write("check that")
+    if note {
+        // Saved with Esc and then opened again.
+        b.tap(terminal.KEY_ESCAPE)
+        assert front(b).a.notes.len() == 1
+        b.tap('m')
+        assert front(b).a.notes.is_empty()
+    }
+    for _ in 0..4 { b.tap(terminal.KEY_LEFT) }
+    b.tap('q',CTRL)
+    assert !b.w.a.quit && b.w.menu == QUIT_MENU && has(b.draw(),"1 draft")
+    b.tap(terminal.KEY_ENTER)
+    assert !b.w.a.quit && b.w.menu.is_empty() && b.d.focused == side
+    let w = front(b)
+    assert w.team.writing && w.team.id == "one" && w.team.message.text() == "check that" && w.team.message.caret() == 6
+    assert b.d.panes.reader == reader
+    // The next letter goes on where it was.
+    b.write("X")
+    assert front(b).team.message.text() == "check Xthat"
+    b.tap(terminal.KEY_ESCAPE)
+    b.tap('m')
+    assert front(b).team.message.text().trim() == "check Xthat"
+}
+
+test "quitting asks about a message to an agent that is still being written" {
+    for reader in [false,true] { for note in [false,true] { stay_with_message(false,reader,note) } }
+}
+
+test "quitting from a side chat keeps its message to an agent" {
+    for reader in [false,true] { stay_with_message(true,reader,false) }
+}
+
+test "an empty message to an agent does not hold up quitting" {
+    let b = team_bench(.Completed)
+    b.write_agent()
+    b.tap('q',CTRL)
+    assert b.w.a.quit && b.w.menu.is_empty()
+}
+
+test "a message left in a transcript stays with its agent" {
+    let b = team_bench(.Completed)
+    b.w.a.info.agents.push(session.Agent { id:"two",name:"Judge",parent:"t",state:.Running,direct:true,turn:"x" })
+    b.w.agent_target = "one"
+    open_reader(mut b.w,mut b.d.panes)
+    b.tap('m')
+    b.write("for one")
+    b.tap('p',CTRL)
+    b.tap(terminal.KEY_ESCAPE)
+    b.tap('x',CTRL)
+    b.tap('g')
+    b.tap('m')
+    assert b.w.team.id == "two" && b.w.team.message.text().is_empty()
+    assert b.w.a.notes.len() == 1 && b.w.a.notes[0].agent == "one" && b.w.a.notes[0].text == "for one"
+}

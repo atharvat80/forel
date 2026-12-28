@@ -1,0 +1,164 @@
+namespace engine
+
+priv const ONE: str = "01a14e18-3338-7042-9283-db218d68faa1"
+priv const TWO: str = "01a14e18-3338-7042-9283-db218d68faa2"
+
+priv fn seeking(method: str,target: str) -> session.App {
+    let a = session.App { ready:true,client:1 }
+    open_session(mut a,session.Seek { method:method.clone(),target:target.clone(),latest:target.is_empty(),here:"/work",folder:"Session" })
+    a
+}
+priv fn seek_sent(a: session.App) -> str { a.outbox[a.outbox.len()-1].clone() }
+priv fn seek_answer(mut a: session.App,body: str) { receive(mut a,"{\"id\":${a.rpc[a.rpc.len()-1].id},$body}") }
+priv fn stored_row(id: str,name: str,preview: str = "") -> str { "{\"id\":\"$id\",\"name\":\"$name\",\"preview\":\"$preview\",\"cwd\":\"/work\",\"modelProvider\":\"A\"}" }
+priv fn listed_page(mut a: session.App,rows: str,cursor: str = "") {
+    assert seek_sent(a).contains("thread/list")
+    seek_answer(mut a,"\"result\":{\"data\":[$rows],\"nextCursor\":${if cursor.is_empty() { "null" } else { std.json.encode(cursor) }}}")
+}
+priv fn read_back(mut a: session.App,asked: str,row: str) {
+    assert seek_sent(a).contains("thread/read") && seek_sent(a).contains(asked)
+    seek_answer(mut a,"\"result\":{\"thread\":$row}")
+}
+// Its folder is trusted already, which folders_tests.blood is about.
+priv fn opens(mut a: session.App,id: str) -> bool {
+    if a.gate.stage != .Find { return false }
+    folder_found(mut a,"/work",["/work"])
+    seek_answer(mut a,"\"result\":{\"config\":{\"projects\":{\"/work\":{\"trust_level\":\"trusted\"}}}}")
+    seek_sent(a).contains(a.seek.method) && seek_sent(a).contains(id) && !a.ready
+}
+// Nothing was opened, so no prompt can go anywhere.
+priv fn refused_with(a: session.App,why: str) -> bool {
+    for line in a.outbox { if line.contains("thread/resume") || line.contains("thread/fork") { return false } }
+    a.ready && a.thread_id.is_empty() && a.hint.contains(why)
+}
+priv fn provider_known(mut a: session.App,config: str) {
+    assert a.outbox.len() == 1 && seek_sent(a).contains("config/read") && seek_sent(a).contains("\"cwd\":\"/work\"")
+    seek_answer(mut a,"\"result\":{\"config\":$config}")
+}
+
+test "a branch of the latest or a named session stays with the provider in use" {
+    for target in ["","Plan"] {
+        let a = seeking("thread/fork",target)
+        provider_known(mut a,"{\"model_provider\":\"A\"}")
+        assert seek_sent(a).contains("\"modelProviders\":[\"A\"]")
+        listed_page(mut a,stored_row(ONE,"Plan"))
+        read_back(mut a,ONE,stored_row(ONE,"Plan"))
+        assert opens(mut a,ONE)
+        // Without a setting, Codex uses its own.
+        let b = seeking("thread/fork",target)
+        provider_known(mut b,"{}")
+        assert seek_sent(b).contains("\"modelProviders\":[\"openai\"]")
+        // One that has another provider now is not a match.
+        listed_page(mut b,stored_row(ONE,"Plan"))
+        read_back(mut b,ONE,stored_row(ONE,"Plan"))
+        assert refused_with(b,if target.is_empty() { "latest" } else { "Plan" })
+        // Going on with one keeps its provider, so they all count.
+        let c = seeking("thread/resume",target)
+        assert c.outbox.len() == 1 && seek_sent(c).contains("\"modelProviders\":[]")
+        let d = seeking("thread/fork",target)
+        seek_answer(mut d,"\"error\":{\"message\":\"broken config\"}")
+        assert d.outbox.len() == 1 && refused_with(d,"broken config")
+    }
+    // An ID says which one, whatever its provider.
+    let e = seeking("thread/fork",ONE)
+    read_back(mut e,ONE,"{\"id\":\"$ONE\",\"cwd\":\"/work\",\"modelProvider\":\"B\"}")
+    assert opens(mut e,ONE)
+}
+
+test "the lists of sessions hold every provider" {
+    let a = session.App { ready:true,project:"/work" }
+    list_sessions(mut a,"Project","",false)
+    assert seek_sent(a).contains("\"modelProviders\":[]")
+    recent(mut a,"All","",false)
+    assert seek_sent(a).contains("thread/list") && seek_sent(a).contains("\"modelProviders\":[]")
+    // A branch goes to the provider in use, so that list holds its sessions.
+    list_sessions(mut a,"Project","",false,.InUse)
+    assert !seek_sent(a).contains("modelProviders")
+}
+
+test "a name or the latest session is read again before it is used" {
+    let a = seeking("thread/resume","Plan")
+    listed_page(mut a,"${stored_row(ONE,"Plan")},${stored_row(TWO,"","Plan")}")
+    // The first got another name since, so only the second one is left.
+    read_back(mut a,ONE,stored_row(ONE,"Release"))
+    read_back(mut a,TWO,stored_row(TWO,"","Plan"))
+    assert opens(mut a,TWO)
+    let changed = [stored_row(ONE,"Release"),stored_row(TWO,"Plan"),"{}"]
+    for now in changed {
+        let b = seeking("thread/resume","Plan")
+        listed_page(mut b,stored_row(ONE,"Plan"))
+        read_back(mut b,ONE,now)
+        assert refused_with(b,"“Plan”")
+        let c = seeking("thread/resume","")
+        listed_page(mut c,stored_row(ONE,"Plan"))
+        read_back(mut c,ONE,now)
+        assert refused_with(c,"latest") && c.hint.contains(ONE)
+    }
+    let d = seeking("thread/resume","Plan")
+    listed_page(mut d,stored_row(ONE,"Plan"))
+    seek_answer(mut d,"\"error\":{\"message\":\"disk is gone\"}")
+    assert refused_with(d,"disk is gone")
+    // The folder is the one it has now, not the one in the list.
+    let e = seeking("thread/resume","")
+    e.seek.folder = "Ask"
+    listed_page(mut e,stored_row(ONE,"Plan"))
+    read_back(mut e,ONE,"{\"id\":\"$ONE\",\"name\":\"Plan\",\"cwd\":\"/moved\"}")
+    assert e.seek.compare && e.seek.cwd == "/moved"
+}
+
+test "a name counts as unique only when the whole list was seen" {
+    let steady = "2026-01-02T03:04:05Z|$TWO"
+    let a = seeking("thread/resume","Plan")
+    listed_page(mut a,stored_row(ONE,"Plan"),steady)
+    read_back(mut a,ONE,stored_row(ONE,"Plan"))
+    listed_page(mut a,stored_row(ONE,"Plan"))
+    assert opens(mut a,ONE)
+    // Another page has a second one.
+    let b = seeking("thread/resume","Plan")
+    listed_page(mut b,stored_row(ONE,"Plan"),steady)
+    read_back(mut b,ONE,stored_row(ONE,"Plan"))
+    listed_page(mut b,stored_row(TWO,"Plan"))
+    read_back(mut b,TWO,stored_row(TWO,"Plan"))
+    assert refused_with(b,"Several sessions") && b.hint.contains(ONE) && b.hint.contains(TWO)
+    // A time alone can skip sessions, and a page that comes back ends the list early.
+    let c = seeking("thread/resume","Plan")
+    listed_page(mut c,stored_row(ONE,"Plan"),"2026-01-02T03:04:05Z")
+    read_back(mut c,ONE,stored_row(ONE,"Plan"))
+    listed_page(mut c,"")
+    assert refused_with(c,ONE)
+    let other = "2026-01-01T03:04:05Z|$ONE"
+    let d = seeking("thread/resume","Plan")
+    listed_page(mut d,stored_row(ONE,"Plan"),steady)
+    read_back(mut d,ONE,stored_row(ONE,"Plan"))
+    listed_page(mut d,"",other)
+    listed_page(mut d,"",steady)
+    assert refused_with(d,ONE)
+    let e = seeking("thread/resume","Plan")
+    listed_page(mut e,"",steady)
+    listed_page(mut e,"",steady)
+    seek_answer(mut e,"\"error\":{\"message\":\"invalid thread id\"}")
+    assert refused_with(e,"every session")
+}
+
+test "an ID opens only the session that has it" {
+    let a = seeking("thread/resume",ONE)
+    read_back(mut a,ONE,stored_row(TWO,"Plan"))
+    assert refused_with(a,"another session")
+    let b = seeking("thread/resume",ONE)
+    seek_answer(mut b,"\"error\":{\"message\":\"no access\"}")
+    assert refused_with(b,"no access")
+    let c = seeking("thread/resume",ONE)
+    seek_answer(mut c,"\"error\":{\"message\":\"thread not loaded: $ONE\"}")
+    assert refused_with(c,"No session has the ID")
+    // Text that is neither an ID nor a name is not sent on as if it were one.
+    let d = seeking("thread/resume","Nobody")
+    listed_page(mut d,stored_row(ONE,"Plan"))
+    seek_answer(mut d,"\"error\":{\"message\":\"invalid thread id\"}")
+    assert refused_with(d,"No session has the ID or name “Nobody”")
+    // What was opened in the end counts as well.
+    let e = seeking("thread/resume",ONE)
+    read_back(mut e,ONE,stored_row(ONE,"Plan"))
+    assert opens(mut e,ONE)
+    seek_answer(mut e,"\"result\":{\"thread\":{\"id\":\"$TWO\",\"turns\":[]},\"cwd\":\"/work\"}")
+    assert e.thread_id.is_empty() && e.ready && e.hint.contains("another session")
+}

@@ -1,0 +1,307 @@
+namespace desk
+
+// What the server says is shown in the right place and never as more certain.
+test "a form keeps its limits and sends nothing outside them" {
+    let count = "{\"ok\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5}}"
+    for text in ["1","5"] { assert answer(count,text).contains("\"ok\":$text}") }
+    for text in ["0","6","42","-1"] { assert answer(count,text).is_empty() }
+    let real = "{\"ok\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":1.5}}"
+    for text in ["0.5","1.5","1"] { assert answer(real,text).contains("\"ok\":$text}") }
+    for text in ["0.49","1.51","1e400"] { assert answer(real,text).is_empty() }
+    // Lengths count characters, as JSON Schema does, and never bytes.
+    let name = "{\"ok\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":3}}"
+    for text in ["ab","界界界","é🐝"] { assert answer(name,text).contains(text) }
+    for text in ["a","界","abcd","界界界界"] { assert answer(name,text).is_empty() }
+    // Whole numbers beyond what a float can tell apart.
+    let big = "{\"ok\":{\"type\":\"integer\",\"minimum\":9007199254740993,\"maximum\":18446744073709551615}}"
+    assert answer(big,"9007199254740992").is_empty() && answer(big,"9007199254740993").contains("740993")
+    assert answer(big,"18446744073709551615").contains("551615") && answer(big,"18446744073709551616").is_empty()
+}
+
+test "a form says its limits and stays open after a wrong answer" {
+    let b = form("{\"ok\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"note\":{\"type\":\"string\",\"maxLength\":3}}")
+    assert has(b.draw(),"From 1 to 5")
+    b.write("42")
+    b.tap(terminal.KEY_ENTER)
+    assert has(b.draw(),"At most 5") && b.w.a.outbox.is_empty() && engine.asking(b.w.a) && b.w.answer.text() == "42"
+    b.tap(terminal.KEY_BACKSPACE)
+    b.tap(terminal.KEY_ENTER)
+    assert has(b.draw(),"At most 3 characters") && b.w.a.answers.len() == 1
+    b.write("four")
+    b.tap(terminal.KEY_ENTER)
+    assert has(b.draw(),"not 4") && b.w.a.outbox.is_empty() && engine.asking(b.w.a)
+    for _ in 0..4 { b.tap(terminal.KEY_BACKSPACE) }
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("\"content\":{\"ok\":4}")
+}
+
+test "a form whose limits cannot be kept is the user's to refuse" {
+    for field in ["{\"type\":\"integer\",\"minimum\":\"1\"}","{\"type\":\"integer\",\"minimum\":6,\"maximum\":5}","{\"type\":\"string\",\"minLength\":-1}",
+        "{\"type\":\"string\",\"maxLength\":1.5}","{\"type\":\"string\",\"maxLength\":0}","{\"type\":\"string\",\"enum\":[]}","{\"type\":\"string\",\"enum\":[\"a\",\"\"]}",
+        "{\"type\":\"string\",\"enum\":[\"long\"],\"maxLength\":2}"] {
+        let b = form("{\"ok\":$field}")
+        assert !engine.asking(b.w.a) && b.w.a.outbox.is_empty() && !has(b.draw(),"Accept")
+        b.tap('n')
+        assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("decline")
+    }
+}
+
+priv fn context_panel(u: session.Usage,width: u64) -> Vec<str> {
+    let w = live_composer()
+    w.a.usage = u.clone()
+    let list: Vec<str> = []
+    for r in usage_rows(w,width) { list.push(paint.row_text(r)) }
+    list
+}
+priv fn count_row(rows: Vec<str>,name: str) -> str {
+    for row in rows { if row.contains(name) { return row[(row.find(name) ?? 0)..].trim() } }
+    ""
+}
+
+test "usage shows a breakdown only when all of it is known and adds up" {
+    let whole = session.Usage { context:.Some(150123),capacity:.Some(400000),last_input:.Some(140100),last_cached:.Some(82009),last_output:.Some(10023) }
+    for width in [29u64,34,60] {
+        let rows = context_panel(whole,width)
+        for (name,n) in [("■ Cached","82,009"),("■ New","58,091"),("■ Output","10,023"),("■ Free","249,877")] {
+            let row = count_row(rows,name)
+            assert row.contains(n)
+        }
+        for row in rows { assert paint.width(row) <= width }
+    }
+    // Partial or contradictory detail says nothing about what was cached or new.
+    let odd = [session.Usage { context:.Some(150123),capacity:.Some(400000) },
+        session.Usage { context:.Some(150123),capacity:.Some(400000),last_input:.Some(140100),last_output:.Some(10023) },
+        session.Usage { context:.Some(150123),capacity:.Some(400000),last_input:.Some(140100),last_cached:.Some(82009) },
+        session.Usage { context:.Some(150123),capacity:.Some(400000),last_input:.Some(0),last_cached:.Some(0),last_output:.Some(0) },
+        session.Usage { context:.Some(150123),capacity:.Some(400000),last_input:.Some(140100),last_cached:.Some(140101),last_output:.Some(10023) },
+        session.Usage { context:.Some(150123),capacity:.Some(400000),last_input:.Some(18446744073709551615),last_cached:.Some(0),last_output:.Some(18446744073709551615) }]
+    for u in odd {
+        let rows = context_panel(u,30)
+        for name in ["■ Cached","■ New","■ Output"] { assert count_row(rows,name).is_empty() }
+        assert count_row(rows,"■ Used").contains("150,123") && count_row(rows,"■ Free").contains("249,877")
+        let bar = paint.Row {}
+        segments(mut bar,u,150123,400000,20)
+        assert bar.parts.len() == 2 && paint.width(paint.row_text(bar)) == 20 && bar.parts[1].fg == .Edge
+    }
+    // Free space is unknown without a capacity, and none once it is exceeded.
+    whole.capacity = .None
+    assert count_row(context_panel(whole,30),"■ Free").is_empty() && count_row(context_panel(whole,30),"■ New").contains("58,091")
+    whole.capacity = .Some(100000)
+    let over = context_panel(whole,30)
+    assert count_row(over,"Context").contains("100%") && count_row(over,"■ Free").ends_with(" 0")
+    let bar = paint.Row {}
+    segments(mut bar,whole,150123,100000,20)
+    assert paint.width(paint.row_text(bar)) == 20
+}
+
+test "a low limit in the pane goes away once its window has reset" {
+    let w = live_composer()
+    w.a.now_ms = 1000000
+    w.a.limits = [session.Limit { name:"5h",used:91,resets:2000000 },session.Limit { name:"Weekly",used:42,resets:9000000 }]
+    let p = Panel { collapsed:["tokens"] }
+    usage_panel(mut p,w,30)
+    assert p.lines.len() == 2 && p.lines[1].label.contains("91%") && p.lines[1].action == "usage"
+    w.a.now_ms = 2000000
+    p.lines.clear()
+    usage_panel(mut p,w,30)
+    assert p.lines.len() == 1
+}
+
+priv fn put_away(mut b: Bench,event: str) { b.ask("{\"method\":\"thread/$event\",\"params\":{\"threadId\":\"t\"}}") }
+
+test "a conversation archived elsewhere keeps its draft and offers a way on" {
+    let b = bench()
+    b.w.a.attachments.push("/tmp/a.png")
+    b.write("draft")
+    put_away(mut b,"archived")
+    assert has(b.draw(),"Archived in another window") && b.w.prompt.text() == "draft"
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox.is_empty() && has(b.draw(),"Unarchive") && has(b.draw(),"New conversation")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("thread/unarchive") && b.w.prompt.text() == "draft"
+    // Commands that need the thread say why they can't run.
+    for name in ["compact","rewind","fork","side","delete"] { assert commands.blocked_reason(b.w.a,name,"").contains("Archived") }
+    for name in ["new","close","copy"] { assert commands.blocked_reason(b.w.a,name,"").is_empty() }
+}
+
+test "a draft in a deleted conversation goes along to a new one" {
+    let b = bench()
+    b.w.a.attachments.push("/tmp/a.png")
+    b.w.a.queued.push(session.Queued { text:"Later",kind:.Code })
+    b.write("draft")
+    put_away(mut b,"deleted")
+    assert has(b.draw(),"Deleted in another window")
+    b.tap(terminal.KEY_ENTER)
+    assert !has(b.draw(),"Unarchive")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.thread_id.is_empty() && b.w.prompt.text() == "draft" && b.w.a.attachments.len() == 1
+    let sent = ""
+    for line in b.w.a.outbox { sent.push(line) }
+    assert sent.contains("thread/start") && !sent.contains("draft") && !sent.contains("turn/start")
+    // What was queued is still there to read.
+    assert b.d.mains.len() == 1 && b.d.mains[0].a.queued.len() == 1 && b.d.mains[0].prompt.is_empty()
+}
+
+test "an archive reaches the open conversation it is about" {
+    let w = live_composer()
+    let d = Sides { parent:"t" }
+    let other = live_composer()
+    other.a.thread_id = "behind"
+    other.a.client = 1
+    d.mains.push(move other)
+    route(mut w,mut d,"{\"method\":\"thread/archived\",\"params\":{\"threadId\":\"behind\"}}")
+    assert w.a.away.is_empty() && w.a.ready && d.mains[0].a.away == engine.ARCHIVED
+    assert status(d.mains[0]) == "Archived"
+}
+
+test "a second goal waits in the composer while the first is being set" {
+    let w = new_thread("one")
+    for text in ["/goal First","/goal Second"] { w.prompt.set_text(text.clone()); submit(mut w) }
+    assert w.a.outbox.len() == 1 && w.prompt.text() == "/goal Second" && w.a.hint.contains("goal")
+    goal_reply(mut w,"\"result\":{\"goal\":{\"objective\":\"Old\",\"status\":\"complete\"}}")
+    submit(mut w)
+    assert last_sent(w).contains("thread/goal/clear") && w.prompt.text() == "/goal Second"
+    goal_reply(mut w,"\"result\":{\"cleared\":true}")
+    submit(mut w)
+    assert last_sent(w).contains("\"objective\":\"First\"") && w.prompt.text() == "/goal Second"
+    goal_reply(mut w,"\"result\":{\"goal\":{\"objective\":\"First\",\"status\":\"active\"}}")
+    let sent = w.a.outbox.len()
+    submit(mut w)
+    assert w.prompt.is_empty() && w.a.outbox.len() == sent+1 && last_sent(w).contains("thread/goal/get")
+}
+
+test "a goal that was not confirmed is given back when the connection ends" {
+    for steps in 0..3 {
+        for draft in ["","Half a thought"] {
+            let w = new_thread("one")
+            execute(mut w,"goal","Ship it")
+            if steps > 0 { goal_reply(mut w,"\"result\":{\"goal\":{\"objective\":\"Old\",\"status\":\"complete\"}}") }
+            if steps > 1 { goal_reply(mut w,"\"result\":{\"cleared\":true}") }
+            w.prompt.set_text(draft.clone())
+            session.disconnected(mut w.a)
+            sync(mut w)
+            sync(mut w)
+            if draft.is_empty() { assert w.prompt.text() == "/goal Ship it" && w.a.queued.is_empty() }
+            else {
+                assert w.prompt.text() == draft && w.a.queued.len() == 1 && w.a.queued[0].recover_only
+                w.prompt.clear()
+                queue_action(mut w,0,.QueueEdit)
+                assert w.prompt.text() == "/goal Ship it"
+            }
+        }
+    }
+    // One that Codex took is not given back.
+    let w = new_thread("one")
+    execute(mut w,"goal","Ship it")
+    goal_reply(mut w,"\"result\":{\"goal\":null}")
+    goal_reply(mut w,"\"result\":{\"goal\":{\"objective\":\"Ship it\",\"status\":\"active\"}}")
+    session.disconnected(mut w.a)
+    sync(mut w)
+    assert w.prompt.is_empty() && w.a.queued.is_empty()
+}
+
+test "a refused goal does not vanish behind another draft" {
+    let w = new_thread("one")
+    execute(mut w,"goal","Ship it")
+    w.prompt.set_text("Half a thought")
+    goal_reply(mut w,"\"error\":{\"message\":\"Goals are off\"}")
+    assert w.prompt.text() == "Half a thought" && w.a.queued.len() == 1 && w.a.queued[0].text == "/goal Ship it"
+    // The same when the conversation has to be read again in the middle.
+    let v = new_thread("one")
+    execute(mut v,"goal","Ship it")
+    engine.receive(mut v.a,"{\"method\":\"thread/closed\",\"params\":{\"threadId\":\"one\"}}")
+    goal_reply(mut v,"\"result\":{\"thread\":{\"id\":\"one\",\"turns\":[]},\"cwd\":\"/p\"}")
+    assert v.a.ready && v.prompt.text() == "/goal Ship it"
+}
+
+test "a folded paste goes along folded, and a clear leaves it" {
+    for clear in [false,true] {
+        let b = bench()
+        b.paste(body("A"))
+        put_away(mut b,"deleted")
+        if clear { execute(mut b.w,"clear") } else { b.w.navigation = "new" }
+        change_thread(mut b.w,mut b.d)
+        assert b.w.a.thread_id.is_empty() && b.d.mains.len() == 1
+        let (with,without) = if clear { (b.d.mains[0].prompt.clone(),b.w.prompt.clone()) } else { (b.w.prompt.clone(),b.d.mains[0].prompt.clone()) }
+        assert with.text() == FOLDED && with.full() == body("A") && without.is_empty()
+    }
+}
+
+test "a close that fails after a deletion does not open the conversation again" {
+    let w = live_composer()
+    let d = Sides { parent:"t" }
+    w.navigation = "close"
+    change_thread(mut w,mut d)
+    assert w.a.closing && status(w) == "Closing"
+    engine.receive(mut w.a,"{\"method\":\"thread/deleted\",\"params\":{\"threadId\":\"${w.a.thread_id}\"}}")
+    assert !w.a.closing && status(w) == "Deleted"
+    goal_reply(mut w,"\"error\":{\"message\":\"no such thread\"}")
+    assert !w.a.ready && status(w) == "Deleted"
+}
+
+test "what waits for its access comes back when the conversation is archived" {
+    for what in ["/goal Ship it","edit"] {
+        let w = idle_thread()
+        engine.pick_permission(mut w.a,":read-only")
+        begin(mut w,what)
+        assert engine.goal_pending(w.a) && w.a.outbox.len() == 1
+        w.prompt.set_text("/goal Another")
+        submit(mut w)
+        assert w.prompt.text() == "/goal Another" && w.a.outbox.len() == 1
+        w.prompt.clear()
+        engine.receive(mut w.a,"{\"method\":\"thread/archived\",\"params\":{\"threadId\":\"${w.a.thread_id}\"}}")
+        sync(mut w)
+        assert w.prompt.text() == "/goal Ship it" && w.a.queued.is_empty()
+        // The answer to the choice is late, and starts nothing.
+        respond(mut w,"\"result\":{}")
+        assert w.a.outbox.len() == 1 && status(w) == "Archived"
+    }
+}
+
+test "a prompt that waited for the conversation is not sent once it is archived" {
+    let w = live_composer()
+    w.loaded_thread = ""
+    w.prompt.set_text("Go")
+    w.awaiting = "Go"
+    w.awaiting_with = draft_extras(w)
+    engine.receive(mut w.a,"{\"method\":\"thread/archived\",\"params\":{\"threadId\":\"${w.a.thread_id}\"}}")
+    sync(mut w)
+    w.loaded_thread = w.a.thread_id.clone()
+    w.a.away = ""
+    w.a.ready = true
+    send_waiting(mut w)
+    assert w.a.outbox.is_empty() && w.prompt.text() == "Go"
+}
+
+test "a discarded background delta does not paint or fall through to the foreground" {
+    let w = live_composer()
+    let d = Sides { parent:"t" }
+    let other = live_composer()
+    other.a.thread_id = "behind"
+    other.a.client = 1
+    other.a.busy = true
+    other.a.turn_id = "current"
+    d.mains.push(move other)
+    let version = w.a.version
+    let old = "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"behind\",\"turnId\":\"stale\",\"itemId\":\"x\",\"delta\":\"thread/started\"}}"
+    assert !route(mut w,mut d,old)
+    assert route(mut w,mut d,old.replace("stale","current"))
+    assert w.a.version == version && d.mains[0].a.entries[d.mains[0].a.entries.len()-1].text == "thread/started"
+}
+
+test "an open thread can be visited while history recovers in another workspace" {
+    let w = live_composer()
+    let d = Sides {}
+    w.a.thread_id = ""
+    w.a.ready = false
+    w.a.pages.thread = "recover"
+    w.prompt.set_text("stay here")
+    let other = live_composer()
+    other.a.thread_id = "open"
+    other.a.client = 1
+    d.mains.push(move other)
+    assert visit(mut w,mut d,"open")
+    let _ = route(mut w,mut d,"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"recover\"}}")
+    assert w.a.pages.usage.is_empty() && !d.mains[0].a.pages.usage.is_empty()
+    assert visit(mut w,mut d,"recover") && w.prompt.text() == "stay here" && !w.a.ready
+}

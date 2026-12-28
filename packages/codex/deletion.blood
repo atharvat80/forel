@@ -1,0 +1,61 @@
+namespace engine
+
+// Deletes the thread for good. Codex refuses while saved side chats hang on to
+// it, and those are missing from ordinary lists, so ask for them by name. One
+// that belongs to another account is not listed, and then Codex refuses.
+
+pub fn delete_thread(mut a: session.App) {
+    a.ready = false
+    a.doomed = session.Doomed { id:a.thread_id.clone() }
+    attached(mut a,"")
+}
+priv fn attached(mut a: session.App,cursor: str) {
+    let params = "{\"attachedToThreadId\":${std.json.encode(a.doomed.id)},\"includeAttachedThreads\":false,\"archived\":${a.doomed.archived},\"modelProviders\":[],\"useStateDbOnly\":true,$MINE"
+    if !cursor.is_empty() { params.push(",\"cursor\":${std.json.encode(cursor)}") }
+    params.push("}")
+    ask(mut a,"thread/list",params,"delete")
+}
+
+priv fn delete_reply(mut a: session.App,method: str,result: std.json.Value,err: std.json.Value) {
+    if a.doomed.id.is_empty() { return }
+    if method == "thread/list" {
+        let data = result.get("data") ?? .Null
+        let cursor = field(result,"nextCursor")
+        let circles = !cursor.is_empty() && a.doomed.cursors.contains(cursor)
+        if !err.is_null() || !data.is_array() || circles {
+            // Nobody has agreed yet to lose side chats that are not known here.
+            let why = if circles { "the list never ends" } else { field(err,"message") }
+            a.doomed = session.Doomed {}
+            a.ready = true
+            a.hint = "Not deleted. Codex did not list its side chats${if why.is_empty() { "" } else { ": $why" }}"
+            session.notice(mut a,a.hint.clone())
+            return
+        }
+        for i in 0..data.len() {
+            let id = field(data.at(i) ?? .Null,"id")
+            if !id.is_empty() && !a.doomed.children.contains(id) { a.doomed.children.push(id.clone()) }
+        }
+        if !cursor.is_empty() { a.doomed.cursors.push(cursor.clone()); attached(mut a,cursor); return }
+        if !a.doomed.archived { a.doomed.archived = true; a.doomed.cursors.clear(); attached(mut a,""); return }
+        let params = "{\"threadId\":${std.json.encode(a.doomed.id)}"
+        if !a.doomed.children.is_empty() { params.push(",\"savedSideChatIds\":${std.json.encode(a.doomed.children)}") }
+        params.push("}")
+        ask(mut a,"thread/delete",params,"delete")
+        return
+    }
+    a.ready = true
+    let id = std.mem.replace(mut a.doomed,session.Doomed {}).id
+    if !err.is_null() {
+        a.hint = "Not deleted. ${field(err,"message")}"
+        session.notice(mut a,a.hint.clone())
+        return
+    }
+    a.deleted = move id
+    replace_thread(mut a)
+    a.hint = "Conversation deleted"
+}
+// A new thread where the last one was.
+pub fn replace_thread(mut a: session.App) {
+    a.vacant = true
+    start_thread(mut a,a.picks.clone(),a.reviewers.selected.clone(),a.project)
+}

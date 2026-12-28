@@ -1,0 +1,164 @@
+namespace engine
+
+// Drop a turn and every later one, on the server first. The conversation only
+// changes here once Codex confirms. Codex never touches files for this.
+//
+// Another terminal can have the same conversation open. So Codex is asked for
+// its newest turn first, and nothing is dropped that was never on this screen.
+pub fn rewind(mut a: session.App,turn: str,text: str,images: Vec<str> = []) {
+    if a.demo || !a.ready || a.busy || turn.is_empty() { return }
+    a.rewind_turn = turn.clone()
+    a.rewind_text = text.clone()
+    a.rewind_images = images.clone()
+    a.ready = false
+    a.hint = "Rewinding…"
+    ask(mut a,"thread/turns/list","{\"threadId\":${std.json.encode(a.thread_id)},\"limit\":1,\"sortDirection\":\"desc\",\"itemsView\":\"notLoaded\"}","rewind")
+}
+
+// For the steps of a rewind, while nothing else may be sent.
+priv fn ask(mut a: session.App,method: str,params: str,context: str) {
+    let id = next_id(mut a)
+    a.rpc.push(session.Call { id:id.clone(),method:method.clone(),context:context.clone(),generation:a.generation })
+    send_rpc(mut a,id,method,params)
+}
+
+priv fn rewind_checked(mut a: session.App,result: std.json.Value,err: std.json.Value) {
+    let data = result.get("data") ?? .Null
+    if !err.is_null() || !data.is_array() { not_rewound(mut a,err); return }
+    let newest = data.at(0) ?? .Null
+    if field(newest,"id") != a.last_turn { reload(mut a,"changed"); return }
+    ask(mut a,"thread/revert","{\"threadId\":${std.json.encode(a.thread_id)},\"beforeTurnId\":${std.json.encode(a.rewind_turn)}}","rewind")
+}
+
+priv fn not_rewound(mut a: session.App,err: std.json.Value) {
+    let why = field(err,"message")
+    a.ready = true
+    a.rewind_text = ""
+    a.rewind_images.clear()
+    a.hint = "Nothing was rewound"
+    session.notice(mut a,if why.is_empty() { "Codex did not confirm the rewind." } else { "Could not rewind. $why" })
+}
+
+priv fn rewound(mut a: session.App,result: std.json.Value,err: std.json.Value) {
+    if !(result.get("thread") ?? .Null).is_object() {
+        // Codex refuses a bad request before it changes anything. Any other
+        // failure can come after the turns are gone.
+        let code = (err.get("code") ?? .Null).as_i64() ?? 0
+        if code >= -32602 && code <= -32600 { not_rewound(mut a,err) } else { reload(mut a,"unsure") }
+        return
+    }
+    a.ready = true
+    // Codex announces the change to everyone, also to whoever asked for it.
+    a.own_revert = true
+    session.rewind(mut a,a.rewind_turn.clone())
+    a.last_turn = ""
+    for e in a.entries { if !e.turn.is_empty() { a.last_turn = e.turn.clone() } }
+    rewind_draft(mut a)
+}
+
+priv fn rewind_draft(mut a: session.App) {
+    let text = std.mem.take(mut a.rewind_text)
+    let sent = std.mem.take(mut a.rewind_images)
+    // An image sent inline has no file to attach again.
+    let images: Vec<str> = []
+    for image in sent { if image.starts_with("/") { images.push(image.clone()) } }
+    let lost = sent.len()-images.len()
+    if !text.is_empty() || !images.is_empty() { a.restore = .Some(session.Queued { text:move text,kind:if a.planning { .Plan } else { .Code },images:move images }) }
+    a.hint = "Rewound. Files are unchanged."
+    if lost > 0 { a.hint.push(if lost == 1 { " 1 image could not be restored." } else { " $lost images could not be restored." }) }
+}
+
+// Read the conversation again when what is on screen may no longer be true.
+// Nothing can be sent until it is here.
+priv fn reload(mut a: session.App,why: str) {
+    a.ready = false
+    a.hint = "Reading the conversation again…"
+    ask(mut a,"thread/resume","{\"threadId\":${std.json.encode(a.thread_id)}}","reload/$why")
+}
+
+// Another terminal dropped turns of this conversation, and its running turn.
+priv fn reverted_elsewhere(mut a: session.App) {
+    if a.own_revert { a.own_revert = false; return }
+    if a.recap.running { cancel_recap(mut a) }
+    session.finish_turn(mut a)
+    reload(mut a,"elsewhere")
+}
+
+priv fn same_questions(e: session.Entry,q: session.Pending) -> bool {
+    if q.message_turn.is_empty() || e.role != .Questions || e.turn != q.message_turn || e.dialogue.questions.len() != q.questions.len() { return false }
+    for j in 0..q.questions.len() {
+        let id = q.questions[j].id
+        if id.starts_with(ASYNC_ID) && !e.dialogue.ids.contains(id) || e.dialogue.questions[j] != q.questions[j].question { return false }
+    }
+    true
+}
+// Reading the history does not ask its questions again. Those that still wait
+// keep what was typed, and find their place in the new entries.
+priv fn ask_again(mut a: session.App,asked: Vec<session.Pending>) {
+    for q in asked {
+        let kept = q.clone()
+        kept.entry = .None
+        let answered = false
+        for i in 0..a.entries.len() {
+            let e = a.entries[i]
+            if !same_questions(e,q) || !e.question_key.is_empty() { continue }
+            answered = !e.dialogue.answers.is_empty() && !e.dialogue.answers.contains("")
+            if answered { continue }
+            kept.entry = .Some(i)
+            a.entries[i].question_key = q.id.clone()
+            break
+        }
+        if !answered { a.inbox.push(move kept) }
+    }
+}
+
+priv fn reloaded(mut a: session.App,why: str,result: std.json.Value,problem: str = "") {
+    let thread = result.get("thread") ?? .Null
+    if field(thread,"id") != a.thread_id || !a.away.is_empty() {
+        if why == "unsure" { rewind_draft(mut a) }
+        // It was archived or deleted while it was being read.
+        if !a.away.is_empty() { a.hint = ""; return }
+        if kept_away(mut a,why,problem) { return }
+        session.disconnected(mut a,"Codex could not read this conversation again, so it may differ from what you see. Restart forel to continue.")
+        a.hint = ""
+        return
+    }
+    let turns = thread.get("turns") ?? .Null
+    let kept = std.mem.take(mut a.pages.staged.ids)
+    if !a.pages.complete {
+        for i in 0..turns.len() { let _ = kept.put(field(turns.at(i) ?? .Null,"id"),true) }
+    }
+    // Notes on the dropped part go with it. The others stay, saved or not.
+    let first = for e in a.entries { if !e.turn.is_empty() && !kept.contains(e.turn) { break e.turn.clone() } } else { "" }
+    if !first.is_empty() { session.rewind(mut a,first) }
+    let gone = !kept.contains(a.rewind_turn)
+    let book = a.book.clone()
+    let draft = a.rewind_text.clone()
+    let images = a.rewind_images.clone()
+    defer_question(mut a)
+    let asked = a.inbox.clone()
+    // An answer that was on its way did not arrive if the history lacks it.
+    for q in a.replying {
+        let back = q.clone()
+        back.draft = back.partial.remove(back.partial.len()-1) ?? ""
+        asked.push(move back)
+    }
+    load_thread(mut a,result)
+    ask_again(mut a,asked)
+    session.restore_book(mut a,move book)
+    a.dirty = true
+    if !a.queued.is_empty() { session.pause_queue(mut a,"Conversation changed") }
+    if why == "unsure" && gone {
+        a.rewind_text = move draft
+        a.rewind_images = move images
+        rewind_draft(mut a)
+        return
+    }
+    a.rewind_text = ""
+    a.rewind_images.clear()
+    session.notice(mut a,if why == "elsewhere" { "Earlier messages were removed in another window. This is the conversation as it is now." }
+        else if why == "unarchived" { "This conversation was unarchived. It is open again." }
+        else if why == "closed" { "Codex had closed this conversation. It is open again." }
+        else if why == "changed" { "Nothing was rewound, because this conversation changed in another window. This is how it is now." }
+        else { "Could not rewind. Nothing was removed." })
+}

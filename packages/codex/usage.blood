@@ -1,0 +1,339 @@
+namespace engine
+
+// The usage page. The conversation, the account and its limits come from the
+// app server. The other reports come from OpenAI's backend, as they do in stock
+// Codex, because the app server does not pass them on. The runtime makes those
+// requests, with a token that Codex gives out right before each of them.
+
+priv const RETRY: str = "Could not load this"
+priv const ODD: str = "OpenAI sent something unexpected"
+
+priv fn reachable(a: session.App) -> bool { a.ready && !a.demo && !a.offline }
+
+priv fn due_again(state: session.Fetch,again: bool) -> bool { state == .Idle || again && state != .Loading }
+// Reads what is missing, or everything when asked to. What is known stays
+// until the answer.
+pub fn load_usage(mut a: session.App,again: bool) {
+    if !reachable(a) { return }
+    if due_again(a.ledger.who,again) { a.ledger.who = .Loading; request(mut a,"account/read","{}","usage/who") }
+    if due_again(a.ledger.totals_state,again) { a.ledger.totals_state = .Loading; request(mut a,"account/usage/read","{}","usage/totals") }
+    if due_again(a.ledger.limits_state,again) { a.ledger.limits_state = .Loading; request(mut a,"account/rateLimits/read","{}","usage/limits") }
+    if !a.thread_id.is_empty() && due_again(a.ledger.cost_state,again) {
+        a.ledger.cost_state = .Loading
+        request(mut a,"account/usage/read","{\"threadId\":${std.json.encode(a.thread_id)}}","usage/thread")
+    }
+}
+
+// The login changed. Nothing here may be shown for the next account, and no
+// answer to an earlier request may arrive for it.
+priv fn forget_usage(mut a: session.App) {
+    a.limits.clear()
+    session.forget_account(mut a.ledger)
+    drop_calls(mut a,["usage/"])
+}
+priv fn drop_calls(mut a: session.App,contexts: Vec<str>) {
+    let i = a.rpc.len()
+    while i > 0 {
+        i -= 1
+        for start in contexts { if a.rpc[i].context.starts_with(start) { let _ = a.rpc.remove(i) ?? { return }; break } }
+    }
+}
+
+// Reports read less than five minutes ago serve the next visit too. The rest
+// is read anew.
+priv const KEPT: u64 = 300_000
+pub fn renew_reports(mut a: session.App) {
+    let i = a.ledger.reports.len()
+    while i > 0 {
+        i -= 1
+        let r = a.ledger.reports[i]
+        if r.state != .Ready || a.now_ms >= r.read+KEPT || a.now_ms < r.read { let _ = a.ledger.reports.remove(i) ?? { return } }
+    }
+}
+// Nobody looks at the page any more, so what it still waits for need not come.
+pub fn leave_usage(mut a: session.App) {
+    let waits = !a.ledger.errands.is_empty()
+    for r in a.ledger.reports { if r.state == .Loading { waits = true } }
+    if !waits || a.demo { return }
+    session.drop_waiting(mut a.ledger)
+    drop_calls(mut a,["usage/token/","usage/chats","usage/kin/"])
+}
+
+priv fn usage_reply(mut a: session.App,asked: session.Call,result: std.json.Value,err: std.json.Value) {
+    let good = err.is_null() && result.is_object()
+    let what = asked.context[6..].clone()
+    if what == "who" {
+        let account = result.get("account") ?? .Null
+        a.ledger.who = if good { .Ready } else { .Failed }
+        if good { a.ledger.signin = field(account,"type"); a.ledger.plan = field(account,"planType") }
+    } else if what == "totals" {
+        a.ledger.totals_state = if good { .Ready } else { .Failed }
+        if good { a.ledger.totals = read_totals(result) }
+    } else if what == "limits" {
+        a.ledger.limits_state = if good { .Ready } else { .Failed }
+        if good { read_allowances(mut a,result) }
+    } else if what == "thread" {
+        a.ledger.cost_state = if good { .Ready } else { .Failed }
+        if good { a.ledger.cost = read_cost(result.get("threadUsage") ?? .Null,a.thread_id) }
+    } else if what.starts_with("token/") {
+        got_token(mut a,std.num.parse_u64(what[6..]) ?? { return },result,good)
+    } else if what == "chats" { chats_page(mut a,asked.text,result,good) }
+    else if what.starts_with("kin/") { kin_page(mut a,what[4..].clone(),asked.text,result,good) }
+}
+
+priv fn fraction(v: std.json.Value,key: str) -> Option<f64> {
+    let n = v.get(key) ?? .Null
+    let x = n.as_f64() ?? { return .None }
+    // Not a number, or too large to mean anything.
+    if x > 1.0e18 || x < -1.0e18 || x != x { return .None }
+    .Some(x)
+}
+priv fn micros(v: std.json.Value,key: str) -> Option<f64> {
+    let n = fraction(v,key) ?? { return .None }
+    .Some(n/1_000_000.0)
+}
+
+priv fn read_totals(result: std.json.Value) -> session.Totals {
+    let sum = result.get("summary") ?? .Null
+    let t = session.Totals { lifetime:number(sum,"lifetimeTokens"),peak:number(sum,"peakDailyTokens"),longest:number(sum,"longestRunningTurnSec"),
+        streak:number(sum,"currentStreakDays"),best:number(sum,"longestStreakDays") }
+    let list = result.get("dailyUsageBuckets") ?? .Null
+    if !list.is_array() { return t }
+    let days: Vec<session.DayTokens> = []
+    for i in 0..list.len() {
+        let one = list.at(i) ?? .Null
+        let day = session.parse_day(field(one,"startDate")) ?? { continue }
+        days.push(session.DayTokens { day,tokens:number(one,"tokens") ?? { continue } })
+    }
+    days.sort_by(|x: session.DayTokens, y: session.DayTokens| -> std.Ordering { x.day.cmp(y.day) })
+    t.days = .Some(days)
+    t
+}
+
+priv fn read_cost(v: std.json.Value,thread: str) -> Option<session.Cost> {
+    if !v.is_object() || field(v,"threadId") != thread { return .None }
+    let usd = micros(v,"nativeUsageUsdMicros") ?? { return cost_parts(v,micros(v,"estimatedUsageUsdMicros")) }
+    cost_parts(v,.Some(usd))
+}
+priv fn cost_parts(v: std.json.Value,usd: Option<f64>) -> Option<session.Cost> {
+    let cost = session.Cost { credits:micros(v,"estimatedUsageCreditsMicros"),usd }
+    let list = v.get("groups") ?? .Null
+    for i in 0..list.len() {
+        let one = list.at(i) ?? .Null
+        cost.parts.push(session.CostPart { model:field(one,"model"),effort:field(one,"reasoningEffort"),speed:field(one,"speed"),
+            credits:micros(one,"estimatedUsageCreditsMicros"),tokens:number(one,"totalTokens") })
+    }
+    if cost.credits is .None && cost.usd is .None { return .None }
+    .Some(cost)
+}
+
+priv fn read_allowances(mut a: session.App,result: std.json.Value) {
+    let main = result.get("rateLimits") ?? .Null
+    // A full answer replaces what is known. A window it leaves out is gone.
+    a.limits.clear()
+    read_limits(mut a,main)
+    a.ledger.account = field(result,"accountId")
+    a.ledger.extra.clear()
+    let all = result.get("rateLimitsByLimitId") ?? .Null
+    if all is .Object { keys,.. } {
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            if key == field(main,"limitId") { continue }
+            let one = all.get(key) ?? .Null
+            let name = field(one,"limitName")
+            if name.is_empty() { name = key.clone() }
+            for part in ["primary","secondary"] {
+                let w = one.get(part) ?? .Null
+                let pct = fraction(w,"usedPercent") ?? { continue }
+                let resets = number(w,"resetsAt") ?? 0
+                a.ledger.extra.push(session.Limit { name:"$name ${limit_name(w)}",
+                    used:paint_percent(if pct < 0.0 { 0.0 } else { pct }),resets:if resets < 9223372036 { resets*1000 } else { 0 } })
+            }
+        }
+    }
+    let credits = main.get("credits") ?? .Null
+    a.ledger.credits = if (credits.get("unlimited") ?? .Null).as_bool() ?? false { "Unlimited" } else { field(credits,"balance") }
+    let own = main.get("individualLimit") ?? .Null
+    a.ledger.allowance = .None
+    if own.is_object() {
+        let left = paint_percent(fraction(own,"remainingPercent") ?? 100.0)
+        let resets = number(own,"resetsAt") ?? 0
+        a.ledger.allowance = .Some(session.Allowance { used:field(own,"used"),limit:field(own,"limit"),usd:field(own,"unit") == "usd",
+            percent:100-left,resets:if resets < 9223372036 { resets*1000 } else { 0 } })
+    }
+}
+
+// Reads one of the reports that OpenAI's backend answers. One that is here or
+// on its way is not asked for again, unless `again` says so.
+pub fn open_report(mut a: session.App,kind: str,span: u64,by: str,again: bool = false) {
+    if !reachable(a) { return }
+    let found = session.find_report(a.ledger,kind,span,by)
+    if found is .Some(i) {
+        // Idle means that its turn to be read again has yet to come.
+        if a.ledger.reports[i].state == .Loading || !again && a.ledger.reports[i].state != .Idle { return }
+        // The old numbers stay on screen until the new ones are here.
+        if kind == "chats" { let _ = a.ledger.reports.remove(i) ?? { return } } else { a.ledger.reports[i].state = .Loading }
+    }
+    let end = session.day_of(a.now_ms)
+    if session.find_report(a.ledger,kind,span,by) is .None {
+        a.ledger.reports.push(session.Report { kind:kind.clone(),span,by:by.clone(),state:.Loading,end,ways:session.report_ways(kind,a.ledger.plan) })
+    }
+    if kind == "chats" { list_chats(mut a,""); return }
+    let e = session.Errand { kind:kind.clone(),span,by:by.clone(),end }
+    e.path = report_path(e,session.account_family(a.ledger.plan))
+    if e.path.is_empty() { fail_report(mut a,kind,span,by,"Not available for this account"); return }
+    send_errand(mut a,move e)
+}
+priv fn day_span(span: u64) -> u64 { if span == 0 { 1 } else { span } }
+
+priv fn report_path(e: session.Errand,family: str) -> str {
+    let range = "?start_date=${session.day_key(less(e.end+1,day_span(e.span)))}&end_date=${session.day_key(e.end)}"
+    let wide = family == "enterprise"
+    match e.kind {
+        "insights" => "profiles/me"
+        "plan" => "usage/plan_limit_history?days=7"
+        "usage" => "usage/daily-token-usage-breakdown$range&group_by=day"
+        "messages" => "analytics/daily-workspace-usage-counts$range&group_by=day&workspace_user=true"
+        "tokens" => "usage/daily-workspace-user-token-usage-breakdown$range&group_by=day${if wide { "&breakdown_by=model&modes=codex&modes=work" } else { "" }}"
+        "credits" => if wide { "usage/daily-workspace-user-credit-usage$range&breakdown=${match e.by { "surface" => "product", "effort" => "reasoning_effort", _ => e.by.clone() }}" }
+            else { "usage/daily-workspace-user-token-usage-breakdown$range&group_by=day" }
+        "plugins" => "analytics/daily-plugin-usage-metrics$range&group_by=day&workspace_user=true&top_plugin_limit=${if wide { "8" } else { "10" }}"
+        "skills" => "analytics/daily-skill-usage-metrics$range&group_by=day&workspace_user=true&top_skill_limit=${if wide { "6" } else { "10" }}"
+        _ => ""
+    }
+}
+
+// In the order of the page, one after another.
+priv fn send_errand(mut a: session.App,move e: session.Errand) {
+    a.ledger.serial += 1
+    e.id = a.ledger.serial
+    a.ledger.errands.push(move e)
+    next_errand(mut a)
+}
+priv fn next_errand(mut a: session.App) {
+    if a.ledger.errands.is_empty() { return }
+    for e in a.ledger.errands { if e.asked { return } }
+    a.ledger.errands[0].asked = true
+    let id = a.ledger.errands[0].id
+    ask_token(mut a,id,false)
+}
+priv fn ask_token(mut a: session.App,id: u64,fresh: bool) {
+    request(mut a,"getAuthStatus","{\"includeToken\":true,\"refreshToken\":$fresh}","usage/token/$id")
+}
+priv fn errand_at(a: session.App,id: u64) -> Option<u64> {
+    for i in 0..a.ledger.errands.len() { if a.ledger.errands[i].id == id { return .Some(i) } }
+    .None
+}
+priv fn report_read(mut a: session.App,at: u64) { a.ledger.reports[at].state = .Ready; a.ledger.reports[at].read = a.now_ms }
+priv fn fail_report(mut a: session.App,kind: str,span: u64,by: str,why: str) {
+    let i = session.find_report(a.ledger,kind,span,by) ?? { return }
+    a.ledger.reports[i].state = .Failed
+    a.ledger.reports[i].issue = why.clone()
+    if kind != "chats" { return }
+    // One failed batch fails them all, so the others need not go out.
+    let k = a.ledger.errands.len()
+    while k > 0 { k -= 1; if a.ledger.errands[k].kind == "chats" { let _ = a.ledger.errands.remove(k) ?? { return } } }
+}
+priv fn drop_errand(mut a: session.App,id: u64,why: str) {
+    let i = errand_at(a,id) ?? { return }
+    let e = a.ledger.errands.remove(i) ?? { return }
+    fail_report(mut a,e.kind,e.span,e.by,why)
+    refuse_rest(mut a,why)
+    next_errand(mut a)
+}
+// Without a sign-in that works the others would only be refused as well, each
+// after asking for another token. Once one was answered, the sign-in works.
+priv fn refuse_rest(mut a: session.App,why: str) {
+    for r in a.ledger.reports { if r.state == .Ready { return } }
+    let rest = std.mem.take(mut a.ledger.errands)
+    for e in rest { fail_report(mut a,e.kind,e.span,e.by,why) }
+}
+
+// Both go into a header, so nothing else may be in them.
+priv fn plain_token(text: str) -> bool {
+    if text.is_empty() || text.len() > 16384 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_' || c == '~' || c == '+' || c == '/' || c == '=') { return false }
+    }
+    true
+}
+// The account a token is for. Codex signs in with a JWT, whose middle part
+// says so. It is read, not verified: only OpenAI decides what the token opens.
+priv fn token_claims(token: str) -> std.json.Value {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .Null }
+    let raw = std.enc.base64_decode_vec(parts[1],.UrlNoPad) ?? { return .Null }
+    let body = std.json.Value.parse(std.text.from_utf8(raw) ?? { return .Null }) ?? .Null
+    body.get("https://api.openai.com/auth") ?? .Null
+}
+
+priv fn got_token(mut a: session.App,id: u64,result: std.json.Value,good: bool) {
+    let i = errand_at(a,id) ?? { return }
+    if !good { drop_errand(mut a,id,RETRY); return }
+    let token = field(result,"authToken")
+    if field(result,"authMethod") == "apikey" || token.is_empty() || !plain_token(token) {
+        drop_errand(mut a,id,if field(result,"authMethod").is_empty() || field(result,"authMethod") == "apikey" { "Sign in with ChatGPT to see this" }
+            else { "This sign-in does not share its token. /codex has this report" })
+        return
+    }
+    let claims = token_claims(token)
+    let owner = "${field(claims,"chatgpt_account_id")} ${field(claims,"chatgpt_user_id")}"
+    if owner == " " { owner = "" }
+    if !owner.is_empty() && !a.ledger.owner.is_empty() && owner != a.ledger.owner { forget_usage(mut a); return }
+    let account = field(claims,"chatgpt_account_id")
+    if account.is_empty() { account = a.ledger.account.clone() }
+    if !plain_token(account) { drop_errand(mut a,id,"Sign in with ChatGPT to see this"); return }
+    a.ledger.owner = owner
+    a.ledger.errands[i].account = account
+    a.ledger.errands[i].fedramp = (claims.get("chatgpt_account_is_fedramp") ?? .Null).as_bool() ?? false
+    a.ledger.errands[i].token = token
+}
+
+// Hands over the next request with its token, which is kept nowhere else.
+pub fn take_errand(mut a: session.App) -> Option<session.Errand> {
+    for i in 0..a.ledger.errands.len() {
+        if a.ledger.errands[i].token.is_empty() { continue }
+        let e = a.ledger.errands[i].clone()
+        a.ledger.errands[i].token = ""
+        return .Some(e)
+    }
+    .None
+}
+// Also after a switch of conversation or account, which drops the errand.
+pub fn wants_answer(a: session.App,id: u64) -> bool { errand_at(a,id) is .Some(_) }
+
+// `status` is the HTTP status, or 0 when nothing answered. The page never
+// shows what a failed request returned.
+pub fn errand_done(mut a: session.App,id: u64,status: u64,body: str) {
+    settle_errand(mut a,id,status,body)
+    next_errand(mut a)
+}
+priv fn settle_errand(mut a: session.App,id: u64,status: u64,body: str) {
+    let i = errand_at(a,id) ?? { return }
+    if status == 401 && !a.ledger.errands[i].retried {
+        a.ledger.errands[i].retried = true
+        ask_token(mut a,id,true)
+        return
+    }
+    let e = a.ledger.errands.remove(i) ?? { return }
+    let at = session.find_report(a.ledger,e.kind,e.span,e.by) ?? { return }
+    if status == 404 && e.kind == "plan" { report_read(mut a,at); return }
+    if status != 200 {
+        // Some estimates are better than none, so a missing batch is no failure.
+        if e.kind == "chats" && (status == 503 || status == 404) { chats_settled(mut a,at); return }
+        fail_report(mut a,e.kind,e.span,e.by,match status { 0 => "Could not reach OpenAI", 401 => "Sign in again to see this", 403 => "Your account has no access to this", 404 => "Not available for this account", _ => RETRY.clone() })
+        if status == 401 { refuse_rest(mut a,"Sign in again to see this") }
+        return
+    }
+    let reply = std.json.Value.parse(body) ?? .Null
+    if e.kind == "chats" {
+        if read_chats(mut a.ledger.reports[at],reply) { chats_settled(mut a,at) }
+        else { fail_report(mut a,e.kind,e.span,e.by,ODD) }
+        return
+    }
+    let family = session.account_family(a.ledger.plan)
+    // Read apart, so half of a bad answer never mixes with what is there.
+    let next = session.Report { kind:e.kind.clone(),span:e.span,by:e.by.clone(),state:.Ready,read:a.now_ms,end:e.end,ways:session.report_ways(e.kind,a.ledger.plan) }
+    if read_report(mut next,reply,family) { a.ledger.reports[at] = move next } else { fail_report(mut a,e.kind,e.span,e.by,ODD) }
+}

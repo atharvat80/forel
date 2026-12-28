@@ -1,0 +1,36 @@
+Forel
+Copyright (c) 2026 Atharva Tidke
+
+Forel is released under the MIT License. See LICENSE.
+
+Forel is an independent frontend for OpenAI's Codex CLI. It is not affiliated
+with, endorsed by or sponsored by OpenAI. Codex is not part of this
+repository. Forel runs the copy you installed yourself.
+
+Third-party material
+
+1. Developer word lists
+
+   The files in packages/terminal/words come, unmodified, from the
+   software-terms, git, docker, k8s and npm packages of cspell-dicts:
+   https://github.com/streetsidesoftware/cspell-dicts
+
+   MIT License, Copyright (c) 2017-2025 Street Side Software. The full
+   licence text is in packages/terminal/words/LICENSE and is installed with
+   the lists. Forel can also download newer copies of these lists from the
+   same project.
+
+2. Blood toolchain and packages
+
+   Forel is written in Blood and uses its standard library and terminal
+   packages: https://github.com/anomalyco/blood
+
+   MIT License, Copyright (c) 2026 Anomaly. Neither the compiler nor the
+   package sources are in this repository. The build fetches them at tag
+   v0.0.25, and the compiled program contains code from them.
+
+Pets
+
+   The pictures in assets/pets were drawn for Forel. Eight of them are
+   modelled on the default pets of the Codex CLI and keep their names; none
+   of the files comes from OpenAI's repository.

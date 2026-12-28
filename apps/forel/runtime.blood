@@ -1,0 +1,167 @@
+namespace forel
+
+priv fn exchange(mut w: desk.Workspace, mut sides: desk.Sides, mut child: Option<std.sys.IoChild>, mut wire: engine.Wire) -> bool needs { std.sys.Process } {
+    let held = take_child(move child)
+    match held {
+        .Some(c) => {
+            if w.a.interrupt.force_stop {
+                std.sys.IoChild.abort(move c)
+                child = .None
+                wire = engine.Wire { ended:true }
+                desk.disconnect(mut w,mut sides,"Stopped this workspace’s Codex process. Relaunch to reconnect.")
+                return true
+            }
+            if w.a.offline || wire.ended { child = .Some(move c); return false }
+            desk.collect(mut w,mut sides)
+            engine.send(mut wire,mut w.a)
+            let got = engine.pump(mut c,mut wire)
+            child = .Some(move c)
+            let changed = false
+            for line in got.lines { if desk.route(mut w,mut sides,line) { changed = true } }
+            for _ in 0..got.skipped { session.notice(mut w.a,"Skipped an oversized Codex message") }
+            if got.ended { desk.disconnect(mut w,mut sides) }
+            changed || got.skipped > 0 || got.ended
+        }
+        .None => { child = .None; false }
+    }
+}
+
+priv fn send_rest(mut child: Option<std.sys.IoChild>,mut wire: engine.Wire) {
+    let held = take_child(move child)
+    match held {
+        .Some(c) => { engine.send_rest(mut c,mut wire); child = .Some(move c) }
+        .None => { child = .None }
+    }
+}
+
+priv fn image_issue(path: str) -> str needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? { return "Image missing or inaccessible" }
+    if info.kind != .File || info.len == 0 { return "Choose a nonempty image file" }
+    let fd = std.sys.Fs.open(path,.Read) ?? { return "Cannot read this image" }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    // Read only the header. Leave decoding and size limits to the app server.
+    let header = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd,0,12,mut header) ?? { return "Cannot read this image" }
+    if n < 12 { return "Incomplete image file" }
+    if header.byte(0) == 255 && header.byte(1) == 216 && header.byte(2) == 255 { return "" }
+    if header.byte(0) == 137 && (header.to_str_range(1,8) ?? "") == "PNG\r\n\u{1a}\n" { return "" }
+    let kind = header.to_str_range(0,4) ?? ""
+    if kind == "GIF8" || kind == "RIFF" && (header.to_str_range(8,12) ?? "") == "WEBP" { return "" }
+    "Use PNG, JPEG, GIF or WebP"
+}
+
+priv fn persist(mut w: desk.Workspace, path: platform.Places) needs { std.sys.Fs, std.sys.Clock } {
+    if !w.a.deleted.is_empty() { forget_plan(mut w,path.plans) }
+    // While the next conversation opens, nothing more belongs to the last one.
+    if !w.a.demo && !w.a.vacant && w.a.side.serial == 0 && !w.a.thread_id.is_empty() && (w.loaded_thread != w.a.thread_id || w.a.dirty) {
+        plan_file(mut w,path.plans)
+    }
+    if w.prefs.dirty && w.a.side.serial == 0 {
+        save_prefs(mut w,path.config)
+    }
+}
+
+// The toolkit names a protocol for these terminals too, but they may drop it
+// without a sign. The bell is certain.
+priv fn shows_alerts(caps: terminal.Caps) -> bool needs { std.sys.Env } {
+    if caps.notify is terminal.NotifyProto.None { return false }
+    if caps.kind is terminal.Kind.AppleTerminal || caps.kind is terminal.Kind.Vte || caps.kind is terminal.Kind.Rxvt { return false }
+    !(std.sys.Env.var("TERM") ?? "").starts_with("rxvt")
+}
+// Desktop notifications go through the terminal. Without support, ring instead.
+priv fn notify(mut w: desk.Workspace,caps: terminal.Caps,trial: bool) needs { std.sys.Env, std.os.Libc } {
+    let desktop = w.prefs.value(.Notify) == "Desktop"
+    if desktop && shows_alerts(caps) {
+        let body = desk.alert(w)
+        if body.is_empty() { return }
+        let out = std.bytes.Bytes.new()
+        let _ = terminal.write_notification(mut out,caps.notify,caps.mux,terminal.sanitize("Forel  ${w.project}"),body,1)
+        std.os.print(out.to_str_range(0,out.len()) ?? "") ?? ()
+        if trial { w.a.hint = "Sent a desktop notification." }
+        return
+    }
+    if trial {
+        w.a.hint = if desktop { "No desktop notifications here. Rang the bell." }
+            else if w.prefs.value(.Notify) == "Off" { "Rang the bell. Notifications are off." } else { "Rang the bell." }
+    }
+    std.os.print("\u{7}") ?? ()
+}
+
+@derive(Copy)
+priv struct Progress { state: desk.TurnState = .Idle, due: u64 = 0 }
+// Ghostty draws this across the top of the window. A bar that moves through
+// every turn is noise there, so it appears only when the user is needed.
+// Ghostty drops it after 15 quiet seconds.
+priv fn show_progress(mut host: terminal.Host,mut p: Progress,w: desk.Workspace,caps: terminal.Caps,now: u64)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if !(caps.kind is terminal.Kind.Ghostty) || !(caps.mux is terminal.Mux.None) { return }
+    let state = if w.prefs.on(.Progress) && !w.a.demo { desk.turn_state(w).0 } else { desk.TurnState.Idle }
+    if state == .Working { state = .Idle }
+    if state == p.state && (state == .Idle || now < p.due) { return }
+    p = Progress { state,due:now+5_000_000_000 }
+    let _ = host.set_progress(match state {
+        .Waiting => terminal.ProgressState.Paused { pct:100 }
+        .Failed => terminal.ProgressState.Error { pct:100 }
+        _ => terminal.ProgressState.Hidden
+    })
+}
+// Other terminals get a mark in the title.
+priv fn title_mark(w: desk.Workspace,caps: terminal.Caps) -> str {
+    if !w.prefs.on(.Progress) || w.a.demo || caps.kind is terminal.Kind.Ghostty { return "" }
+    let (state,done) = desk.turn_state(w)
+    match state { .Idle => "", .Working => if done == 0 { "● " } else { "● $done%  " }, .Waiting => "? ", .Failed => "! " }
+}
+
+priv fn effects(mut w: desk.Workspace, path: platform.Places,caps: terminal.Caps) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    w.term.cmd = w.term.mac && caps.mux == .None && (caps.kind == .Ghostty || caps.kind == .Kitty)
+    persist(mut w,path)
+    // The trial stays queued while it rings, because the notification says so.
+    let trial = w.asks(.Ring)
+    if w.a.bell || trial {
+        if trial || w.prefs.value(.Notify) != "Off" && (!w.focused || w.prefs.value(.When) == "Always") { notify(mut w,caps,trial) }
+        w.a.bell = false
+        let _ = w.take_ring()
+    }
+    input_effects(mut w)
+}
+
+priv fn screen(mut w: desk.Workspace, mut sides: desk.Sides, mut child: Option<std.sys.IoChild>, mut wire: engine.Wire, path: platform.Places,mut b: Background) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let config = tui.RunConfig { mouse: w.prefs.on(.Mouse), kitty: true }
+    let host = tui.open_host(config)
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        std.os.print("Forel needs an interactive terminal. Use --snapshot 108 26 for a plain-text frame.\n") ?? ()
+        return 1
+    }
+    let win = open_window(move host,config)
+    desk.set_flat(mut w,mut sides,win.rt.caps.color == .Mono || win.rt.caps.color == .C16)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let result = 0u8
+    // Pictures belong to the alternate screen that was just opened.
+    b.album.gallery.forget()
+    while !w.a.quit && win.host.is_tty() {
+        if !w.a.demo { clock(mut w.a) }
+        if exchange(mut w, mut sides, mut child, mut wire) { win.dirty = true }
+        let now = win.host.now()
+        keep_size(mut win)
+        if tick_helpers(mut w,mut sides,mut b,now) { win.dirty = true }
+        if answer_engine(mut w,mut sides,now) { win.dirty = true }
+        tick_clocks(mut win,mut w,mut sides,b.album.due,now)
+        if win.rt.modes.want != 0 && !win.host.apply(mut win.rt.modes) { result = 1; break }
+        prepare_frame(mut win,mut w,mut sides,mut b,path,now)
+        let frame = draw_frame(mut win,mut w,mut sides,mut b,now)
+        if frame == .Failed { result = 1 }
+        if frame != .Drawn { break }
+        let base = next_look(w,sides,b,wire,win.host.now())
+        if !wait_input(mut win,wake,base) { result = 1; break }
+        take_events(mut win,mut w,mut sides,path)
+    }
+    if b.album.gallery.pixels { let _ = win.host.write("\u{1b}_Ga=d,d=A,q=2\u{1b}\\") }
+    let mouse = win.mouse
+    close_window(move win)
+    stop_background(mut b)
+    if !w.external && mouse == w.prefs.on(.Mouse) { w.a.quit = true }
+    result
+}

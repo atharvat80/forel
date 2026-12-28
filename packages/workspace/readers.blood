@@ -1,0 +1,439 @@
+namespace desk
+
+priv fn reading_focus(w: Workspace) -> bool {
+    !w.passive && !dialog_open(w) && (w.feedback.open || w.a.focus != .Chat)
+}
+
+// Measure the same labels we draw. Keep the document controls together in
+// the title on wide screens, or on their own line below the diff on narrow ones.
+priv fn diff_options(mut s: paint.Scene,w: Workspace,y: u64) -> u64 {
+    let tree = w.view.key == "worktree"
+    let empty = w.view.doc.files.is_empty()
+    let files = if s.cols < 60 { " g Files " } else { " g Files ${paint.disclosure(true)} " }
+    let layout = if s.cols < 60 { " l Layout " } else { " l Layout  ${w.prefs.value(.Diff)} " }
+    let refresh = if tree && s.cols >= 60 { " r Refresh " } else { "" }
+    // Nothing to list or lay out yet.
+    if empty { files = ""; layout = "" }
+    let size = 15+paint.width(files)+paint.width(layout)+paint.width(refresh)
+    let x = if y == 0 { s.cols-size-1 } else { 1u64 }
+    s.button(x,y," Turn ",.TurnDiff,if tree { .Muted } else { .Bright },if tree { .Panel } else { .Select })
+    s.button(x+7,y," Tree ",.TreeDiff,if tree { .Bright } else { .Muted },if tree { .Select } else { .Panel })
+    if !empty { s.shortcut(x+14,y,files,.FilesList,.Text,.Panel) }
+    let at = x+15+paint.width(files)
+    if !empty { s.shortcut(at,y,layout,.DiffLayout,.Text,.Panel) }
+    if !refresh.is_empty() { s.shortcut(at+paint.width(layout),y,refresh,.RefreshTree,.Text,.Panel) }
+    x
+}
+
+priv fn doc_title(mut s: paint.Scene,w: Workspace,title: str,position: str = "",options: bool = false) {
+    s.action_bar(0)
+    s.button(1,0," ‹ Back ",.BackDoc,.Text,.Panel)
+    let edge = if options { diff_options(mut s,w,0)-1 } else { s.cols-1 }
+    // Only a window with room for both has two sizes to choose from.
+    if w.room >= BESIDE && w.view.kind != .Chat && !w.feedback.open {
+        let label = if w.view.expanded { " z Restore " } else { " z Expand " }
+        edge -= paint.width(label)
+        s.shortcut(edge,0,label,.ExpandView,.Muted,.Panel)
+    }
+    if (w.a.busy || session.recapping(w.a)) && !beside(w) {
+        let label = if w.stop_overdue && w.a.stopping { " Force stop " } else { " Stop " }
+        edge -= paint.width(label)
+        s.button(edge,0,label,.Stop,.Error,.Panel)
+    }
+    if !position.is_empty() && edge >= 14+paint.width(title)+paint.width(position) {
+        edge -= paint.width(position)+1
+        s.put(edge,0,paint.width(position),position,.Muted,.Panel)
+    }
+    s.put(10,0,edge-11,title,.Bright,.Panel,true)
+}
+
+// What can be done with a plan appears once it is complete.
+priv fn draft_actions(mut s: paint.Scene,w: Workspace,y: u64) {
+    let at = 1u64
+    if session.latest(w.a,.Plan) < w.a.entries.len() { s.shortcut(at,y," v Versions ",.Versions,.Text,.Panel); at += 13 }
+    let count = session.comment_count(w.a)
+    if count > 0 { left_button(mut s,mut at,y," f Comments $count ",.Comments,.Text,1,.Panel,true) }
+    let tip = if session.underway(w.a,w.view.entry) { "Actions appear when it’s complete" } else { "Read-only" }
+    if at+paint.width(tip)+2 <= s.cols { s.put(at+1,y,paint.width(tip),tip,.Muted,.Panel) }
+}
+// Keys that a diff has besides those with a button, as far as they fit.
+priv fn diff_hints(mut s: paint.Scene,w: Workspace,at: u64,y: u64,edge: u64) {
+    let x = at
+    let side = if beside(w) { "Tab Reply" } else if w.view.doc.split { "Tab Switch side" } else { "" }
+    for hint in [side,"y Copy","[ ] Switch file","x Fold files"] {
+        if hint.is_empty() || x+paint.width(hint)+2 > edge { continue }
+        s.key_label(x,y,paint.width(hint),hint,.Muted,.Panel)
+        x += paint.width(hint)+3
+    }
+}
+// Edit, Versions and Implement. Returns the first free column of the comments row.
+priv fn plan_actions(mut s: paint.Scene,w: Workspace,y: u64,apply: str,one_line: bool) -> u64 {
+    let at = 1u64
+    if writable(w) {
+        left_button(mut s,mut at,y," e Edit ",.Edit,.Text,1,.Panel,true)
+        s.shortcut(s.cols-paint.width(apply)-1,y,apply,.Apply,.Green,.Panel)
+    } else { s.put(s.cols-11,y,9,"Read-only",.Muted,.Panel) }
+    left_button(mut s,mut at,y,if s.cols < 39 { " Versions " } else { " v Versions " },.Versions,.Text,3,.Panel,true)
+    if one_line { at } else { 1 }
+}
+priv fn doc_actions(mut s: paint.Scene,w: Workspace,y: u64,plan: bool,one_line: bool) {
+    let comments_y = if one_line { y } else { y-1 }
+    s.action_bar(y)
+    if !one_line { s.action_bar(comments_y) }
+    if w.view.draft { draft_actions(mut s,w,y); return }
+    let apply = if beside(w) { " Ctrl-X ↵ Implement " } else { " a Implement " }
+    let at = if plan { plan_actions(mut s,w,y,apply,one_line) } else { 1u64 }
+    if !plan && !one_line { let _ = diff_options(mut s,w,y) }
+    note_actions(mut s,w,at,comments_y,if plan && one_line { s.cols-paint.width(apply)-2 } else { s.cols-1 },plan)
+}
+// Commenting from the left, sending comments and moving between hunks from the right.
+priv fn note_actions(mut s: paint.Scene,w: Workspace,from: u64,y: u64,to: u64,plan: bool) {
+    let at = from
+    let edge = to
+    let narrow = s.cols < 60
+    let write = !plan || writable(w)
+    let ready = if plan && write { note_count(w,w.view.key,w.view.revision) } else { 0u64 }
+    let empty = !plan && w.view.doc.files.is_empty()
+    if !plan && !empty {
+        right_button(mut s,mut edge,y,if narrow { " n › " } else { " n Next hunk " },.Next,.Text,0,.Panel,true)
+        right_button(mut s,mut edge,y,if narrow { " p ‹ " } else { " p Prev hunk " },.Prev,.Text,0,.Panel,true)
+    }
+    if ready > 0 { right_button(mut s,mut edge,y,if narrow { " s Send $ready " } else { " s ${send_label(ready)} " },.SendNotes,.Green,0,.Panel,true) }
+    if write && !empty { left_button(mut s,mut at,y,if narrow || ready > 0 { " c Comment " } else { " c Add comment " },.Comment,.Text,1,.Panel,true) }
+    let count = session.comment_count(w.a)
+    let label = if count > 0 && at+paint.width(" f Comments $count ") <= edge { " f Comments $count " } else if ready > 0 && s.cols < 45 { " f All " } else { " f Comments " }
+    left_button(mut s,mut at,y,label,.Comments,.Text,3,.Panel,true)
+    if !plan && !empty { diff_hints(mut s,w,at,y,edge) }
+}
+
+priv fn notes_issue(w: Workspace) -> str { if w.notes_file.issue.is_empty() { "Review unsaved    Ctrl-R Retry" } else { w.notes_file.issue.clone() } }
+priv fn edit_actions(mut s: paint.Scene,w: Workspace,y: u64) {
+    s.action_bar(y)
+    let save = key_hint(w," Cmd-S Save "," Ctrl-S Save ")
+    let preview = if w.view.preview { " Edit " } else { " Preview " }
+    let toggle = if s.cols < 48 { preview.clone() } else { " ${key_hint(w,"Cmd-P","Ctrl-P")}$preview" }
+    let cancel = if w.view.preview { "" } else { " Esc Cancel " }
+    let right = s.cols-paint.width(cancel)-1
+    let start = paint.min(paint.width(save)+2,right-paint.width(toggle))
+    s.shortcut(1,y,save,.Save,.Green,.Panel)
+    s.shortcut(start,y,toggle,.Preview,.Text,.Panel)
+    if !cancel.is_empty() { s.shortcut(right,y,cancel,.Cancel,.Muted,.Panel) }
+    let check = key_hint(w,"Cmd-G","Ctrl-G")
+    let undo = undo_key(w)
+    if !undo.is_empty() { undo = "   $undo Undo" }
+    let tip = if w.view.preview { "↑↓ Scroll    Esc Back" }
+        else if s.cols >= 57 { "Alt-↑↓ Move line    $check Check${if undo.is_empty() { "" } else { " $undo" }}" }
+        else { "$check Check$undo" }
+    let at = start+paint.width(toggle)+3
+    if w.review_failed { s.put(2,y-1,s.cols-4,notes_issue(w),.Gold) }
+    else if !w.a.hint.is_empty() { hint_bar(mut s,y-1,w.a.hint) }
+    else if at+paint.width(tip)+2 <= right { s.put(at,y,paint.width(tip),tip,.Muted,.Panel) }
+    else { s.put(2,y-1,s.cols-4,tip,.Muted) }
+}
+
+priv fn is_fresh(w: Workspace,r: paint.Row) -> bool {
+    if r.end <= r.start { return false }
+    for part in w.view.fresh { if part.start < r.end && r.start < part.end { return true } }
+    false
+}
+// Where the cursor is, what is new in an amended plan and where to comment.
+priv fn doc_gutter(mut s: paint.Scene,w: Workspace,margin: u64,i: u64,y: u64,active: u64,typing: bool,plan: bool) {
+    let at = margin
+    if w.view.doc.split && i == active && i < w.view.doc.lines.len() {
+        // In a split, the marker stands at the side a comment goes to.
+        let line = w.view.doc.lines[i]
+        if line.new_line > 0 && !(w.view.left && line.old > 0) { at = margin+4+(w.view.doc.width-3)/2+2 }
+    }
+    // Confine the fill to the gutter. Diff lines and changed words own their colors.
+    // Without the keyboard, a dim mark still says where you were.
+    if i == active && !w.view.missing { s.put(at,y,1,paint.FOCUS,if typing { .Bright } else { .Edge },if typing { .Select } else { .Base },true) }
+    let r = w.view.doc.rows[i]
+    if plan && is_fresh(w,r) { s.put(margin+2,y,1,"▎",.Green) }
+    let can = if plan { r.end > 0 } else { w.view.doc.lines[i].old > 0 || w.view.doc.lines[i].new_line > 0 }
+    if can && (!plan || writable(w)) {
+        s.hit(margin+1,y,2,.AddNote,i)
+        if s.hover.action == .AddNote && s.hover.index == i { s.put(margin+1,y,2,paint.ADD,.Text,.Hover) }
+    }
+}
+
+// What stands beside the name of a file: whether it is open, what it changes,
+// and the comments that are out of sight. A click folds or opens it.
+priv fn file_heading(mut s: paint.Scene,w: Workspace,k: u64,x: u64,y: u64,width: u64) {
+    let d = w.view.doc
+    s.hit(x-2,y,width+2,.FoldFile,k)
+    let hovered = s.hover.action == .FoldFile && s.hover.index == k
+    s.put(x-2,y,1,paint.disclosure(!d.shut[k]),if hovered { .Text } else { .Muted },paint.surface(hovered,.Base))
+    let parts: Vec<(str,paint.Ink)> = []
+    if d.added[k] > 0 { parts.push(("+${d.added[k]}",.Green)) }
+    if d.removed[k] > 0 { parts.push(("−${d.removed[k]}",.Error)) }
+    let notes = review.hidden(d,k,w.a.book.comments)
+    if notes > 0 { parts.push((if notes == 1 { "1 comment" } else { "$notes comments" },.Accent)) }
+    let at = x+paint.width(d.labels[k])+2
+    for (text,ink) in parts {
+        let size = paint.width(text)
+        if at+size > x+width { return }
+        s.put(at,y,size,text,ink,.Panel)
+        at += size+2
+    }
+}
+
+priv fn doc_name(w: Workspace,cols: u64,focus: session.Focus) -> str {
+    if focus == .Editing { return if w.view.preview { "Plan preview" } else { "Edit plan" } }
+    if focus != .Plan { return w.view.title.clone() }
+    let version = plan_label(w.a,w.view.key,w.view.revision)
+    if cols < 60 || w.view.title == "Proposed plan" { version } else { "${w.view.title}   $version" }
+}
+priv fn draft_editor(mut s: paint.Scene,mut w: Workspace,x: u64,width: u64,h: u64) {
+    let lines = composer.wrap(w.draft,width)
+    doc_title(mut s,w,"Edit plan","${lines.line+1} / ${lines.rows.len()}")
+    let fixes = w.spell.plan && fixing(w)
+    if fixes { let at = w.spell.issues[w.spell.selected].offset; aim(mut w.draft,lines,h,at) }
+    composer.draw(mut s,mut w.draft,lines,x,2,width,h,reading_focus(w) && !fixes,.Base,.Draft,w.spell.issues,"",caret_word(w.spell))
+}
+// The rows of the document with its comments, and the editor below row `anchor`.
+priv fn doc_rows(mut s: paint.Scene,mut w: Workspace,x: u64,width: u64,h: u64,active: u64,anchor: Option<u64>,focus: session.Focus) {
+    let typing = reading_focus(w) && w.feedback.writing.is_empty()
+    let j = 0u64
+    let i = w.view.top
+    while j < h && i < w.view.doc.rows.len() {
+        review.expose(mut w.view.doc,i)
+        paint.row(mut s,w.view.doc.rows[i],x,j+2,width,.Base)
+        if focus == .Changes && review.file_at(w.view.doc,i) is .Some(k) { if w.view.doc.files[k] == i { file_heading(mut s,w,k,x,j+2,width) } }
+        if focus != .Editing { doc_gutter(mut s,w,w.view.margin,i,j+2,active,typing,focus == .Plan) }
+        j += 1
+        let notes = thread(w,i)
+        let shown = paint.min(notes.len(),h-j)
+        paint.list(mut s,notes,0,x,j+2,width,shown,.Base)
+        j += shown
+        if anchor is .Some(at) && at == i && j < h {
+            let size = paint.min(editor_rows(w),h-j)
+            note_editor(mut s,mut w,x,j+2,width,size)
+            j += size
+        }
+        i += 1
+    }
+}
+// The one line above the actions: what is wrong, else where the cursor is.
+priv fn doc_status(mut s: paint.Scene,w: Workspace,y: u64,plan: bool,lost: bool,active: u64) {
+    let size = s.cols-4
+    let tree = w.view.key == "worktree"
+    if w.review_failed { s.put(2,y,size,notes_issue(w),.Gold) }
+    else if tree && w.load.diff { s.put(2,y,size,"Loading working tree…",.Accent) }
+    else if tree && !w.a.working_issue.is_empty() { s.put(2,y,size,if w.a.working_diff.is_empty() { "r Retry    t Turn diff" } else { w.a.working_issue.clone() },.Gold) }
+    else if lost { s.put(2,y,size,"This line changed while you were writing",.Gold) }
+    else if !w.a.hint.is_empty() { hint_bar(mut s,y,w.a.hint) }
+    else if w.view.missing { s.put(2,y,size,"Line changed. Choose a line.",.Gold) }
+    else if plan && newer_plan(w) {
+        let text = "${plan_label(w.a,w.a.entries[session.latest(w.a,.Plan)].key,0)} is ready"
+        s.put(2,y,size,text,.Plan,.Base,true)
+        s.shortcut(3+paint.width(text),y," n Open ",.NewerPlan,.Text,.Panel)
+    }
+    else if plan && note_count(w,w.view.key,w.view.revision) > 0 && !extra_text(w,w.view.key).is_empty() {
+        s.put(2,y,size,"Your instructions go with these comments    f Comments",.Muted)
+    }
+    else {
+        let target = if plan { session.Comment {} } else { review.target(w.view.doc,active,w.view.left) }
+        let info = if target.side == "old" { "Old ${target.position}   " } else if target.side == "new" { "New ${target.position}   " } else { "" }
+        if w.view.doc.max_pan > 0 { info.push("← → Pan ${w.view.pan}   w Wrap") }
+        else if w.view.doc.long { info.push("w Scroll sideways") }
+        if !plan && review.file_at(w.view.doc,active) is .Some(k) { if w.view.doc.files[k] == active { info = if w.view.doc.shut[k] { "↵ Open file   $info" } else { "↵ Fold file   $info" } } }
+        if !info.is_empty() { s.put(2,y,size,info,.Muted) }
+    }
+}
+
+// Scrolls just enough to show a row, with the editor that can stand below it.
+// `free` leaves the page where it is, except past its end.
+priv fn scroll_page(mut w: Workspace,row: u64,free: bool) {
+    if w.view.doc.rows.is_empty() { w.view.top = 0; return }
+    let end = doc_end(w)
+    if !free {
+        let least = top_for(w,row)
+        w.view.top = if row < w.view.top { row } else { paint.max(w.view.top,least) }
+    }
+    w.view.top = paint.min(w.view.top,end)
+}
+// Whether all actions of a page fit in one line below it.
+priv fn one_action_line(w: Workspace,cols: u64,plan: bool) -> bool {
+    if !plan { return cols >= 96 }
+    w.view.draft || cols >= (if note_count(w,w.view.key,w.view.revision) > 0 { 92 } else { 72 })
+}
+priv fn document_screen(mut s: paint.Scene,mut w: Workspace,bottom: u64,focus: session.Focus) {
+    if focus == .Usage { usage_screen(mut s,mut w,bottom); return }
+    if focus == .File { file_screen(mut s,mut w,bottom); return }
+    follow_plan(mut w)
+    let editing = focus == .Editing
+    let plan = focus == .Plan
+    let one_line = one_action_line(w,s.cols,plan)
+    let width = if focus == .Changes { s.cols-7 } else { paint.min(s.cols-7,paint.MEASURE) }
+    // A plan alone on a wide screen sits in the middle of it.
+    let margin = (s.cols-7-width)/2
+    w.view.width = width
+    w.view.margin = margin
+    w.doc_left = margin
+    let h = if one_line && !editing { bottom-4 } else { bottom-5 }
+    w.view.height = h
+    if editing {
+        edit_actions(mut s,w,bottom-1)
+        if !w.view.preview { draft_editor(mut s,mut w,4+margin,width,h); return }
+    }
+    prepare_doc(mut w,width)
+    let n = w.view.doc.rows.len()
+    w.view.cursor = paint.min(w.view.cursor,paint.sub(n,1))
+    let here = writing_here(w) && !editing
+    let anchor = if here { writing_at(w) } else { let no: Option<u64> = .None; no }
+    let lost = here && anchor is .None
+    // Without its line the editor keeps the bottom of the page.
+    if lost { h = paint.sub(h,editor_rows(w)); w.view.height = h }
+    let active = anchor ?? w.view.cursor
+    scroll_page(mut w,active,here && (!w.view.reveal || lost))
+    let end = doc_end(w)
+    let pos = if n == 0 { 0u64 } else { w.view.cursor+1 }
+    // The end of a draft is not the end of the plan.
+    if plan && !w.view.draft && w.view.top >= end { w.plan_read = plan_mark(w.view.key,w.view.revision) }
+    doc_title(mut s,w,doc_name(w,s.cols,focus),"$pos / $n",!plan && !editing && one_line)
+    if !editing { s.hit(4+margin,2,width,.DocSelect,0,h) }
+    paint.scrollbar(mut s,"document",4+margin+width,2,h,end+h,w.view.top,.Base)
+    doc_rows(mut s,mut w,4+margin,width,h,active,anchor,focus)
+    if editing { return }
+    if lost { let size = editor_rows(w); note_editor(mut s,mut w,4+margin,h+2,width,size) }
+    if w.doc_select.selected { draw_doc_selection(mut s,w,width) }
+    let lines = if one_line { 1u64 } else { 2 }
+    doc_status(mut s,w,bottom-1-lines,plan,lost,active)
+    if here { note_bar(mut s,w,bottom-1,lines) }
+    else { doc_actions(mut s,w,bottom-1,plan,one_line) }
+}
+
+priv fn feedback_title(w: Workspace,scope: Scope,cols: u64) -> (str,str) {
+    let n = w.a.book.comments.len()
+    if n == 0 { return ("Comments","") }
+    let groups = "${scope.code} code  ${scope.plans} plan"
+    let title = if scope.mixed && cols < 60 { groups.clone() } else { "Comments   ${scope.plans+scope.code} selected" }
+    if scope.mixed && cols >= 60 { title.push("   $groups") }
+    let place = "${w.feedback.selected+1} / $n"
+    (title,if n == 1 { "Space Select" } else if cols < 70 { place } else { "Space Select    $place" })
+}
+priv fn no_comments(mut s: paint.Scene,w: Workspace) {
+    s.put(2,2,s.cols-4,"No comments yet",.Bright,.Base,true)
+    s.put(2,4,s.cols-4,"Choose a line in a plan or diff,",.Muted)
+    s.put(2,5,s.cols-4,"then press c to add a comment.",.Muted)
+    if session.latest(w.a,.Plan) < w.a.entries.len() { s.shortcut(1,7," p Open plan ",.Feedback(.Plan),.Accent,.Panel) }
+    if session.latest(w.a,.Changes) < w.a.entries.len() { s.shortcut(16,7," d Open diff ",.Feedback(.Diff),.Accent,.Panel) }
+}
+priv fn comment_mark(w: Workspace,c: session.Comment) -> str {
+    if c.sent { "Sent" } else if session.submitted(w.a,c.key) { "Submitted" } else if c.resolved { "Resolved" } else if c.outdated { "Outdated" }
+    else if chosen(c) && c.unverified { "Unverified" } else if c.checked { "[x]" } else { "[ ]" }
+}
+priv fn comment_line(mut s: paint.Scene,w: Workspace,i: u64,row: u64) {
+    let c = w.a.book.comments[i]
+    let selected = w.feedback.selected == i && reading_focus(w) && w.feedback.writing.is_empty()
+    let bg = paint.surface(s.hover.action is .Feedback(_) && s.hover.index == i,if selected { .Select } else { .Base })
+    s.fill(1,row,s.cols-2,1,bg)
+    let mark = comment_mark(w,c)
+    if selected { s.put(1,row,1,paint.FOCUS,.Bright,bg,true) }
+    let preview = if w.a.book.comments.len() > 1 { "   ${c.body.replace("\n"," ")}" } else { "" }
+    s.put(3,row,s.cols-5,"$mark  ${location(w.a,c)}$preview",if c.outdated || mark == "Unverified" { .Gold } else if c.resolved { .Muted } else { .Text },bg,selected)
+    s.hit(1,row,s.cols-2,.Feedback(.Item),i)
+    if mark == "[x]" || mark == "[ ]" { s.hit(3,row,3,.Feedback(.Toggle),i) }
+}
+// The editor for a comment or for instructions, under what it is about.
+priv fn comment_editor(mut s: paint.Scene,mut w: Workspace,at: u64,y: u64) {
+    let about: Vec<paint.Row> = []
+    if w.feedback.writing == "Comment" { paint.block(mut about,"> ${w.feedback.pending.quote}",s.cols-6,.Muted) }
+    else { about.push(paint.line("Include with selected feedback",.Accent)) }
+    let shown = paint.min(about.len(),paint.max(1,paint.sub(y,at+4)/3))
+    paint.list(mut s,about,0,3,at,s.cols-6,shown,.Base)
+    let width = paint.min(s.cols-6,paint.MEASURE)
+    let need = composer.wrap(w.note,width-3).rows.len()+1
+    let room = paint.sub(y,at+shown+2)
+    note_editor(mut s,mut w,3,at+shown+1,width,paint.min(room,need))
+    if !w.a.hint.is_empty() { hint_bar(mut s,y-1,w.a.hint) }
+    note_bar(mut s,w,y,1)
+    page_fixes(mut s,w)
+}
+priv fn comment_detail(mut s: paint.Scene,mut w: Workspace,top: u64,height: u64,pad: u64) {
+    let item = w.a.book.comments[w.feedback.selected]
+    let detail: Vec<paint.Row> = []
+    let place = location(w.a,item)
+    if paint.width(place)+16 > s.cols { paint.block(mut detail,place,s.cols-6,.Accent) }
+    paint.block(mut detail,"> ${item.quote}",s.cols-6,.Muted)
+    if pad > 0 { detail.push(paint.Row {}) }
+    paint.block(mut detail,item.body,s.cols-6,.Bright)
+    let more = extra_text(w,if item.side == "plan" { item.key.clone() } else { CODE.clone() })
+    if !more.is_empty() {
+        detail.push(paint.Row {})
+        detail.push(paint.line("Instructions",.Accent))
+        paint.block(mut detail,more,s.cols-6,.Text)
+    }
+    w.feedback.end = paint.sub(detail.len(),height)
+    w.feedback.scroll = paint.min(w.feedback.scroll,w.feedback.end)
+    paint.list(mut s,detail,w.feedback.scroll,3,top,s.cols-6,height,.Base,"feedback")
+}
+
+priv fn feedback_screen(mut s: paint.Scene,mut w: Workspace,bottom: u64) {
+    s.hits.clear()
+    s.spots.clear()
+    s.tracks.clear()
+    s.fill(0,0,s.cols,bottom,.Base)
+    let n = w.a.book.comments.len()
+    let selected = w.feedback.selected
+    let scope = feedback_scope(w)
+    let (title,position) = feedback_title(w,scope,s.cols)
+    doc_title(mut s,w,title,position)
+    let writing = !w.feedback.writing.is_empty()
+    if n == 0 && !writing { no_comments(mut s,w); return }
+    let pad = paint.metrics(w.prefs.value(.Density),s.rows).pad
+    let stride = 1+pad
+    let slots = if writing { paint.min(n,1) } else { paint.min(n,paint.max(1,(bottom-6)/(2*stride))) }
+    let start = paint.min(w.feedback.top,paint.sub(n,slots))
+    if selected < start { start = selected }
+    if selected >= start+slots { start = selected+1-slots }
+    w.feedback.top = start
+    for j in 0..slots { comment_line(mut s,w,start+j,2+j*stride) }
+    let y = bottom-1
+    if writing { comment_editor(mut s,mut w,2+slots*stride,y); return }
+    if selected < n {
+        let top = 4+(slots-1)*stride
+        comment_detail(mut s,mut w,top,y-2-top,pad)
+    }
+    feedback_actions(mut s,w,y,scope)
+}
+
+// Preview what goes to Codex, or why there is nothing to preview.
+priv fn preview_actions(mut s: paint.Scene,w: Workspace,y: u64,scope: Scope,single: bool) {
+    let left = if single { s.cols-42 } else { 1u64 }
+    let planning = w.a.planning
+    if w.load.diff { s.put(left+1,y,30,"Loading working tree…",.Accent,.Panel) }
+    else if scope.code+scope.plans == 0 && unverified(w) > 0 { s.shortcut(left,y," ↵ Check lines again ",.Fix,.Gold,.Panel) }
+    else if scope.code+scope.plans == 0 { s.put(left+1,y,30,"No current comments selected",.Muted,.Panel) }
+    else if scope.mixed { s.shortcut(if single { s.cols-25 } else { left },y," s Keep only this group ",.KeepGroup,.Gold,.Panel) }
+    else if scope.plans > 0 { s.shortcut(if single { s.cols-21 } else { left },y," ↵ Preview revision ",.Discuss,.Green,.Panel) }
+    else if s.cols < 44 {
+        s.put(2,y,8,"Preview",.Muted,.Panel)
+        s.shortcut(10,y,if planning { " ↵ Discuss " } else { " p Discuss " },.Discuss,.Text,.Panel)
+        s.shortcut(23,y,if planning { " f Fix " } else { " ↵ Fix " },.Fix,.Text,.Panel)
+    } else {
+        s.shortcut(left,y,if planning { " ↵ Preview discussion " } else { " p Preview discussion " },.Discuss,.Text,.Panel)
+        s.shortcut(left+24,y,if planning { " f Preview fix " } else { " ↵ Preview fix " },.Fix,.Text,.Panel)
+    }
+}
+priv fn feedback_actions(mut s: paint.Scene,w: Workspace,y: u64,scope: Scope) {
+    let selected = w.feedback.selected
+    let indicator = if extra_text(w,extra_group(w)).is_empty() { " i Instructions " } else { " i Instructions added " }
+    let single = s.cols >= 100
+    let extra = s.cols >= 58
+    let row = if single { y } else { y-1 }
+    s.action_bar(y)
+    if !single { s.action_bar(row) }
+    if w.review_failed { hint_bar(mut s,y-2,notes_issue(w)) }
+    else if !w.a.hint.is_empty() { hint_bar(mut s,y-2,w.a.hint) }
+    else if !extra { s.shortcut(1,y-2,indicator,.Extra,.Text,.Panel) }
+    if selected < w.a.book.comments.len() && session.submitted(w.a,w.a.book.comments[selected].key) {
+        s.put(2,row,30,"Submitted plan   Read-only",.Muted,.Panel)
+    } else {
+        s.shortcut(1,row," e Edit ",.Change,.Text,.Panel)
+        s.shortcut(10,row,if selected < w.a.book.comments.len() && w.a.book.comments[selected].resolved { " r Reopen " } else { " r Resolve " },.Resolve,.Text,.Panel)
+        s.shortcut(22,row," d Delete ",.Delete,.Error,.Panel)
+    }
+    if extra { s.shortcut(34,row,indicator,.Extra,.Text,.Panel) }
+    preview_actions(mut s,w,y,scope,single)
+}

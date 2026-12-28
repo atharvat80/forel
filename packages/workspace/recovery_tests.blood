@@ -1,0 +1,314 @@
+namespace desk
+
+priv fn dispatch_key(mut w: Workspace,mut d: Sides,scene: paint.Scene,c: u32,mods: u8 = 0,kind: u8 = terminal.KEY_PRESS) {
+    dispatch(mut w,mut d,scene,terminal.Event.Key { code:c,mods,kind,key:c,us_key:.None },std.bytes.Bytes.new())
+}
+
+test "recovery pane cancel only clears its own filter, then returns to the draft" {
+    for cols in [36u64,80,95,107,108,160] {
+        let w = fixture()
+        let d = Sides {}
+        w.prefs.set(.Panes,"Sessions")
+        w.prompt.set_text("untouched")
+        let s = windows(mut w,mut d,cols,24)
+        dispatch_key(mut w,mut d,s,'x',terminal.MOD_CTRL)
+        dispatch_key(mut w,mut d,s,'b')
+        let panel = windows(mut w,mut d,cols,24)
+        assert d.panes.focus == "left" && d.panes.drawer == (cols < 92)
+        if d.panes.drawer { assert has(panel,"Esc Back") && !has(panel,"untouched") }
+        dispatch_key(mut w,mut d,panel,'/')
+        dispatch_key(mut w,mut d,panel,'a')
+        assert !d.panes.query.is_empty()
+        dispatch_key(mut w,mut d,panel,'c',terminal.MOD_CTRL)
+        assert d.panes.query.is_empty() && d.panes.search && !w.a.quit
+        dispatch_key(mut w,mut d,panel,'c',terminal.MOD_CTRL)
+        assert d.panes.focus.is_empty() && !w.a.quit && w.prompt.text() == "untouched"
+        if cols >= 92 {
+            toggle_pane(mut w,mut d.panes,"left")
+            let _ = windows(mut w,mut d,cols,24)
+            assert d.panes.dock_left == 0
+            toggle_pane(mut w,mut d.panes,"left")
+            let _ = windows(mut w,mut d,cols,24)
+            assert d.panes.dock_left > 0
+        }
+    }
+}
+
+test "recovery quit counts drafts, active work and queue even with just one thread" {
+    let w = fixture()
+    let d = Sides {}
+    let s = windows(mut w,mut d,80,24)
+    w.prompt.set_text("unsent")
+    w.a.busy = true
+    w.a.queued.push(session.Queued { text:"later",kind:.Code })
+    dispatch_key(mut w,mut d,s,'q',terminal.MOD_CTRL)
+    assert !w.a.quit && w.menu == QUIT_MENU && w.selected == 0
+    assert w.items[0].description.contains("1 queued") && w.items[0].description.contains("1 running")
+    dispatch_key(mut w,mut d,s,'q',terminal.MOD_CTRL,terminal.KEY_REPEAT)
+    dispatch_key(mut w,mut d,s,terminal.KEY_ENTER)
+    assert !w.a.quit && w.menu.is_empty() && w.prompt.text() == "unsent"
+    w.a.busy = false
+    w.prompt.clear()
+    w.a.queued.clear()
+    w.a.attachments.push("image.png")
+    dispatch_key(mut w,mut d,s,'q',terminal.MOD_CTRL)
+    assert w.menu == QUIT_MENU && !w.a.quit
+    dispatch_key(mut w,mut d,s,terminal.KEY_ESCAPE)
+    w.a.attachments.clear()
+    dispatch_key(mut w,mut d,s,'q',terminal.MOD_CTRL)
+    assert w.a.quit
+}
+
+test "recovery clear retains a complete parent, side chat and offline queue" {
+    let w = fixture()
+    w.a.demo = false
+    w.prompt.set_text("first draft")
+    w.a.attachments.push("first.png")
+    let d = Sides { parent:"relay" }
+    let child = create(prefs.defaults(),false)
+    child.a.side = session.Side { parent:"relay",serial:1,phase:.Open }
+    child.a.thread_id = "side"
+    child.a.busy = true
+    d.chats.push(move child)
+    d.serial = 1
+    w.navigation = "archive"
+    change_thread(mut w,mut d)
+    assert w.a.outbox.is_empty() && w.a.hint.contains("side chats")
+    execute(mut w,"clear")
+    change_thread(mut w,mut d)
+    assert draft_free(w) && d.mains.len() == 1 && w.a.outbox.len() == 1
+    w.a.thread_id = "different"
+    w.prompt.set_text("second draft")
+    session.disconnected(mut w.a)
+    sync_sides(mut w,mut d)
+    assert d.mains[0].a.offline && d.chats[0].a.offline
+    w.navigation = "switch"
+    w.destination = "relay"
+    change_thread(mut w,mut d)
+    sync_sides(mut w,mut d)
+    assert w.prompt.text() == "first draft" && w.a.attachments[0] == "first.png"
+    assert available(d) && d.mains[0].prompt.text() == "second draft"
+    submit(mut w)
+    assert w.a.hint == session.recovery() && w.a.outbox.is_empty()
+    execute(mut w,"copy","resume")
+    assert w.copying() == "forel resume relay"
+    w.a.queued.push(session.Queued { kind:.Code,text:"offline" })
+    w.prompt.clear()
+    w.a.attachments.clear()
+    queue_action(mut w,0,.QueueEdit)
+    assert w.prompt.text() == "offline" && w.a.outbox.is_empty()
+}
+
+test "recovery inspector jump reveals the requested tool and leaves a real hint row" {
+    let w = fixture()
+    let i = session.latest(w.a,.Tool)
+    assert i < w.a.entries.len()
+    let _ = frame(mut w,36,13)
+    reveal_activity(mut w,i)
+    let s = frame(mut w,36,13)
+    let row = w.history.rows[w.a.scroll]
+    assert row.anchor == i && row.action == .Fold && has(s,"websocket.spec.ts")
+    assert has(s,"Ctrl-O Latest")
+    for hit in s.hits {
+        if hit.action == .Follow { assert hit.y >= w.chat_top+w.chat_height }
+    }
+    press(mut w,'x',terminal.MOD_CTRL)
+    assert has(frame(mut w,36,13),"? All  Esc Cancel")
+    press(mut w,'j')
+    assert w.a.hint.contains("Unknown key")
+}
+
+test "recovery raw copy uses the exact code or link despite narrow display lines" {
+    let w = fixture()
+    let body = "See [full link](https://example.invalid/a/b)\n\n~~~sh\nlong-command --full-argument --without-wrap\n~~~"
+    view_source(mut w,body)
+    let _ = frame(mut w,36,13)
+    press(mut w,'l')
+    press(mut w,terminal.KEY_ENTER)
+    assert w.copying() == "https://example.invalid/a/b"
+    view_source(mut w,body)
+    press(mut w,'b')
+    press(mut w,terminal.KEY_ENTER)
+    assert w.copying().trim_end() == "long-command --full-argument --without-wrap"
+    view_source(mut w,body)
+    press(mut w,'c')
+    assert w.copying() == body
+}
+
+test "recovery failed replacement only allows editing a newly typed draft" {
+    let w = fixture()
+    w.a.demo = false
+    let d = Sides {}
+    w.prompt.set_text("retain parent")
+    execute(mut w,"clear")
+    change_thread(mut w,mut d)
+    w.prompt.set_text("/quit")
+    engine.receive(mut w.a,"{\"id\":\"main-1-3\",\"error\":{\"code\":-1,\"message\":\"refused\"}}")
+    sync_sides(mut w,mut d)
+    assert w.prompt.text() == "retain parent" && w.a.thread_id == "relay"
+    assert w.a.queue_paused && w.a.queued.len() == 1 && w.a.queued[0].recover_only
+    assert !can_deliver(w,w.a.queued[0])
+    queue_action(mut w,0,.QueueSend)
+    assert !w.a.quit && w.a.outbox.is_empty()
+    w.prompt.clear()
+    queue_action(mut w,0,.QueueEdit)
+    assert w.prompt.text() == "/quit" && !w.a.quit
+}
+
+test "recovery agent title is inert and dragging the scrollbar reaches the final page" {
+    let w = fixture()
+    let d = Sides {}
+    w.a.info.selected = "atlas"
+    w.a.info.transcript.push(session.Entry { role:.Assistant,key:"one",text:paint.repeat("Line\n",70) })
+    d.panes.reader = true
+    let settings = w.prefs.clone()
+    let s = read_agent(mut w,mut d.panes,settings,80,24)
+    assert !s.tracks.is_empty()
+    reader_event(mut w,mut d.panes,terminal.Event.Mouse { kind:terminal.MOUSE_PRESS,button:0,col:22,row:0,mods:0,sub_x:0,sub_y:0 },s,3,std.bytes.Bytes.new())
+    assert d.panes.reader
+    reader_event(mut w,mut d.panes,terminal.Event.Mouse { kind:terminal.MOUSE_PRESS,button:0,col:78,row:4,mods:0,sub_x:0,sub_y:0 },s,3,std.bytes.Bytes.new())
+    reader_event(mut w,mut d.panes,terminal.Event.Mouse { kind:terminal.MOUSE_DRAG,button:0,col:78,row:43,mods:0,sub_x:0,sub_y:0 },s,3,std.bytes.Bytes.new())
+    assert d.panes.agent.top == d.panes.agent.end && d.panes.agent.end > 0
+    reader_event(mut w,mut d.panes,terminal.Event.Mouse { kind:terminal.MOUSE_PRESS,button:0,col:2,row:0,mods:0,sub_x:0,sub_y:0 },s,3,std.bytes.Bytes.new())
+    assert !d.panes.reader
+}
+
+test "recovery pending questions retain their text for offline copy" {
+    let w = fixture()
+    w.a.demo = false
+    let q = session.Question { id:"q",question:"Which?",isSecret:.None,options:.None }
+    w.a.inbox.push(session.Pending { title:"",details:"",id:"async",message_turn:"run",deferred:true,draft:"answer",questions:[move q] })
+    session.disconnected(mut w.a)
+    show_question(mut w,"async")
+    assert w.answer.text() == "answer" && w.a.requests[0].expired
+    press(mut w,terminal.KEY_ENTER)
+    press(mut w,'f',terminal.MOD_CTRL)
+    assert w.answer.text() == "answer" && w.a.outbox.is_empty()
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.a.requests.is_empty()
+}
+
+test "a requested recap starts at once and one made while you are away stays quiet" {
+    let w = fixture()
+    w.a.demo = false
+    for e in mut w.a.entries { e.turn = "one" }
+    execute(mut w,"recap")
+    assert w.menu.is_empty() && w.a.recap.running && w.a.outbox.len() == 1
+    assert has(frame(mut w,108,26),"Summarizing")
+    w.a.recap.auto = true
+    assert !has(frame(mut w,108,26),"Summarizing")
+    assert commands.blocked_reason(w.a,"new","").is_empty()
+}
+
+test "a recap is a block of its own and not a warning" {
+    let w = fixture()
+    w.a.entries.push(session.Entry { role:.Notice,kind:.Recap,text:"Finished the **parser**.\n\n**Next:** Test empty input." })
+    w.a.version += 1
+    w.a.following = true
+    let s = frame(mut w,108,30)
+    assert has(s,"Recap") && reads(s,"Finished the parser.") && reads(s,"Next: Test empty input.") && !has(s,"**")
+    let at = for i in 0..w.history.rows.len() { if paint.row_text(w.history.rows[i]).trim() == "Recap" { break i } } else { 0u64 }
+    assert at > 0 && w.history.rows[at-1].spacer && w.history.rows[at].mark == paint.BULLET
+}
+
+priv fn new_thread(id: str) -> Workspace {
+    let w = create(prefs.defaults(),false)
+    w.a.thread_id = id.clone()
+    w.a.ready = true
+    w.a.provider = "openai"
+    w
+}
+
+test "New thread goes to the blank thread that is already open" {
+    let w = new_thread("one")
+    let d = Sides {}
+    // Already on one: nothing starts, and a name is given to this thread.
+    w.prompt.set_text("keep me")
+    w.navigation = "new"
+    change_thread(mut w,mut d)
+    assert w.a.outbox.is_empty() && d.mains.is_empty() && w.prompt.text() == "keep me"
+    w.navigation = "new"
+    w.destination = "Parser"
+    change_thread(mut w,mut d)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("thread/name/set") && w.a.outbox[0].contains("Parser")
+    // From another conversation it returns to the blank one and its draft.
+    let busy = new_thread("two")
+    busy.a.entries.push(session.Entry { role:.User,text:"Hello" })
+    std.mem.swap(mut w,mut busy)
+    d.mains.push(move busy)
+    w.navigation = "new"
+    change_thread(mut w,mut d)
+    assert w.a.thread_id == "one" && w.prompt.text() == "keep me" && d.mains.len() == 1 && d.mains[0].a.thread_id == "two"
+    // A thread with a message is not blank, so another one starts.
+    w.a.entries.push(session.Entry { role:.User,text:"Go" })
+    w.navigation = "new"
+    change_thread(mut w,mut d)
+    assert d.mains.len() == 2 && w.a.outbox.len() == 1 && w.a.outbox[0].contains("thread/start")
+}
+
+test "a reused blank thread takes the current model, reasoning and permissions" {
+    let w = new_thread("two")
+    w.a.entries.push(session.Entry { role:.User,text:"Hello" })
+    engine.pick_model(mut w.a,"m2")
+    engine.pick_effort(mut w.a,"high")
+    engine.pick_policy(mut w.a,"never")
+    let d = Sides {}
+    d.mains.push(new_thread("one"))
+    w.navigation = "new"
+    change_thread(mut w,mut d)
+    assert w.a.thread_id == "one" && w.a.model == "m2" && w.a.effort == "high" && w.a.policy == "never"
+    // Another provider needs a thread of its own.
+    w.a.entries.push(session.Entry { role:.User,text:"Go" })
+    let other = new_thread("three")
+    other.a.provider = "local"
+    d.mains.push(move other)
+    w.navigation = "new"
+    change_thread(mut w,mut d)
+    assert w.a.thread_id.is_empty() && w.a.outbox[0].contains("thread/start")
+}
+
+test "the home screen is not listed as a thread until it has a message" {
+    let w = new_thread("one")
+    let d = Sides {}
+    w.home = true
+    let p = sessions_panel(w,d,32)
+    assert !shows(p,"New conversation") && !shows(p,"Open") && p.lines[0].current != p.lines[1].current
+    w.navigation = "new"
+    change_thread(mut w,mut d)
+    assert shows(sessions_panel(w,d,32),"New conversation")
+    w.home = true
+    // Away from it, only a draft is worth returning to.
+    let other = new_thread("two")
+    other.a.entries.push(session.Entry { role:.User,text:"Hello" })
+    std.mem.swap(mut w,mut other)
+    d.mains.push(move other)
+    assert !shows(sessions_panel(w,d,32),"New conversation") && count_open(w,d) == 1
+    d.mains[0].prompt.set_text("later")
+    assert shows(sessions_panel(w,d,32),"New conversation") && count_open(w,d) == 2
+    d.mains[0].prompt.clear()
+    d.mains[0].a.entries.push(session.Entry { role:.User,text:"Go" })
+    assert count_open(w,d) == 2
+}
+
+test "settings that still have the retired startup choice load as before" {
+    let p = prefs.load("{\"version\":3,\"values\":[\"startup=On\",\"names=Off\"]}")
+    assert p.file.issue.is_empty() && p.value(.Names) == "Off" && !prefs.serialize(p).contains("startup")
+    for row in p.rows { assert row.key.name() != "startup" }
+}
+
+test "a recap that began on its own ends when its conversation goes behind" {
+    let w = create(prefs.defaults(),false)
+    w.a.ready = true
+    w.a.thread_id = "front"
+    let other = create(prefs.defaults(),false)
+    other.a.ready = true
+    other.a.thread_id = "other"
+    let d = Sides {}
+    d.mains.push(move other)
+    w.a.recap = session.Recap { parent:"front",running:true,auto:true,thread:"temporary",turn:"r" }
+    w.navigation = "switch"
+    w.destination = "other"
+    change_thread(mut w,mut d)
+    assert w.a.thread_id == "other" && d.mains[0].a.thread_id == "front"
+    assert !d.mains[0].a.recap.running && d.mains[0].a.hint.is_empty()
+}

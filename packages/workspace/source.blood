@@ -1,0 +1,64 @@
+namespace desk
+
+// Snapshot the source when opening the reader. A later delta must never
+// change the bytes behind the visible Copy action.
+priv fn view_source(mut w: Workspace,text: str) {
+    if text.is_empty() { w.a.hint = "No source available"; return }
+    w.source_text = text.clone()
+    open(mut w,VIEW_SOURCE_MENU,[])
+}
+priv fn source_list(mut w: Workspace) {
+    if w.a.focus == .Changes {
+        if w.view.key == "worktree" { view_source(mut w,w.a.working_diff.clone()) }
+        else if w.view.entry < w.a.entries.len() { view_source(mut w,w.a.entries[w.view.entry].text.clone()) }
+        return
+    }
+    if w.a.focus == .Plan { view_source(mut w,w.view.text.clone()); return }
+    let items: Vec<session.Choice> = []
+    let i = w.a.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = w.a.entries[i]
+        if e.text.is_empty() || e.role != .Assistant && e.role != .Plan && e.role != .Changes { continue }
+        let label = if e.role == .Assistant { "Reply" } else if e.role == .Plan { "Plan" } else { "Diff" }
+        items.push(session.Choice { label:"$label  ${i+1}",description:e.text.replace("\n"," "),value:"$i" })
+    }
+    if items.is_empty() { w.a.hint = "No messages to inspect"; return }
+    open(mut w,MESSAGE_SOURCE_MENU,move items)
+}
+// Every target that was called "copy-…". This dialog took them all for its own.
+priv fn copies(action: paint.Action) -> bool { action == .CopySource || action == .CopyLink || action == .CopyCode || action == .CopyAnswer }
+priv fn source_action(mut w: Workspace,action: paint.Action) {
+    if action == .CopySource { w.ask(.Copy(w.source_text.clone())); dismiss(mut w); return }
+    let links = action == .CopyLink
+    let choices = transcript.extract(w.source_text,links)
+    if choices.is_empty() { w.a.hint = if links { "No links" } else { "No code blocks" }; return }
+    w.from = way_back(w)
+    open(mut w,if links { COPY_LINK_MENU } else { COPY_CODE_MENU },move choices)
+}
+priv fn source_key(mut w: Workspace,k: tui.KeyEvent) {
+    if k.code == terminal.KEY_ESCAPE || k.code == 'q' && k.mods == 0 { leave_picker(mut w); return }
+    let step = if k.code == terminal.KEY_PAGE_UP || k.code == terminal.KEY_PAGE_DOWN { paint.max(1,paint.sub(w.picker.description_height,1)) } else { 1u64 }
+    if k.code == terminal.KEY_UP || k.code == terminal.KEY_PAGE_UP { w.picker.description_top = paint.sub(w.picker.description_top,step) }
+    else if k.code == terminal.KEY_DOWN || k.code == terminal.KEY_PAGE_DOWN {
+        w.picker.description_top = paint.min(w.picker.description_end,w.picker.description_top+step)
+    } else if k.mods == 0 && k.kind == terminal.KEY_PRESS {
+        if k.code == 'c' { source_action(mut w,.CopySource) }
+        else if k.code == 'l' { source_action(mut w,.CopyLink) }
+        else if k.code == 'b' { source_action(mut w,.CopyCode) }
+    }
+}
+priv fn source_view(mut s: paint.Scene,mut w: Workspace) {
+    modal(mut s,s.cols-2,s.rows-2,VIEW_SOURCE_MENU,true,animated(w))
+    let rows: Vec<paint.Row> = []
+    paint.block(mut rows,w.source_text,s.cols-7)
+    let h = s.rows-7-paint.spacing(w.prefs.value(.Density),s.rows)
+    w.picker.description_height = h
+    w.picker.description_end = paint.sub(rows.len(),h)
+    w.picker.description_top = paint.min(w.picker.description_top,w.picker.description_end)
+    paint.list(mut s,rows,w.picker.description_top,3,3,s.cols-7,h,.Panel,"instructions")
+    if !w.a.hint.is_empty() { s.put(3,s.rows-4,s.cols-6,w.a.hint,.Gold,.Panel) }
+    s.button(3,s.rows-3," c Copy ",.CopySource,.Bright,.Panel)
+    s.button(12,s.rows-3," l Link ",.CopyLink,.Text,.Panel)
+    s.button(21,s.rows-3," b Code ",.CopyCode,.Text,.Panel)
+}

@@ -1,0 +1,394 @@
+namespace desk
+
+test "the context meter fills to the latest window and counts stay on request" {
+    let w = fixture()
+    let last = "{\"totalTokens\":500,\"inputTokens\":400,\"cachedInputTokens\":250,\"outputTokens\":100}"
+    let total = "{\"totalTokens\":9500,\"inputTokens\":8000,\"cachedInputTokens\":7000,\"outputTokens\":1500,\"reasoningOutputTokens\":300}"
+    engine.receive(mut w.a,"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"relay\",\"tokenUsage\":{\"last\":$last,\"total\":$total,\"modelContextWindow\":1000}}}")
+    // Folded, only the heading is left.
+    let p = Panel { collapsed:["tokens"] }
+    for width in [22u64,29] {
+        p.lines.clear()
+        usage_panel(mut p,w,width)
+        assert p.lines.len() == 1 && p.lines[0].label == "▸ Context" && paint.row_text(p.lines[0].visual).ends_with("50%")
+        // Open, it has the bar, and the way to the page ends the line with the size.
+        let p = Panel {}
+        usage_panel(mut p,w,width)
+        assert p.lines[1].continuation && paint.width(paint.row_text(p.lines[1].visual)) == width
+        assert !p.lines[2].continuation && p.lines[2].label.starts_with("500 of 1k ") && p.lines[2].label.ends_with("Details ›") && paint.width(p.lines[2].label) == width
+        let fill = 0u64
+        for part in p.lines[1].visual.parts { if part.text.starts_with("█") && part.fg != .Edge { fill += paint.width(part.text) } }
+        assert fill == (width+1)/2
+    }
+    p.lines.clear()
+    expand_section(mut p,"tokens",true)
+    usage_panel(mut p,w,22)
+    let total = 0u64
+    for row in p.lines {
+        if row.label.starts_with("Thread total") { assert row.label.ends_with("9.5k") && paint.width(row.label) == 22; total += 1 }
+        assert !paint.row_text(row.visual).contains("■") && row.action != "compact"
+    }
+    assert total == 1 && p.lines[2].action == "usage"
+    // Less room shortens the size first. Then the mark is enough.
+    assert details_row("150.1k of 400k",22).label == "150.1k/400k  Details ›" && details_row("150.1k of 400k",18).label == "150.1k/400k      ›"
+    // Every count is on the page.
+    let page = usage_rows(w,60)
+    for (name,value) in [("■ Cached","250"),("■ New","150"),("■ Output","100"),("■ Free","500"),("Tokens in this thread","9,500")] {
+        let found = false
+        for row in page { let text = paint.row_text(row); if text.contains(name) && text.contains(value) { found = true }; assert paint.width(text) <= 60 }
+        assert found
+    }
+    w.a.usage.context = .Some(800)
+    p.lines.clear()
+    usage_panel(mut p,w,22)
+    assert p.lines[p.lines.len()-1].action == "compact"
+    assert session.abbreviated(26074469) == "26.1M" && session.abbreviated(999951) == "1M"
+    expand_section(mut p,"tokens",false)
+    w.a.usage = session.Usage {}
+    p.lines.clear()
+    usage_panel(mut p,w,22)
+    assert p.lines.len() == 1 && paint.row_text(p.lines[0].visual).contains("No usage yet")
+}
+
+test "a part too small for a cell still shows as a sliver" {
+    let usage = session.Usage { last_input:.Some(49998),last_cached:.Some(90),last_output:.Some(2) }
+    let r = paint.Row {}
+    segments(mut r,usage,50000,100000,20)
+    assert paint.width(paint.row_text(r)) == 20
+    assert r.parts.len() == 4 && r.parts[0].text == "▏" && r.parts[0].fg == .Cached && r.parts[0].on == .Accent
+    assert r.parts[1].text.starts_with("█") && r.parts[2].text == "▏" && r.parts[2].fg == .Number && r.parts[2].on == .Edge
+    // Nothing used draws nothing, and a nearly full window still shows its last space.
+    let empty = paint.Row {}
+    segments(mut empty,session.Usage {},0,100000,20)
+    assert empty.parts.len() == 1 && empty.parts[0].fg == .Edge
+    let full = paint.Row {}
+    segments(mut full,session.Usage {},99999,100000,20)
+    assert full.parts.len() == 2 && full.parts[1].text == "█" && full.parts[1].fg == .Edge
+}
+
+test "the context chart is gray only where it is empty" {
+    let usage = session.Usage { context:.Some(50000),capacity:.Some(100000),last_input:.Some(40000),last_cached:.Some(20000),last_output:.Some(10000) }
+    let w = live_composer()
+    w.a.growth = [10000,30000,50000]
+    // The bar and its key use the same colors, whatever Codex reports.
+    for whole in [true,false] {
+        let inks: Vec<paint.Ink> = if whole { [.Cached,.Accent,.Number,.Edge] } else { [.Accent,.Edge] }
+        w.a.usage = usage.clone()
+        if !whole { w.a.usage.last_input = .None }
+        let p = Panel {}
+        usage_panel(mut p,w,30)
+        let rows = usage_rows(w,60)
+        let bar: Vec<paint.Ink> = []
+        let key: Vec<paint.Ink> = []
+        for row in p.lines { for part in row.visual.parts { if part.text.starts_with("█") { bar.push(part.fg) } } }
+        for row in rows { for part in row.parts { if part.text == "■ " { key.push(part.fg) } } }
+        assert bar == inks && key == inks
+        // Half full needs no warning.
+        let share = p.lines[0].visual.parts[p.lines[0].visual.parts.len()-1]
+        assert share.text == "50%" && share.fg == .Accent
+    }
+    for (used,ink) in [(75000u64,paint.Ink.Gold),(90000,.Error)] {
+        w.a.usage.context = .Some(used)
+        let p = Panel {}
+        usage_panel(mut p,w,30)
+        assert p.lines[0].visual.parts[p.lines[0].visual.parts.len()-1].fg == ink
+    }
+}
+
+test "pane spacing is one inert row at every density" {
+    for density in ["Compact","Comfortable","Spacious"] {
+        let w = fixture()
+        w.prefs.set(.Density,density)
+        let d = Sides {}
+        let s = windows(mut w,mut d,140,32)
+        assert has(s,"Agents") && has(s,"Steps")
+        // The blank row between New thread and the search.
+        let gap = for i in 1..d.panes.left.lines.len() { if d.panes.left.lines[i].spacer { break i } } else { 0u64 }
+        assert gap > 1 && d.panes.left.lines[gap-1].action == "new" && pane_cursor(d.panes.left,gap,true) == gap-1 && pane_cursor(d.panes.left,gap,false) == gap+1
+        let _ = panel_mouse(mut w,mut d,s,terminal.MOUSE_PRESS,0,4,s.header_height+1+gap)
+        assert d.panes.focus.is_empty()
+        for lines in [d.panes.left.lines.clone(),d.panes.right.lines.clone()] {
+            for j in 1..lines.len() { assert !(lines[j].spacer && lines[j-1].spacer) }
+        }
+        let meter = for i in 0..d.panes.right.lines.len() { if d.panes.right.lines[i].value == "tokens" { break i+s.header_height+2 } } else { 0u64 }
+        assert meter == s.header_height+2
+        // The bar shares the heading's click.
+        let _ = panel_mouse(mut w,mut d,s,terminal.MOUSE_PRESS,0,121,meter)
+        assert d.panes.right.collapsed.contains("tokens")
+        let _ = panel_mouse(mut w,mut d,s,terminal.MOUSE_PRESS,0,121,meter)
+        assert !d.panes.right.collapsed.contains("tokens")
+        expand_section(mut d.panes.right,"details",true)
+        let narrow = windows(mut w,mut d,140,20)
+        assert has(narrow,"Context")
+        let _ = panel_mouse(mut w,mut d,narrow,terminal.MOUSE_PRESS,0,139,5)
+        let _ = panel_mouse(mut w,mut d,narrow,terminal.MOUSE_DRAG,0,139,18)
+        let _ = panel_mouse(mut w,mut d,narrow,terminal.MOUSE_RELEASE,0,139,18)
+        assert d.panes.right.top > 0 && !d.panes.right.collapsed.contains("tokens")
+    }
+}
+
+test "session details use confirmed reviewer and diff files have independent totals" {
+    let w = fixture()
+    let d = Sides {}
+    w.a.guard.reviewer = "auto_review"
+    w.a.guard.policy = "\"on-request\""
+    w.a.guard.profile = ":workspace"
+    expand_section(mut d.panes.right,"details",true)
+    let s = windows(mut w,mut d,160,54)
+    for row in d.panes.right.lines { assert row.value != "changes" && row.action != "diff" }
+    assert has(s,"Who approves") && has(s,"Codex") && has(s,"When needed") && has(s,"This folder")
+    assert !has(s,"on-request") && !has(s,":workspace")
+    let i = session.latest(w.a,.Changes)
+    let files = w.a.entries[i].changes
+    assert files.len() == 2 && files[0].added == 4 && files[0].removed == 2
+    assert files[1].added == 2 && files[1].removed == 0
+}
+
+test "wrapped options retain their complete value and hit area" {
+    let w = fixture()
+    let name = "Preserve all existing drafts and launch a fresh conversation"
+    let choices: Vec<session.Choice> = [session.Choice { label:name.clone(),description:"No changes to existing threads" }]
+    let q = session.Question { id:"q",question:"What next?",isSecret:.None,options:.Some(move choices) }
+    w.a.requests.push(session.Pending { id:"1",title:"Question",details:"",questions:[move q] })
+    sync(mut w)
+    let s = frame(mut w,36,16)
+    assert has(s,"conversation")
+    let hits = 0u64
+    for hit in s.hits {
+        if hit.action == .Answer {
+            hits += 1
+            mouse(mut w,s,terminal.MOUSE_PRESS,0,hit.x,hit.y)
+            assert w.answer.text() == name
+        }
+    }
+    assert hits >= 3
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains(name)
+}
+
+test "custom review scrolls on small screens and preserves the command on cancel" {
+    let w = fixture()
+    w.a.demo = false
+    let text = "/review ${paint.repeat("Inspect this section. ",9)}Last item"
+    w.prompt.set_text(text.clone())
+    submit(mut w)
+    let s = frame(mut w,36,13)
+    assert w.picker.description_end > 0 && w.picker.description_top == 0 && reads(s,"Pg↑↓ Read")
+    for _ in 0..8 { press(mut w,terminal.KEY_PAGE_DOWN) }
+    assert w.picker.description_top == w.picker.description_end && w.selected == 0
+    let end = frame(mut w,36,13)
+    let visible = for run in end.runs { if run.text == "item" && run.fg == .Text { break true } } else { false }
+    assert visible
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.prompt.text() == text && w.a.outbox.is_empty() && w.a.review_instructions.is_empty()
+    submit(mut w)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.prompt.text() == text && w.a.outbox.is_empty()
+    submit(mut w)
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.prompt.is_empty() && w.a.outbox.len() == 1 && w.a.outbox[0].contains("Last item")
+}
+
+test "keyboard tool navigation reaches siblings and toggles the parent without sending a draft" {
+    let w = create(prefs.defaults(),false)
+    w.a.entries.push(session.Entry { role:.Tool,title:"First",status:.Completed,text:"One\n2\n3\n4" })
+    w.a.entries.push(session.Entry { role:.Tool,title:"Second",status:.Completed,text:"Two\n2\n3\n4" })
+    w.prompt.set_text("draft")
+    w.a.activity = .Compact
+    let _ = frame(mut w,90,26)
+    fold_visible(mut w)
+    assert has(frame(mut w,90,26),"First")
+    fold_visible(mut w)
+    assert !has(frame(mut w,90,26),"First")
+    fold_visible(mut w)
+    let _ = frame(mut w,90,26)
+    for code in [terminal.KEY_DOWN,terminal.KEY_DOWN,'f'] { press(mut w,'x',terminal.MOD_CTRL); press(mut w,code) }
+    let child = frame(mut w,90,26)
+    assert has(child,"One") && !has(child,"Two")
+    for code in [terminal.KEY_DOWN,'f'] { press(mut w,'x',terminal.MOD_CTRL); press(mut w,code) }
+    assert has(frame(mut w,90,26),"Two")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.tool_target == 0 && w.prompt.text() == "draft" && w.a.outbox.is_empty()
+}
+
+test "disclosures stay put after scrolling and hover is distinct from keyboard focus" {
+    for density in ["Compact","Comfortable","Spacious"] {
+        let w = fixture()
+        w.prefs.set(.Density,density)
+        let d = Sides {}
+        d.panes.focus = "right"
+        expand_section(mut d.panes.right,"details",true)
+        let _ = windows(mut w,mut d,140,18)
+        let at = for i in 0..d.panes.right.lines.len() { if d.panes.right.lines[i].value == "details" { break i } } else { 0u64 }
+        assert at > 6
+        d.panes.right.cursor = at
+        d.panes.right.top = at-5
+        let expanded = windows(mut w,mut d,140,18)
+        let y = 2+at-d.panes.right.top
+        let _ = panel_mouse(mut w,mut d,expanded,terminal.MOUSE_PRESS,0,120,y)
+        let collapsed = windows(mut w,mut d,140,18)
+        assert d.panes.right.lines[at].label == "▸ Session" && 2+at-d.panes.right.top == y
+        let _ = panel_mouse(mut w,mut d,collapsed,terminal.MOUSE_PRESS,0,120,y)
+        let open = windows(mut w,mut d,140,18)
+        assert d.panes.right.lines[at].label == "Session" && 2+at-d.panes.right.top == y
+        let _ = panel_mouse(mut w,mut d,open,terminal.MOUSE_MOVE,0,120,y+1)
+        let hover = windows(mut w,mut d,140,18)
+        let pointed = for r in hover.runs { if r.text.contains("Folder") && r.x > 108 && r.bg == .Hover { break true } } else { false }
+        let focused = for r in hover.runs { if r.text == "Session" && r.bg == .Select { break true } } else { false }
+        assert pointed && focused
+        let _ = panel_mouse(mut w,mut d,hover,terminal.MOUSE_MOVE,0,120,y+5)
+        assert d.panes.right.hover == 0
+    }
+}
+
+test "large counts and permission names fit the narrowest Inspector" {
+    let w = fixture()
+    w.a.guard.reviewer = "auto_review"
+    w.a.usage.context = .Some(103200)
+    w.a.usage.capacity = .Some(258400)
+    w.a.usage.last_input = .Some(98200)
+    w.a.usage.last_cached = .Some(82000)
+    w.a.usage.last_output = .Some(5000)
+    w.a.usage.total = .Some(26074469)
+    let d = Sides {}
+    expand_section(mut d.panes.right,"details",true)
+    w.prefs.set(.InspectorWidth,"26")
+    let s = windows(mut w,mut d,160,68)
+    assert has(s,"Who approves") && has(s,"Codex") && has(s,"26.1M") && has(s,"40%")
+    for row in d.panes.right.lines {
+        if row.continuation || row.value == "tokens" || !row.field.is_empty() {
+            assert paint.width(row.label) <= 22 && paint.width(paint.row_text(row.visual)) <= 22
+        }
+    }
+}
+
+test "inspector keeps the same agent when density, height and preceding rows change" {
+    let w = fixture()
+    let d = Sides {}
+    let s = windows(mut w,mut d,140,24)
+    assert w.chat_height >= 12 && has(s,"12.4k/128k") && has(s,"Context") && has(s,"Agents")
+    assert !has(s,"ctx  ") && !has(s," Info ") && !has(s,"Refresh agents")
+    d.panes.focus = "right"
+    d.panes.right.seek = "agents"
+    let agents = windows(mut w,mut d,140,32)
+    dispatch_key(mut w,mut d,agents,terminal.KEY_DOWN)
+    assert d.panes.right.lines[d.panes.right.cursor].action == "main"
+    dispatch_key(mut w,mut d,agents,terminal.KEY_DOWN)
+    assert d.panes.right.lines[d.panes.right.cursor].value == "atlas"
+    for rows in [19u64,24,36,13] {
+        let resized = windows(mut w,mut d,140,rows)
+        assert has(resized,"Atlas") && has(resized,paint.FOCUS)
+        assert d.panes.right.lines[d.panes.right.cursor].value == "atlas"
+    }
+    w.prefs.set(.Density,"Spacious")
+    expand_section(mut d.panes.right,"progress",true)
+    let after = windows(mut w,mut d,140,30)
+    dispatch_key(mut w,mut d,after,terminal.KEY_ENTER)
+    assert w.a.info.selected == "atlas" && d.panes.reader
+}
+
+test "context is one disclosure, keyboard direction is idempotent and the meter shares its hit" {
+    let w = fixture()
+    let d = Sides {}
+    d.panes.focus = "right"
+    let s = windows(mut w,mut d,140,36)
+    d.panes.right.seek = "tokens"
+    let focused = windows(mut w,mut d,140,36)
+    dispatch_key(mut w,mut d,focused,terminal.KEY_DOWN)
+    assert d.panes.right.lines[d.panes.right.cursor].action == "usage"
+    dispatch_key(mut w,mut d,focused,terminal.KEY_DOWN)
+    assert d.panes.right.lines[d.panes.right.cursor].value == "agents"
+    dispatch_key(mut w,mut d,s,terminal.KEY_UP)
+    dispatch_key(mut w,mut d,s,terminal.KEY_UP)
+    assert d.panes.right.lines[d.panes.right.cursor].value == "tokens"
+    for _ in 0..2 {
+        let current = windows(mut w,mut d,140,36)
+        dispatch_key(mut w,mut d,current,terminal.KEY_RIGHT)
+        assert !d.panes.right.collapsed.contains("tokens")
+    }
+    let expanded = windows(mut w,mut d,140,36)
+    assert has(expanded,"Thread total") && has(expanded,"Details ›")
+    dispatch_key(mut w,mut d,expanded,terminal.KEY_DOWN)
+    assert !d.panes.right.lines[d.panes.right.cursor].continuation
+    dispatch_key(mut w,mut d,expanded,terminal.KEY_UP)
+    for _ in 0..2 {
+        let current = windows(mut w,mut d,140,36)
+        dispatch_key(mut w,mut d,current,terminal.KEY_LEFT)
+        assert d.panes.right.collapsed.contains("tokens")
+    }
+}
+
+test "progress preview uses step status and keeps long text out of the overview" {
+    let w = fixture()
+    let i = session.latest(w.a,.Progress)
+    let steps: Vec<session.ProgressStep> = [
+        session.ProgressStep { step:"✓ Verify the previous run",status:"pending" },
+        session.ProgressStep { step:"Read the log\nand check every request through to completion",status:"inProgress" },
+        session.ProgressStep { step:"Prepare",status:"completed" }
+    ]
+    session.update_progress(mut w.a.entries[i],steps)
+    let p = Panel { collapsed:["progress"] }
+    progress_panel(mut p,w.a,22)
+    assert p.lines.len() == 3 && paint.row_text(p.lines[0].visual).ends_with("1/3")
+    assert paint.row_text(p.lines[1].visual).starts_with(paint.RUNNING) && p.lines[2].continuation
+    assert paint.row_text(p.lines[2].visual).ends_with("…") && item_at(p,2) == 1
+    p.lines.clear()
+    expand_section(mut p,"progress",true)
+    progress_panel(mut p,w.a,22)
+    assert p.lines.len() > 5 && paint.row_text(p.lines[1].visual).starts_with(paint.PENDING)
+    assert paint.row_text(p.lines[p.lines.len()-1].visual).starts_with(paint.DONE)
+}
+
+test "comfortable composer leaves a readable viewport and one row of padding on each side" {
+    let w = fixture()
+    let d = Sides {}
+    let s = windows(mut w,mut d,80,24)
+    assert w.chat_height >= 12
+    let focus = for h in s.hits { if h.action == .Focus { break h.clone() } } else { paint.Hit {} }
+    assert focus.h == 3 && s.at(focus.x,focus.y+1).action == .Focus
+    let short = windows(mut w,mut d,80,19)
+    let compact = for h in short.hits { if h.action == .Focus { break h.h } } else { 0u64 }
+    assert compact == 1
+}
+
+test "expanded Context counts do not trap the keyboard cursor" {
+    let w = fixture()
+    let d = Sides {}
+    d.panes.focus = "right"
+    d.panes.right.seek = "tokens"
+    let _ = windows(mut w,mut d,140,24)
+    for _ in 0..d.panes.right.lines.len() {
+        let s = windows(mut w,mut d,140,24)
+        if d.panes.right.lines[d.panes.right.cursor].value == "details" { return }
+        dispatch_key(mut w,mut d,s,terminal.KEY_DOWN)
+    }
+    assert false
+}
+
+test "permissions say what counts now and what starts with the next message" {
+    let w = fixture()
+    let d = Sides {}
+    w.a.guard = session.Guard { profile:":read-only",policy:"\"untrusted\"",reviewer:"auto_review" }
+    w.a.reviewers.turn_reviewer = "user"
+    w.a.permission = ":workspace"
+    let s = windows(mut w,mut d,160,54)
+    assert has(s,"Nothing") && has(s,"Unless safe") && has(s,"This folder") && has(s,"You") && has(s,"Next message")
+    // Codex never asks, so nobody approves.
+    w.a.guard.policy = "\"never\""
+    let quiet = windows(mut w,mut d,160,54)
+    assert has(quiet,"Never") && !has(quiet,"Who approves")
+}
+
+test "details name things quietly and keep gold for what is still to come" {
+    let p = Panel {}
+    detail_row(mut p,"Asks first","When needed",30,"approval")
+    detail_row(mut p,"  Next message","Never",30,"approval",.Gold)
+    let r = p.lines[0].visual
+    assert paint.width(paint.row_text(r)) == 30 && r.parts[0].fg == .Muted && r.parts[1].fg == .Text
+    assert p.lines[1].visual.parts[1].fg == .Gold
+    // Too narrow for one row, the value moves below its name.
+    detail_row(mut p,"Who approves","Codex",14,"approval")
+    assert p.lines.len() == 4 && p.lines[2].ink == .Muted && p.lines[3].continuation && p.lines[3].ink == .Text
+    for line in inspector_panel(live_composer(),Sides {},30).lines { assert line.ink != .Accent }
+}

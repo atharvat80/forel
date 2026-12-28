@@ -1,0 +1,70 @@
+namespace paint
+
+priv fn found(text: str) -> str {
+    let out: Vec<str> = []
+    for f in find_links(text) { out.push("${text[f.start..f.end]}>${describe(f.link)}") }
+    std.text.join(out," | ")
+}
+
+test "links stop where the sentence takes over" {
+    assert found("See https://example.com/a(b).") == "https://example.com/a(b)>https://example.com/a(b)"
+    assert found("(https://example.com/x), then") == "https://example.com/x>https://example.com/x"
+    assert found("“https://example.com/q?a=1&b=2”…") == "https://example.com/q?a=1&b=2>https://example.com/q?a=1&b=2"
+    assert found("https:// and http://") == ""
+    assert found("ftp://example.com/file.txt then src/a.ts") == "src/a.ts>src/a.ts"
+}
+
+test "paths keep a line and column in the usual forms" {
+    assert found("at src/client.ts:47:9 failed") == "src/client.ts:47:9>src/client.ts:47:9"
+    assert found("--> packages/ui/rows.blood:12") == "packages/ui/rows.blood:12>packages/ui/rows.blood:12"
+    assert found("Program.cs(12,3): error") == "Program.cs(12,3)>Program.cs:12:3"
+    assert found("docs/a.md#L4-L9 here") == "docs/a.md#L4-L9>docs/a.md:4"
+    assert found("Open main.py. Then ~/notes/todo.txt, ./run.sh") == "main.py>main.py | ~/notes/todo.txt>~/notes/todo.txt | ./run.sh>./run.sh"
+    assert found("v1.2.3 and 1/2, e.g. and/or etc. “src/ü.ts”，│src/b.ts│ → 3.14 ... ../ a//") == "and/or>and/or | src/ü.ts>src/ü.ts | src/b.ts>src/b.ts"
+}
+
+test "destinations refuse schemes the opener must never see" {
+    assert web("https://example.com") && web("HTTP://example.com") && web("mailto:a@b.c")
+    for url in ["javascript:alert(1)","file:///etc/passwd","ssh://host","x-apple:thing","https://a b","https://a\u{1b}]0;x","https://"] { assert !web(url) }
+    for dest in ["javascript:alert(1)","ssh://host","vscode://file/x","//host/x","#part","tel:+123","file://server/x","a\u{1b}b.txt"] { assert destination(dest).is_empty() }
+    assert describe(destination("src/a%20b.ts#L3")) == "src/a b.ts:3"
+    assert describe(destination("/tmp/x.py:12:4")) == "/tmp/x.py:12:4"
+    assert describe(destination("file:///tmp/x.py")) == "/tmp/x.py"
+    assert describe(destination("www.example.com")) == "https://www.example.com"
+    assert describe(destination("docs/guide.md#setup")) == "docs/guide.md"
+}
+
+test "a cut line keeps the whole target and its width" {
+    let r = linked_line("error in packages/workspace/layout.blood:210:5 today",24)
+    assert width(row_text(r)) <= 24
+    let link = for p in r.parts { if !p.link.is_empty() { break p.link.clone() } } else { "" }
+    assert describe(link) == "packages/workspace/layout.blood:210:5"
+}
+
+test "a link covers only its own cells and a dialog hides it" {
+    let s = Scene { cols:40,rows:4 }
+    let r = line("see https://a.example now")
+    autolink(mut r)
+    row(mut s,r,2,1,30,.Base)
+    assert s.link_at(5,1).is_empty() && s.link_at(6,1) == "https://a.example"
+    assert s.link_at(22,1) == "https://a.example" && s.link_at(23,1).is_empty() && s.link_at(6,2).is_empty()
+}
+
+test "web links reach the terminal and file links stay inside" {
+    let g = terminal.new_grid(30,2)
+    let s = Scene { cols:30,rows:2 }
+    let r = line("https://a.example src/a.ts")
+    autolink(mut r)
+    row(mut s,r,0,0,30,.Base)
+    draw(s,mut g)
+    assert (g.next_a.get(0) >> ui.tokens.CELL_FLAGS_SHIFT) != (g.next_a.get(17) >> ui.tokens.CELL_FLAGS_SHIFT)
+    assert (g.next_a.get(18) >> ui.tokens.CELL_FLAGS_SHIFT) == (g.next_a.get(17) >> ui.tokens.CELL_FLAGS_SHIFT)
+}
+
+test "an address in inline code keeps the color of code" {
+    let r = Row {}
+    r.add("curl https://a.example",.Blue,false,.Plain,"",.Chip)
+    autolink(mut r)
+    assert r.parts.len() == 2 && r.parts[1].link == "https://a.example"
+    for part in r.parts { assert part.fg == .Blue && part.on == .Chip }
+}

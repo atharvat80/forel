@@ -1,0 +1,57 @@
+namespace desk
+
+priv const LONG: str = "cat <<EOF\\n1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n13\\n14\\nEOF"
+
+// Everything above the composer has rows of its own, whatever the height.
+priv fn own_rows(rows: u64,approval: str,queue: bool,decoded: bool) -> bool {
+    let b = bench(80,rows)
+    b.w.a.attachments = ["/tmp/one.png","/tmp/two.png"]
+    b.w.diagrams.images.shown = true
+    if queue { for _ in 0..3 { b.w.a.queued.push(session.Queued { text:"later",kind:.Code,editable:"later" }) } }
+    if !approval.is_empty() { b.ask(RUN.replace("rm -rf build",approval)) }
+    let _ = b.draw()
+    // Asked for even where there is no room to show them.
+    assert b.w.diagrams.images.shots.len() == 2
+    if decoded { for shot in mut b.w.diagrams.images.shots { shot.id = 70; shot.w = 160; shot.h = 64 } }
+    let s = b.draw()
+    let focus = hit_of(s,.Focus)
+    let files = hit_of(s,.Files)
+    assert focus.h > 0 && files.y < focus.y && files.y > b.w.chat_top
+    for y in focus.y..focus.y+focus.h { assert s.at(focus.x+10,y).action != .Image }
+    assert s.at(files.x,files.y).action == .Files
+    let first = files.y
+    for h in s.hits {
+        if h.action != .Image { continue }
+        assert h.y > b.w.chat_top && h.y+h.h == files.y && h.h == THUMB
+        first = h.y
+    }
+    let tiles = 0u64
+    for r in s.runs {
+        if r.tile.id == 0 { continue }
+        assert r.y >= first && r.y < files.y
+        tiles += 1
+    }
+    if !approval.is_empty() {
+        assert b.w.dock_top == files.y+1
+        let choice = hit_of(s,.Decline)
+        assert choice.w > 0 && choice.y > files.y && choice.y < focus.y
+    }
+    if queue { assert has(s,"later") }
+    for r in s.runs { if r.text.contains("later") { assert r.y > b.w.chat_top && r.y < first } }
+    assert b.w.chat_height > 0
+    tiles > 0
+}
+
+test "thumbnails take only rows that nothing else needs" {
+    for rows in [18u64,23,24,30,40] {
+        for approval in ["","rm -rf build",LONG] {
+            for queue in [false,true] {
+                assert !own_rows(rows,approval,queue,false)
+                let drawn = own_rows(rows,approval,queue,true)
+                if rows < 24 { assert !drawn }
+                // A long command comes first, and then takes the room.
+                if rows == 24 && approval.is_empty() || rows == 40 && approval != LONG { assert drawn }
+            }
+        }
+    }
+}

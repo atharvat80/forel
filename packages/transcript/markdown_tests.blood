@@ -1,0 +1,256 @@
+namespace transcript
+
+test "streaming incomplete fences and GFM tables render in cell widths" {
+    let rows: Vec<paint.Row> = []
+    markdown(mut rows,"# Title\n\n- [x] task\n\n```ts\nconst item = '界'",22)
+    assert paint.row_text(rows[0]) == "Title"
+    assert paint.row_text(rows[2]).contains("✓")
+    assert rows[rows.len()-1].parts.len() > 2
+    rows.clear()
+    markdown(mut rows,"| File | Result |\n|---|---|\n| a | ok |",30)
+    // The header, the line under it and one row.
+    assert rows.len() == 3
+    assert paint.row_text(rows[2]).contains("ok")
+    for r in rows { assert paint.width(paint.row_text(r)) <= 30 }
+    rows.clear()
+    markdown(mut rows,"| Case | Before | After |\n|---|---|---|\n| Wake | 2 duplicates | Clean |",30)
+    // It fits, so nothing wraps.
+    assert rows.len() == 3 && paint.row_text(rows[2]).contains("2 duplicates")
+    for r in rows { assert paint.width(paint.row_text(r)) <= 30 }
+}
+
+test "Mermaid is cached only after the fence closes" {
+    let book = Diagrams {}
+    let out: Vec<paint.Row> = []
+    let sample = "\x60\x60\x60mermaid\nflowchart LR\nA[Read] --> B[Write]\n"
+    document(mut out,sample,66,1,mut book)
+    assert book.charts.is_empty()
+    out.clear()
+    document(mut out,"${sample}\x60\x60\x60",66,1,mut book)
+    assert book.charts.len() == 1
+    assert out[0].action == .Diagram
+    assert std.text.join(book.charts[0].preview,"\n").contains("Write")
+    assert std.text.join(book.charts[0].preview,"\n").contains("▶")
+    document(mut out,"${sample}\x60\x60\x60",66,1,mut book)
+    assert book.charts.len() == 1
+}
+
+test "reading density spaces blocks, wraps list text and keeps table rows contiguous" {
+    let rows: Vec<paint.Row> = []
+    let book = Diagrams {}
+    let source = "Hello world\n\n- first item needs to wrap here\n- second\n\n|A|B|\n|---|---|\n|1|2|"
+    document(mut rows,source,20,1,mut book)
+    assert rows[1].spacer
+    assert rows[3].indent == rows[2].indent+2 && rows[3].wrapped
+    assert paint.row_text(rows[4]).starts_with(paint.BULLET)
+    assert rows[5].spacer && rows.len() == 9
+    rows.clear()
+    document(mut rows,source,20,0,mut book)
+    assert rows.len() == 7
+    rows.clear()
+    document(mut rows,"A long example with many wrapped words",16,1,mut book)
+    assert rows.len() == 3
+    for row in rows { assert !row.spacer }
+}
+
+test "Mermaid source fallback, bounds, directions and subgraphs" {
+    for sample in ["sequenceDiagram\nA->>B: hi","graph TD\nA -->","other"] {
+        let rows: Vec<paint.Row> = []
+        markdown(mut rows,"```mermaid\n$sample\n```",50)
+        assert paint.row_text(rows[0]).contains("mermaid")
+        assert rows[0].action == .None
+    }
+    for header in ["TD","BT","LR","RL"] {
+        let rows: Vec<paint.Row> = []
+        let book = Diagrams {}
+        document(mut rows,"~~~mermaid\ngraph $header\nsubgraph test\nA[One] --> B[Two]\nend\nB -->|ok| C[Three]\n~~~",92,1,mut book)
+        assert rows[0].action == .Diagram
+        let text = std.text.join(book.charts[0].preview,"\n")
+        assert text.contains("test") && text.contains("Three") && text.contains("ok")
+    }
+}
+
+test "parent ordered list counter survives nested ordered and bullet lists" {
+    let rows: Vec<paint.Row> = []
+    markdown(mut rows,"4. parent\n   1. one\n   2. two\n5. next\n   - nested\n6. last",40)
+    assert paint.row_text(rows[0]) == "4. parent"
+    assert paint.row_text(rows[3]) == "5. next"
+    assert paint.row_text(rows[5]) == "6. last"
+}
+
+test "identical diagrams reuse geometry and keep separate display choices" {
+    let rows: Vec<paint.Row> = []
+    let book = Diagrams {}
+    let sample = "~~~mermaid\ngraph TD\nA --> B\n~~~"
+    document(mut rows,"$sample\n\n$sample",72,0,mut book)
+    assert book.charts.len() == 1 && book.views.len() == 2
+    book.views[0].raw = true
+    rows.clear()
+    document(mut rows,"$sample\n\n$sample",72,0,mut book)
+    assert rows[0].source && !book.views[1].raw && book.views.len() == 2
+}
+
+priv fn laid(text: str,w: u64) -> Vec<paint.Row> {
+    let rows: Vec<paint.Row> = []
+    markdown(mut rows,text,w)
+    rows
+}
+priv fn shown(text: str,w: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in laid(text,w) { out.push("${paint.repeat(" ",r.indent)}${paint.row_text(r)}") }
+    out
+}
+priv fn piece(rows: Vec<paint.Row>,text: str) -> paint.Piece {
+    for r in rows { for part in r.parts { if part.text.contains(text) { return part.clone() } } }
+    assert text == ""
+    paint.Piece { text:"",fg:.Text }
+}
+
+test "a table lines up under a colored header and a line of its own width" {
+    let sample = "| Suite | Tests | State |\n|:---|---:|:---:|\n| reconnect | 3 | ok |\n| 日本語 | 128 | failed |"
+    let rows = laid(sample,60)
+    assert shown(sample,60) == [
+        "Suite       Tests   State",
+        "──────────────────────────",
+        "reconnect       3     ok",
+        "日本語        128   failed"]
+    assert rows[0].parts[0].fg == .Heading && rows[0].parts[0].bold
+    assert rows[1].parts[0].fg == .Edge && rows[1].spacer
+    // The line has the source of its table, but nothing of its own to copy.
+    assert rows[1].end == rows[0].end && rows[1].end > 0
+    assert piece(rows,"reconnect").fg == .Text
+}
+
+test "tall table rows are set apart and keep their alignment" {
+    let sample = "| Id | Notes | Result |\n|---|---:|:---:|\n| 1 | resumes after the last event of a stream | ok |\n| 2 | short | 🎉 |"
+    let rows = laid(sample,32)
+    let lines = 0u64
+    for r in rows { if r.spacer { lines += 1 } }
+    assert lines == 2 && rows[rows.len()-2].spacer
+    // Right-aligned lines of one cell all end in the same column.
+    let ends: Vec<u64> = []
+    for r in rows {
+        if r.spacer { continue }
+        let cols = 0u64
+        for part in r.parts { cols += paint.width(part.text); if part.text.contains("stream") || part.text.contains("resumes") || part.text.contains("short") { ends.push(cols) } }
+    }
+    assert ends.len() >= 3
+    for n in ends { assert n == ends[0] }
+    // Rows of one line need nothing between them, whatever the header does.
+    let flat = 0u64
+    for r in laid("| A long header | B |\n|---|---|\n| one | two |\n| three | four |",40) { if r.spacer { flat += 1 } }
+    assert flat == 1
+}
+
+test "a table too narrow for columns names each cell" {
+    let sample = "| Option | Default | Meaning |\n|---|---|---|\n| `retries` | 3 | How often a **dropped** connection opens again |\n| cursor | | Where |"
+    assert shown(sample,22) == [
+        "Option: retries",
+        "Default: 3",
+        "Meaning: How often a",
+        "  dropped connection",
+        "  opens again",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        "Option: cursor",
+        "Default:",
+        "Meaning: Where"]
+    let rows = laid(sample,22)
+    assert piece(rows,"Option").fg == .Heading && piece(rows,"retries").on == .Chip && piece(rows,"dropped").bold
+    assert rows[3].wrapped && rows[5].spacer
+    // A few short columns still fit side by side in the same width.
+    assert shown("|A|B|C|D|\n|-|-|-|-|\n|1|2|3|4|",12)[2] == "1  2  3  4"
+}
+
+test "tables hold their shape while they arrive and at every width" {
+    let sample = "| Name | 日本語の列 | Path | N |\n|:--|:-:|--:|---|\n| a | 日本語のとても長い説明がここに入ります | packages/transcript/markdown_tests.blood | 1 | extra | more |\n| 🎉 **b** | x \\| y |\n| | | | |\n| c"
+    for w in [8u64,9,13,20,27,40,61,90,140] {
+        let at = 0u64
+        while at < sample.len() {
+            at = std.text.next_grapheme(sample,at)
+            for r in laid(sample[0..at].clone(),w) { assert r.indent+paint.width(paint.row_text(r)) <= w }
+        }
+    }
+    let text = shown(sample,140)
+    assert text.len() == 6 && !text[2].contains("extra") && text[3].contains("x | y") && text[5] == "c"
+    assert shown("| A | B |\n|---|---|",40) == ["A   B","─────"]
+    assert shown("| First name | Second name |\n|---|---|",12) == ["First name ·","  Second","  name"]
+}
+
+test "heading levels, markers and code differ in more than their words" {
+    let rows = laid("# One [link](https://a.b) `code`\n\n## Two\n\n### Three\n\n#### Four *five*",60)
+    let one = piece(rows,"One")
+    let two = piece(rows,"Two")
+    let three = piece(rows,"Three")
+    let four = piece(rows,"Four")
+    assert one.fg == .Heading && one.bold && one.decoration == .Underline
+    assert two.fg == .Heading && two.bold && two.decoration == .Plain
+    assert three.fg == .Bright && three.bold && four.fg == .Text && four.decoration == .Italic
+    assert piece(rows,"link").fg == .Accent && !piece(rows,"link").link.is_empty()
+    assert piece(rows,"code").on == .Chip
+    let items = laid("- a\n- [x] b\n- [ ] c\n\n1. d",40)
+    assert piece(items,paint.BULLET).fg == .Muted && piece(items,paint.DONE).fg == .Green && piece(items,"□").fg == .Muted && piece(items,"1.").fg == .Muted
+}
+
+test "inline code keeps its surface when it wraps and adds nothing to the text" {
+    let rows = laid("Run `make build test check lint` now, see `src/a.ts`",16)
+    let code = ""
+    for r in rows { for part in r.parts { if part.on == .Chip { assert part.fg == .Blue; code.push(part.text) } } }
+    assert code == "make buildtest check lintsrc/a.ts"
+    assert paint.row_text(laid("Use `x` here",40)[0]) == "Use x here"
+}
+
+test "numbers and constants differ from types" {
+    assert tone(.Number) == .Number && tone(.Constant) == .Number && tone(.Type) == .Blue
+}
+
+priv fn verb_of(e: session.Entry) -> paint.Ink {
+    let rows: Vec<paint.Row> = []
+    tool(mut rows,e,0,80,true,0,"")
+    rows[0].parts[0].fg
+}
+
+test "a verb has the color of its kind of work and never of its result" {
+    let command = session.Entry { role:.Tool,kind:.CommandExecution,title:"make",status:.Completed }
+    let read = command.clone()
+    read.actions = [session.Action { kind:"read",text:"a.ts" }]
+    let edit = session.Entry { role:.Tool,kind:.FileChange,status:.Completed,text:"--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b" }
+    assert verb_of(command) == .Runs && verb_of(read) == .Reads && verb_of(edit) == .Edits
+    command.status = .Failed
+    assert verb_of(command) == .Runs
+    command.status = .Declined
+    assert verb_of(command) == .Muted
+    edit.status = .Failed
+    assert verb_of(edit) == .Muted
+    command.shell = true
+    assert verb_of(command) == .Bright
+    let r = paint.Row {}
+    sentence(mut r,Tally { thought:8000,reads:["a","b"],commands:1,calls:1 })
+    assert paint.row_text(r) == "Thought for 8s, explored 2 files, ran 1 command, called 1 tool"
+    for (verb,want) in [("Thought",paint.Ink.Muted),("explored",.Reads),("ran",.Runs),("called",.Muted),(" 1 command",.Muted)] { assert piece([r.clone()],verb).fg == want }
+}
+
+test "a bounded preview stops within a fence, table or wrapped paragraph" {
+    let fence = "```ts\n${paint.repeat("const x = 1\n",100)}```"
+    let table_text = "| a | b |\n|---|---|\n${paint.repeat("| first | second |\n",100)}"
+    for text in [fence,table_text,paint.repeat("long words ",100)] {
+        let short: Vec<paint.Row> = []
+        let full: Vec<paint.Row> = []
+        let book = Diagrams {}
+        document(mut short,text,40,1,mut book,7)
+        document(mut full,text,40,1,mut book)
+        assert short.len() == 7 && full.len() > 7
+        for i in 0..short.len() { assert paint.row_text(short[i]) == paint.row_text(full[i]) }
+    }
+}
+
+test "folded edits have the same counts and verbs without building hunk rows" {
+    let e = session.Entry { role:.Tool,kind:.FileChange }
+    session.set_edit(mut e,"diff --git a/one b/two\n--- a/one\n+++ b/two\n@@ -1 +1 @@\n-old\n+new\n")
+    assert e.changes.len() == 1 && group_end([e.clone()],0,true) is .None
+    let short = edit_headers(e)
+    let full = parse_patch(e.text)
+    assert short[0].lines.is_empty() && full[0].lines.len() == 2
+    assert short[0].path == full[0].path && short[0].verb == "Renamed" && short[0].added == 1 && short[0].removed == 1
+    session.set_edit(mut e,"")
+    assert e.changes.is_empty()
+}

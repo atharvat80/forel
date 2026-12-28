@@ -1,0 +1,13 @@
+# The oldest Python these scripts run on is the one macOS ships.
+target-version = "py39"
+line-length = 120
+src = ["tests", "tools"]
+cache-dir = ".build/ruff"
+
+[lint]
+# Mistakes, likely bugs, import order, swallowed exceptions and unchecked commands.
+select = ["E", "W", "F", "I", "B", "BLE", "PLW1510"]
+ignore = [
+    "E501",  # The formatter wraps code. What is left is long text.
+    "E731",  # Short named lambdas are fine in fixtures.
+]

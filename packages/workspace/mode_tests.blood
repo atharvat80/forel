@@ -1,0 +1,79 @@
+namespace desk
+
+priv fn mode_hit(s: paint.Scene) -> paint.Hit { for h in s.hits { if h.action == .Mode { return h.clone() } } else { paint.Hit {} } }
+
+test "shift tab switches modes and keeps the draft, with or without suggestions" {
+    let w = live_composer()
+    w.prompt.set_text("keep this")
+    press(mut w,terminal.KEY_TAB,terminal.MOD_SHIFT)
+    assert w.a.planning && w.a.book.planning && w.prompt.text() == "keep this" && w.a.outbox.is_empty()
+    press(mut w,terminal.KEY_TAB,terminal.MOD_SHIFT)
+    assert !w.a.planning && w.prompt.text() == "keep this"
+    w.prompt.clear()
+    press(mut w,'/')
+    assert w.inline_menu != .None
+    press(mut w,terminal.KEY_TAB,terminal.MOD_SHIFT)
+    assert w.a.planning && w.prompt.text() == "/"
+}
+
+test "a running turn keeps its mode while the next message takes the new one" {
+    for planning in [true,false] {
+        let w = live_composer()
+        w.a.planning = planning
+        w.a.kind = if planning { .Plan } else { .Code }
+        w.a.busy = true
+        w.a.turn_id = "one"
+        assert !has(frame(mut w,100,24)," next")
+        w.prompt.set_text("later")
+        press(mut w,terminal.KEY_TAB,terminal.MOD_SHIFT)
+        assert w.a.planning != planning && (w.a.kind == .Plan) == planning
+        assert has(frame(mut w,100,24),if planning { "Code next" } else { "Plan next" })
+        press(mut w,terminal.KEY_TAB)
+        assert w.a.queued.len() == 1 && (w.a.queued[0].kind == .Plan) != planning
+        press(mut w,terminal.KEY_TAB,terminal.MOD_SHIFT)
+        assert w.a.planning == planning && !has(frame(mut w,100,24)," next")
+    }
+}
+
+test "menus and side chats never change the mode" {
+    let w = live_composer()
+    execute(mut w,"settings")
+    press(mut w,terminal.KEY_TAB,terminal.MOD_SHIFT)
+    assert w.menu == SETTINGS_MENU && !w.a.planning
+    let side = live_composer()
+    side.a.side.serial = 1
+    press(mut side,terminal.KEY_TAB,terminal.MOD_SHIFT)
+    assert !side.a.planning && side.a.hint.contains("main conversation")
+    assert mode_hit(frame(mut side,100,24)).action == .None
+}
+
+test "the mode is always visible, clickable and colored" {
+    let w = fixture()
+    for cols in [36u64,64,80,160] {
+        for planning in [false,true] {
+            w.a.planning = planning
+            w.prefs.set(.Status,"Full")
+            let s = frame(mut w,cols,24)
+            let h = mode_hit(s)
+            assert h.x == 2 && h.y == 23 && has(s,if planning { "Plan" } else { "Code" })
+            assert has(s,"Shift-Tab mode") == (cols >= 80)
+            mouse(mut w,s,terminal.MOUSE_PRESS,0,h.x,h.y)
+            assert w.a.planning != planning
+        }
+    }
+    w.a.planning = true
+    w.prefs.set(.Status,"Hidden")
+    for name in ["Monokai","Auto","Midnight","Umber","Rose","Harbor","Blood","Paper","Linen"] {
+        let t = paint.Theme { name:name.clone() }
+        assert t.rgb(.Plan) == t.rgb(if name == "Monokai" || name == "Rose" || name == "Linen" { .Blue } else { .Mauve }) && t.rgb(.Plan) != t.rgb(.Accent)
+        w.prefs.set(.Theme,name)
+        let s = frame(mut w,80,24)
+        assert mode_hit(s).y == 0 && has(s,"Plan mode ${paint.CLEAR}")
+        let marked = for r in s.runs { if r.text == paint.FOCUS && r.fg == .Plan { break true } } else { false }
+        assert marked
+    }
+    w.prefs.set(.Status,"Full")
+    w.a.model = "a-very-long-model-name-for-this-row"
+    let s = frame(mut w,80,24)
+    assert !has(s,"Shift-Tab") && has(s,"Plan")
+}

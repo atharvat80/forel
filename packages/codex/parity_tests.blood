@@ -1,0 +1,506 @@
+namespace engine
+
+priv fn live() -> session.App { session.App { ready:true,thread_id:"t",model:"m",provider:"p",now_ms:1000000 } }
+
+priv fn item_event(method: str,turn: str,item: str) -> str {
+    "{\"method\":\"$method\",\"params\":{\"threadId\":\"t\",\"turnId\":\"$turn\",\"item\":$item}}"
+}
+priv const SHELL_ITEM: str = "\"type\":\"commandExecution\",\"id\":\"s1\",\"source\":\"userShell\",\"command\":\"/bin/zsh -lc 'git status'\",\"commandActions\":[{\"type\":\"read\",\"name\":\"x\",\"path\":\"x\",\"command\":\"git status\"}]"
+
+test "a shell command is a turn of its own and keeps its exact text" {
+    let a = live()
+    shell(mut a,"git status")
+    assert a.outbox.len() == 1 && a.outbox[0].contains("thread/shellCommand") && a.outbox[0].contains("\"command\":\"git status\"")
+    assert a.busy && a.shell
+    // A second one, and steering, must wait.
+    shell(mut a,"ls")
+    assert a.outbox.len() == 1
+    receive(mut a,"{\"id\":3,\"result\":{}}")
+    receive(mut a,"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\",\"status\":\"inProgress\"}}}")
+    assert a.turn_id == "u" && steering_issue(a,.Code) == "Shell command"
+    receive(mut a,item_event("item/started","u","{$SHELL_ITEM,\"status\":\"inProgress\"}"))
+    receive(mut a,"{\"method\":\"item/commandExecution/outputDelta\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"s1\",\"delta\":\"clean\"}}")
+    assert a.entries.len() == 1 && a.entries[0].shell && a.entries[0].running && a.entries[0].text == "clean"
+    assert a.entries[0].original == "git status" && a.entries[0].actions.is_empty()
+    receive(mut a,item_event("item/completed","u","{$SHELL_ITEM,\"status\":\"completed\",\"aggregatedOutput\":\"clean\\n\"}"))
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\",\"status\":\"completed\"}}}")
+    assert !a.busy && !a.shell && !a.entries[0].running && a.entries[0].status == .Completed
+}
+
+test "a shell command can outlive the turn it joined" {
+    let a = live()
+    begin_turn(mut a,"work",.Code)
+    receive(mut a,"{\"id\":3,\"result\":{\"turn\":{\"id\":\"u\"}}}")
+    assert a.entries[0].turn == "u"
+    shell(mut a,"sleep 9")
+    assert a.busy && !a.shell && a.outbox.len() == 2
+    receive(mut a,item_event("item/started","u","{$SHELL_ITEM,\"status\":\"inProgress\"}"))
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\",\"status\":\"completed\"}}}")
+    assert !a.busy && a.entries[1].running
+    receive(mut a,item_event("item/completed","u","{$SHELL_ITEM,\"status\":\"failed\",\"aggregatedOutput\":\"no\"}"))
+    assert !a.entries[1].running && a.entries[1].status == .Failed && a.entries[1].text == "no"
+}
+
+test "a refused shell command ends its turn and stays visible" {
+    let a = live()
+    shell(mut a,"make")
+    receive(mut a,"{\"id\":3,\"error\":{\"code\":-1,\"message\":\"No shell\"}}")
+    assert !a.busy && !a.shell && a.shells.is_empty()
+    assert a.entries[0].original == "make" && a.entries[0].status == .Failed && a.entries[0].text == "No shell"
+}
+
+test "shell commands never start where they could not run or be seen" {
+    let a = live()
+    a.side.serial = 1
+    shell(mut a,"ls")
+    a.side.serial = 0
+    a.reviewing = true
+    shell(mut a,"ls")
+    a.reviewing = false
+    a.offline = true
+    shell(mut a,"ls")
+    a.offline = false
+    shell(mut a,"  ")
+    assert a.outbox.is_empty() && !a.busy
+}
+
+priv fn spoken() -> session.App {
+    let a = live()
+    a.last_turn = "three"
+    for (turn,text) in [("one","First"),("two","Second"),("three","Third")] {
+        a.entries.push(session.Entry { role:.User,turn:turn.clone(),text:text.clone() })
+        a.entries.push(session.Entry { role:.Plan,turn:turn.clone(),key:"plan/$turn/p",text:"Reply",status:.Completed })
+        a.book.comments.push(session.Comment { key:"plan/$turn/p" })
+    }
+    a
+}
+
+priv fn newest(mut a: session.App,turn: str) { receive(mut a,"{\"id\":${a.sequence},\"result\":{\"data\":[{\"id\":\"$turn\",\"items\":[]}]}}") }
+priv fn noted(a: session.App,text: str) -> bool { for e in a.entries { if e.role == .Notice && e.text.contains(text) { return true } }; false }
+
+test "rewind changes the conversation only after Codex confirms" {
+    let a = spoken()
+    rewind(mut a,"two","Second")
+    assert a.outbox.len() == 1 && a.outbox[0].contains("thread/turns/list") && !a.ready
+    newest(mut a,"three")
+    assert a.outbox[1].contains("thread/revert") && a.outbox[1].contains("\"beforeTurnId\":\"two\"")
+    assert a.entries.len() == 6 && !a.ready
+    receive(mut a,"{\"id\":${a.sequence},\"error\":{\"code\":-32600,\"message\":\"Not paginated\"}}")
+    assert a.ready && !a.rewound && a.entries.len() == 7 && a.restore is .None && noted(a,"Not paginated")
+    a.entries.truncate(6)
+    rewind(mut a,"two","Second")
+    newest(mut a,"three")
+    receive(mut a,"{\"id\":${a.sequence},\"result\":{\"thread\":{\"id\":\"t\",\"turns\":[]}}}")
+    assert a.ready && a.rewound && a.entries.len() == 2 && a.entries[0].text == "First" && a.last_turn == "one"
+    assert a.book.comments.len() == 1 && a.book.comments[0].key == "plan/one/p" && a.dirty
+    if a.restore is .Some(draft) { assert draft.text == "Second" && draft.kind == .Code } else { assert false }
+    // The announcement of this same rewind changes nothing.
+    let sent = a.outbox.len()
+    receive(mut a,"{\"method\":\"thread/reverted\",\"params\":{\"threadId\":\"t\"}}")
+    assert a.ready && a.outbox.len() == sent
+    // A second one comes from somewhere else.
+    receive(mut a,"{\"method\":\"thread/reverted\",\"params\":{\"threadId\":\"t\"}}")
+    assert !a.ready && a.outbox[sent].contains("thread/resume")
+}
+
+const LATER: str = "{\"id\":\"four\",\"status\":\"completed\",\"items\":[{\"type\":\"userMessage\",\"id\":\"x\",\"content\":[{\"type\":\"text\",\"text\":\"Fourth\"}]}]}"
+priv fn read_again(mut a: session.App,turns: str) { receive(mut a,"{\"id\":${a.sequence},\"result\":{\"cwd\":\"/w\",\"model\":\"m\",\"modelProvider\":\"p\",\"thread\":{\"id\":\"t\",\"turns\":[$turns]}}}") }
+priv fn kept_turn(name: str) -> str { LATER.replace("four",name).replace("Fourth","Kept $name") }
+
+test "a rewind stops when the conversation moved on elsewhere" {
+    let a = spoken()
+    rewind(mut a,"two","Second")
+    newest(mut a,"four")
+    assert !a.ready && a.outbox.len() == 2 && a.outbox[1].contains("thread/resume")
+    read_again(mut a,"${kept_turn("one")},${kept_turn("two")},${kept_turn("three")},$LATER")
+    assert a.ready && a.restore is .None && a.last_turn == "four" && noted(a,"changed in another window")
+    // Comments that were never written to disk survive the reload.
+    assert a.book.comments.len() == 3 && a.dirty
+}
+
+test "an unclear answer to a rewind blocks sending until the history is read again" {
+    for removed in [true,false] {
+        let a = spoken()
+        a.queued.push(session.Queued { text:"later",kind:.Code })
+        rewind(mut a,"two","Second",["/a.png"])
+        newest(mut a,"three")
+        receive(mut a,"{\"id\":${a.sequence},\"error\":{\"code\":-32603,\"message\":\"reload failed\"}}")
+        assert !a.ready && a.restore is .None && a.outbox[2].contains("thread/resume")
+        read_again(mut a,if removed { kept_turn("one") } else { "${kept_turn("one")},${kept_turn("two")},${kept_turn("three")}" })
+        assert a.ready && a.queue_paused
+        if removed {
+            if a.restore is .Some(draft) { assert draft.text == "Second" && draft.images.len() == 1 } else { assert false }
+            assert a.last_turn == "one" && a.book.comments.len() == 1
+        } else { assert a.restore is .None && a.last_turn == "three" && a.book.comments.len() == 3 && noted(a,"Nothing was removed") }
+    }
+    let a = spoken()
+    rewind(mut a,"two","Second")
+    newest(mut a,"three")
+    receive(mut a,"{\"id\":${a.sequence},\"error\":{\"code\":-32603,\"message\":\"reload failed\"}}")
+    receive(mut a,"{\"id\":${a.sequence},\"error\":{\"code\":-32603,\"message\":\"gone\"}}")
+    assert a.offline && !a.ready && a.restore is .Some(_) && noted(a,"forel resume t")
+}
+
+test "rewind never interrupts running work" {
+    let a = spoken()
+    a.busy = true
+    rewind(mut a,"two","Second")
+    assert a.outbox.is_empty() && a.ready
+}
+
+test "reasoning follows the levels the model lists and stops at its limits" {
+    let a = live()
+    a.effort = "medium"
+    step_effort(mut a,true)
+    assert a.outbox.len() == 1 && a.outbox[0].contains("model/list") && a.effort == "medium"
+    // Holding the key does not send the request again.
+    step_effort(mut a,true)
+    assert a.outbox.len() == 1
+    receive(mut a,"{\"id\":3,\"result\":{\"data\":[{\"model\":\"other\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"none\"}]},{\"model\":\"m\",\"defaultReasoningEffort\":\"low\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"medium\"},{\"reasoningEffort\":\"max\"}]}]}}")
+    assert a.effort == "max"
+    step_effort(mut a,true)
+    assert a.effort == "max" && a.hint.contains("highest")
+    step_effort(mut a,false)
+    step_effort(mut a,false)
+    step_effort(mut a,false)
+    assert a.effort == "low" && a.hint.contains("lowest") && a.outbox.len() == 1
+}
+
+test "status shows plan limits and explains when there are none" {
+    let a = live()
+    request(mut a,"account/read")
+    receive(mut a,"{\"id\":3,\"result\":{\"account\":{\"type\":\"chatgpt\",\"planType\":\"pro\"}}}")
+    assert a.outbox[1].contains("account/rateLimits/read") && a.entries.is_empty()
+    receive(mut a,"{\"id\":4,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":42,\"windowDurationMins\":300,\"resetsAt\":8200},\"secondary\":{\"usedPercent\":81,\"windowDurationMins\":10080,\"resetsAt\":260200},\"credits\":{\"hasCredits\":true,\"unlimited\":false,\"balance\":\"12.5\"}}}}")
+    let text = a.entries[0].text
+    assert text.contains("chatgpt  pro") && text.contains("Thread t")
+    assert text.contains("5h limit   42% used, resets in 2h 00m")
+    assert text.contains("Weekly limit   81% used, resets in 3d 0h") && text.contains("Credits   12.5")
+    request(mut a,"account/read")
+    receive(mut a,"{\"id\":5,\"result\":{\"account\":{\"type\":\"chatgpt\"}}}")
+    receive(mut a,"{\"id\":6,\"error\":{\"code\":-1,\"message\":\"Offline\"}}")
+    assert a.entries[1].text.contains("Usage limits unavailable. Offline") && a.entries[1].text.contains("Thread t")
+    // An API key has no plan limits, so nothing more is asked.
+    request(mut a,"account/read")
+    receive(mut a,"{\"id\":7,\"result\":{\"account\":{\"type\":\"apiKey\"}}}")
+    assert a.outbox.len() == 5 && a.entries.len() == 3
+}
+
+priv fn turn_event(method: str,turn: str,status: str) -> str {
+    "{\"method\":\"$method\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"$turn\",\"status\":\"$status\"}}}"
+}
+priv const ASK_COMMAND: str = "{\"id\":9,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"g\",\"itemId\":\"c\",\"command\":\"make\"}}"
+
+test "a turn Codex starts is shown, asks for approval and can be steered" {
+    let a = live()
+    a.entries.push(session.Entry { role:.User,turn:"u",text:"Hi" })
+    receive(mut a,turn_event("turn/started","g","inProgress"))
+    assert a.busy && a.turn_id == "g" && a.turn_start == 1 && session.turn_started(a) == 1000000
+    receive(mut a,"{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"t\",\"turnId\":\"g\",\"itemId\":\"m\",\"delta\":\"On it\"}}")
+    assert a.entries.len() == 2 && a.entries[1].text == "On it" && a.entries[1].turn == "g"
+    receive(mut a,ASK_COMMAND)
+    assert a.requests.len() == 1 && a.outbox.is_empty()
+    assert steering_issue(a,.Code).is_empty()
+    receive(mut a,turn_event("turn/completed","g","completed"))
+    assert !a.busy && a.turn_ms == 0
+    // The next continuation is a turn of its own. Another thread's is not ours.
+    receive(mut a,turn_event("turn/started","h","inProgress"))
+    assert a.busy && a.turn_id == "h" && a.turn_start == 2
+    receive(mut a,turn_event("turn/completed","h","completed"))
+    receive(mut a,"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"other\",\"turn\":{\"id\":\"x\",\"status\":\"inProgress\"}}}")
+    assert !a.busy
+}
+
+test "stopping a goal turn pauses the goal before interrupting" {
+    let a = live()
+    a.info.goal_state = "active"
+    receive(mut a,turn_event("turn/started","g","inProgress"))
+    send_interrupt(mut a)
+    assert a.outbox.len() == 2 && a.outbox[0].contains("thread/goal/set") && a.outbox[0].contains("\"status\":\"paused\"")
+    assert a.outbox[1].contains("turn/interrupt") && a.outbox[1].contains("\"turnId\":\"g\"")
+    receive(mut a,"{\"id\":3,\"result\":{\"goal\":{\"objective\":\"Ship\",\"status\":\"paused\"}}}")
+    assert a.hint.contains("Goal paused") && a.info.goal_state == "paused"
+    // Without an active goal only the turn is interrupted.
+    let b = live()
+    b.info.goal_state = "paused"
+    receive(mut b,turn_event("turn/started","g","inProgress"))
+    send_interrupt(mut b)
+    assert b.outbox.len() == 1 && b.outbox[0].contains("turn/interrupt")
+}
+
+test "compaction is a working turn that takes no messages" {
+    let a = live()
+    compact(mut a)
+    assert a.outbox.len() == 1 && a.outbox[0].contains("thread/compact/start") && a.busy
+    assert session.doing(a) == "Compacting context"
+    receive(mut a,"{\"id\":3,\"result\":{}}")
+    receive(mut a,turn_event("turn/started","c","inProgress"))
+    assert a.turn_id == "c" && steering_issue(a,.Code) == "Compacting" && !shell_issue(a).is_empty()
+    receive(mut a,item_event("item/started","c","{\"type\":\"contextCompaction\",\"id\":\"k\"}"))
+    a.now_ms += 4000
+    receive(mut a,item_event("item/completed","c","{\"type\":\"contextCompaction\",\"id\":\"k\"}"))
+    receive(mut a,turn_event("turn/completed","c","completed"))
+    assert !a.busy && !a.compacting && a.entries.len() == 1 && a.entries[0].text == "Context compacted in 4s"
+    compact(mut a)
+    receive(mut a,"{\"id\":4,\"error\":{\"code\":-1,\"message\":\"No context\"}}")
+    assert !a.busy && a.entries[1].text == "No context"
+}
+
+test "compaction inside a turn leaves it open to messages" {
+    let a = live()
+    begin_turn(mut a,"work",.Code)
+    receive(mut a,"{\"id\":3,\"result\":{\"turn\":{\"id\":\"u\"}}}")
+    receive(mut a,item_event("item/started","u","{\"type\":\"contextCompaction\",\"id\":\"k\"}"))
+    assert session.doing(a) == "Compacting context" && steering_issue(a,.Code).is_empty()
+    receive(mut a,item_event("item/completed","u","{\"type\":\"contextCompaction\",\"id\":\"k\"}"))
+    assert session.doing(a) == "Working" && a.entries.len() == 2
+}
+
+test "a thread that is still running resumes as running" {
+    let a = live()
+    let turns = "[{\"id\":\"g\",\"status\":\"inProgress\",\"startedAt\":900,\"items\":[{\"type\":\"contextCompaction\",\"id\":\"k\"},{\"type\":\"userMessage\",\"id\":\"q\",\"content\":[{\"type\":\"text\",\"text\":\"Go\"}]}]}]"
+    let running = std.json.Value.parse("{\"thread\":{\"id\":\"t\",\"status\":{\"type\":\"active\"},\"turns\":$turns}}") ?? .Null
+    load_thread(mut a,running)
+    assert a.busy && a.turn_id == "g" && a.turn_start == 1 && session.turn_started(a) == 900000
+    assert a.entries.len() == 2 && a.entries[1].role == .User && !a.entries[1].steered
+    receive(mut a,turn_event("turn/completed","g","completed"))
+    assert !a.busy
+    let idle = std.json.Value.parse("{\"thread\":{\"id\":\"t\",\"status\":{\"type\":\"idle\"},\"turns\":$turns}}") ?? .Null
+    load_thread(mut a,idle)
+    assert !a.busy
+}
+
+test "declining ends the turn only when Codex offers no way to continue" {
+    let a = live()
+    begin_turn(mut a,"work",.Code)
+    receive(mut a,"{\"id\":3,\"result\":{\"turn\":{\"id\":\"g\"}}}")
+    a.outbox.clear()
+    a.info.goal_state = "active"
+    let ask = ASK_COMMAND.replace("\"command\":\"make\"","\"command\":\"make\",\"availableDecisions\":[\"accept\",\"cancel\"]")
+    receive(mut a,ask)
+    assert stops(a.requests[0])
+    decide(mut a,"decline")
+    // An active goal would otherwise start another turn.
+    assert a.outbox.len() == 2 && a.outbox[0].contains("\"status\":\"paused\"") && a.outbox[1].contains("{\"decision\":\"cancel\"}")
+    assert a.queue_paused
+    let both = ASK_COMMAND.replace("\"command\":\"make\"","\"command\":\"make\",\"availableDecisions\":[\"accept\",\"decline\",\"cancel\"]")
+    receive(mut a,both)
+    assert !stops(a.requests[0])
+    decide(mut a,"decline")
+    assert a.outbox.len() == 3 && a.outbox[2].contains("{\"decision\":\"decline\"}")
+}
+
+test "a retry is a passing state and a failure is shown once" {
+    let a = live()
+    begin_turn(mut a,"work",.Code)
+    receive(mut a,"{\"id\":3,\"result\":{\"turn\":{\"id\":\"u\"}}}")
+    let failed = "{\"method\":\"error\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"willRetry\":RETRY,\"error\":{\"message\":\"TEXT\"}}}"
+    receive(mut a,failed.replace("RETRY","true").replace("TEXT","Reconnecting... 1/5"))
+    assert a.entries.len() == 1 && session.doing(a) == "Reconnecting... 1/5"
+    receive(mut a,"{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"m\",\"delta\":\"Hi\"}}")
+    assert session.doing(a) == "Writing"
+    receive(mut a,failed.replace("RETRY","false").replace("TEXT","Bad request"))
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\",\"status\":\"failed\",\"error\":{\"message\":\"Bad request\"}}}}")
+    let shown = 0u64
+    for e in a.entries { if e.text == "Bad request" { shown += 1 } }
+    assert shown == 1 && !a.busy && a.problem.is_empty()
+}
+
+test "warnings wait for the thread and skip routine approvals" {
+    let a = session.App { now_ms:1000 }
+    receive(mut a,"{\"method\":\"configWarning\",\"params\":{\"summary\":\"Unknown key\",\"details\":\"line 3\"}}")
+    receive(mut a,"{\"method\":\"configWarning\",\"params\":{\"summary\":\"Unknown key\",\"details\":\"line 3\"}}")
+    assert a.entries.is_empty()
+    load_thread(mut a,std.json.Value.parse("{\"thread\":{\"id\":\"t\",\"turns\":[]}}") ?? .Null)
+    assert a.entries.len() == 1 && a.entries[0].text == "Unknown key: line 3" && a.entries[0].role == .Notice
+    receive(mut a,"{\"method\":\"warning\",\"params\":{\"threadId\":\"other\",\"message\":\"Not ours\"}}")
+    receive(mut a,"{\"method\":\"guardianWarning\",\"params\":{\"threadId\":\"t\",\"message\":\"Automatic approval review approved (low risk)\"}}")
+    receive(mut a,"{\"method\":\"deprecationNotice\",\"params\":{\"summary\":\"Full-history hydration is deprecated\",\"details\":null}}")
+    assert a.entries.len() == 1
+    receive(mut a,"{\"method\":\"warning\",\"params\":{\"threadId\":null,\"message\":\"Slow disk\"}}")
+    receive(mut a,"{\"method\":\"guardianWarning\",\"params\":{\"threadId\":\"t\",\"message\":\"Denied\"}}")
+    assert a.entries.len() == 3 && a.entries[2].text == "Denied"
+}
+
+test "a new thread starts with the choices made here" {
+    let a = live()
+    pick_model(mut a,"m2")
+    pick_effort(mut a,"high")
+    pick_permission(mut a,":read-only")
+    pick_policy(mut a,"never")
+    let b = session.App { ready:true,provider:"p" }
+    start_thread(mut b,a.picks.clone(),"","")
+    let sent = b.outbox[0]
+    assert sent.contains("\"model\":\"m2\"") && sent.contains("\"modelProvider\":\"p\"")
+    assert sent.contains("\"permissions\":\":read-only\"") && sent.contains("\"approvalPolicy\":\"never\"")
+    receive(mut b,"{\"id\":3,\"result\":{\"thread\":{\"id\":\"n\",\"turns\":[]},\"model\":\"m2\",\"modelProvider\":\"p\",\"reasoningEffort\":\"low\"}}")
+    assert b.model == "m2" && b.effort == "high" && b.permission == ":read-only" && b.policy == "never"
+    // What Codex reported for the old thread is not a choice.
+    let c = session.App { ready:true,provider:"p" }
+    start_thread(mut c,session.Picks {},"","")
+    assert c.outbox[0].contains("\"params\":{}")
+}
+
+priv const CATALOG: str = "{\"id\":3,\"result\":{\"data\":[{\"model\":\"m\",\"defaultReasoningEffort\":\"low\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\",\"description\":\"Quick\"},{\"reasoningEffort\":\"ultra\",\"description\":\"Delegates\"},{\"reasoningEffort\":\"persistent\",\"description\":\"Keeps going\"}],\"serviceTiers\":[{\"id\":\"priority\",\"name\":\"Fast\",\"description\":\"2x speed, increased usage\"}]},{\"model\":\"slow\",\"hidden\":true,\"defaultReasoningEffort\":\"medium\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"medium\"}],\"serviceTiers\":[]}]}}"
+
+test "the catalog is read once and gives every level with what Codex says of it" {
+    let a = live()
+    load_models(mut a)
+    load_models(mut a)
+    assert a.outbox.len() == 1 && a.outbox[0].contains("\"includeHidden\":true")
+    receive(mut a,CATALOG)
+    load_models(mut a)
+    assert a.outbox.len() == 1 && models_ready(a)
+    let list = effort_choices(a)
+    assert list.len() == 4 && list[0].description.contains("low") && list[2].value == "ultra" && list[3].description == "Keeps going"
+    // An older conversation can use a model the picker no longer shows.
+    a.model = "slow"
+    assert efforts(a).len() == 1 && !has_fast(a)
+    a.model = "elsewhere"
+    assert efforts(a).len() == 4
+    // Another provider has its own catalog.
+    a.provider = "local"
+    assert !models_ready(a)
+}
+
+test "a failed catalog read stays quiet and is not repeated" {
+    let a = live()
+    load_models(mut a)
+    receive(mut a,"{\"id\":3,\"error\":{\"message\":\"No catalog\"}}")
+    load_models(mut a)
+    assert a.outbox.len() == 1 && a.hint.is_empty() && a.entries.is_empty()
+}
+
+test "Fast mode is sent with each message, only where the model has it" {
+    let a = live()
+    begin_turn(mut a,"one",.Code)
+    assert !a.outbox[0].contains("serviceTier")
+    session.finish_turn(mut a)
+    a.outbox.clear()
+    // Both wait for one list, and apply in order.
+    set_fast(mut a,"off")
+    set_fast(mut a,"")
+    assert a.outbox.len() == 1 && a.outbox[0].contains("model/list")
+    receive(mut a,CATALOG.replace("\"id\":3","\"id\":4"))
+    assert fast(a) && a.hint.contains("2x speed, increased usage")
+    begin_turn(mut a,"two",.Code)
+    assert a.outbox[1].contains("\"serviceTier\":\"priority\"")
+    session.finish_turn(mut a)
+    // A new thread starts with it.
+    let b = session.App { ready:true,provider:"p" }
+    start_thread(mut b,a.picks.clone(),"","")
+    assert b.outbox[0].contains("\"serviceTier\":\"priority\"")
+    a.model = "slow"
+    begin_turn(mut a,"three",.Code)
+    assert !fast(a) && a.outbox[2].contains("\"serviceTier\":\"default\"")
+    session.finish_turn(mut a)
+    set_fast(mut a,"on")
+    assert a.hint == "slow has no Fast mode"
+    a.model = "m"
+    set_fast(mut a,"off")
+    begin_turn(mut a,"four",.Code)
+    assert !fast(a) && a.outbox[3].contains("\"serviceTier\":\"default\"")
+}
+
+test "Fast mode shows what Codex already uses" {
+    let a = live()
+    let data = ((std.json.Value.parse(CATALOG) ?? .Null).get("result") ?? .Null).get("data") ?? .Null
+    read_models(mut a,data)
+    assert !fast(a)
+    a.tier = "priority"
+    assert fast(a) && wanted_tier(a).is_empty()
+    a.tier = "default"
+    assert !fast(a)
+    a.tier = ""
+    a.catalog.models[0].tier = "priority"
+    assert fast(a)
+}
+
+const RUNNING: str = "{\"id\":\"r\",\"status\":\"inProgress\",\"items\":[{\"type\":\"userMessage\",\"id\":\"x\",\"content\":[{\"type\":\"text\",\"text\":\"Go on\"}]}]}"
+priv fn announce(mut a: session.App,name: str,rest: str) { receive(mut a,"{\"method\":\"$name\",\"params\":{\"threadId\":\"t\"$rest}}") }
+priv fn resumed() -> session.App {
+    let a = live()
+    load_thread(mut a,std.json.Value.parse("{\"cwd\":\"/w\",\"model\":\"m\",\"modelProvider\":\"p\",\"thread\":{\"id\":\"t\",\"status\":{\"type\":\"active\",\"activeFlags\":[]},\"turns\":[$RUNNING]}}") ?? .Null)
+    a
+}
+const IDLE: str = ",\"status\":{\"type\":\"idle\"}"
+
+test "a turn that came with the history ends when the conversation is idle" {
+    let a = resumed()
+    assert a.busy && a.turn_id == "r"
+    announce(mut a,"thread/status/changed",",\"status\":{\"type\":\"active\",\"activeFlags\":[]}")
+    assert a.busy
+    announce(mut a,"thread/status/changed",IDLE)
+    assert !a.busy && a.ready && a.entries.len() == 1
+    // A turn that was seen to start is only ended by its own event.
+    let b = resumed()
+    announce(mut b,"turn/completed",",\"turn\":{\"id\":\"r\",\"status\":\"completed\"}")
+    announce(mut b,"turn/started",",\"turn\":{\"id\":\"s\",\"status\":\"inProgress\"}")
+    announce(mut b,"thread/status/changed",IDLE)
+    assert b.busy && b.turn_id == "s"
+}
+
+test "a name given elsewhere shows here" {
+    let a = resumed()
+    announce(mut a,"thread/name/updated",",\"threadName\":\"Parser\"")
+    assert a.tag == "Parser"
+    announce(mut a,"thread/name/updated","")
+    assert a.tag.is_empty()
+}
+
+test "a conversation that Codex closed is opened again before anything is sent" {
+    let a = resumed()
+    a.queued.push(session.Queued { text:"later",kind:.Code })
+    announce(mut a,"thread/closed","")
+    assert !a.busy && !a.ready && a.outbox[a.outbox.len()-1].contains("thread/resume")
+    read_again(mut a,kept_turn("r"))
+    assert a.ready && a.queued.len() == 1 && noted(a,"open again")
+}
+
+test "a typed model, level and speed are checked before anything changes" {
+    let a = live()
+    a.effort = "low"
+    choose_model(mut a,"m --reasoning=ultra --speed=fast")
+    assert a.outbox.len() == 1 && a.outbox[0].contains("model/list") && a.picks.model.is_empty() && selecting(a)
+    receive(mut a,CATALOG)
+    assert a.picks.model == "m" && a.effort == "ultra" && a.picks.tier == "priority" && a.hint.contains("ultra") && !selecting(a)
+    choose_model(mut a,"--speed standard")
+    assert a.model == "m" && a.effort == "ultra" && a.picks.tier == "default"
+    // Without a level, a model starts at its own.
+    choose_model(mut a,"m")
+    assert a.effort.is_empty() && a.picks.tier == "default"
+    let model = a.picks.clone()
+    for wrong in [("nope","'nope' is unavailable"),("slow","'slow' is unavailable"),("m --reasoning=huge","low, ultra, persistent"),("m --speed=warp","standard, priority"),
+        ("m --reasoning=ultra --speed=warp","warp"),("m extra","Unexpected 'extra'"),("m --color=red","--color"),("m --reasoning","needs a value"),("--speed=fast --speed=fast","twice")] {
+        choose_model(mut a,wrong.0)
+        assert a.hint.contains(wrong.1) && a.model == "m" && a.effort.is_empty() && a.picks.tier == model.tier && a.outbox.len() == 1
+    }
+    // A provider without a catalog still takes a name.
+    let b = live()
+    b.catalog = session.Catalog { provider:"p",state:.Ready }
+    choose_model(mut b,"anything")
+    assert b.model == "anything"
+}
+
+test "a refreshed list of sessions keeps its rows until the new ones arrive" {
+    let a = live()
+    recent(mut a,"Project","",false)
+    receive(mut a,"{\"id\":3,\"result\":{\"data\":[{\"id\":\"one\",\"name\":\"First\"}],\"nextCursor\":\"n\"}}")
+    recent(mut a,"Project","",false)
+    assert a.info.recent.len() == 1 && !reading_more(a)
+    receive(mut a,"{\"id\":4,\"result\":{\"data\":[{\"id\":\"two\",\"name\":\"Second\"}],\"nextCursor\":\"n\"}}")
+    assert a.info.recent.len() == 1 && a.info.recent[0].value == "two"
+    recent(mut a,"Project","",true)
+    assert reading_more(a)
+    receive(mut a,"{\"id\":5,\"result\":{\"data\":[{\"id\":\"three\",\"name\":\"Third\"}]}}")
+    assert a.info.recent.len() == 2 && a.info.recent[1].value == "three" && a.info.recent_cursor.is_empty()
+}
+
+test "a new name that looks like an internal step stays a name" {
+    let a = live()
+    for name in ["pages","reload/closed"] {
+        rename(mut a,name)
+        receive(mut a,"{\"id\":${std.json.encode(a.sequence)},\"result\":{}}")
+        assert a.ready && !a.offline && a.tag == name
+    }
+}

@@ -1,0 +1,228 @@
+namespace desk
+
+// A live conversation with one finished plan and one recorded diff.
+priv fn planned() -> Workspace {
+    let w = live_composer()
+    w.prefs.set(.Pet,"Off")
+    w.a.entries.push(session.Entry { role:.User,text:"Plan it" })
+    w.a.entries.push(session.Entry { role:.Plan,key:"plan/1",status:.Completed,text:"# Final plan\n\n${paint.repeat("word ",60)}\n\n- Inspect" })
+    w.a.entries.push(session.Entry { role:.Changes,key:"diff/1",text:"diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n" })
+    w.a.version += 1
+    w
+}
+priv fn hit_of(s: paint.Scene,action: paint.Action) -> paint.Hit { for h in s.hits { if h.action == action { return h.clone() } } else { paint.Hit {} } }
+
+test "prose stops at the reading width while code and tables use the column" {
+    let rows: Vec<paint.Row> = []
+    let book = transcript.Diagrams {}
+    let long = paint.repeat("word ",60)
+    let source = paint.repeat("x",120)
+    transcript.document(mut rows,"$long\n\n```\n$source\n```",128,1,mut book)
+    let widest = 0u64
+    let code = false
+    for r in rows {
+        let n = paint.width(paint.row_text(r))
+        if r.surface == .Panel { if n > paint.MEASURE { code = true } } else { widest = paint.max(widest,n) }
+    }
+    assert widest <= paint.MEASURE && widest > 90 && code
+}
+
+test "a small table keeps its natural width" {
+    let rows: Vec<paint.Row> = []
+    transcript.markdown(mut rows,"| a | b |\n|---|---|\n| one | two |",120)
+    for r in rows { assert paint.width(paint.row_text(r)) < 24 }
+}
+
+test "extra columns go to reading first, then panes, then margins" {
+    let w = fixture()
+    let d = Sides {}
+    let left = 0u64
+    let right = 0u64
+    for cols in [140u64,168,200,240] {
+        let _ = windows(mut w,mut d,cols,40)
+        assert d.panes.dock_left >= left && d.panes.dock_right >= right
+        left = d.panes.dock_left
+        right = d.panes.dock_right
+        assert w.history.width <= paint.COLUMN-4
+        if cols >= 168 { assert w.history.width >= paint.MEASURE }
+    }
+    assert left > 36 && right > 50
+    w.prefs.set(.SessionsWidth,"27")
+    w.prefs.set(.InspectorWidth,"31")
+    let _ = windows(mut w,mut d,240,40)
+    assert d.panes.dock_left == 28 && d.panes.dock_right == 32 && w.chat_left == (180-paint.COLUMN)/2
+}
+
+test "stored default widths adapt and chosen widths stay" {
+    let old = prefs.load("{\"version\":2,\"values\":[\"sessionsWidth=27\",\"inspectorWidth=42\"]}")
+    assert old.value(.SessionsWidth) == "Auto" && old.value(.InspectorWidth) == "42"
+    old.set(.SessionsWidth,"27")
+    assert prefs.load(prefs.serialize(old)).value(.SessionsWidth) == "27"
+}
+
+test "a plan opens beside the conversation and Tab moves between them" {
+    let w = planned()
+    let d = Sides {}
+    let _ = windows(mut w,mut d,160,40)
+    open_plan(mut w,1)
+    let s = windows(mut w,mut d,160,40)
+    assert w.divider > 0 && !s.modal && has(s,"Tab to reply…") && has(s,"Final plan") && has(s," z Expand ")
+    assert w.view.width >= 80 && w.history.width >= 56
+    press(mut w,terminal.KEY_TAB)
+    assert w.a.focus == .Chat && beside(w)
+    press(mut w,'h')
+    assert w.prompt.text() == "h"
+    let _ = windows(mut w,mut d,160,40)
+    w.prompt.clear()
+    press(mut w,terminal.KEY_TAB)
+    assert w.a.focus == .Plan
+    press(mut w,'z')
+    let full = windows(mut w,mut d,160,40)
+    assert w.divider == 0 && !has(full,"Ask Codex") && has(full," z Restore ") && w.view.margin > 0
+    press(mut w,'z')
+    let _ = windows(mut w,mut d,160,40)
+    assert w.divider > 0
+    press(mut w,terminal.KEY_ESCAPE)
+    let chat = windows(mut w,mut d,160,40)
+    assert w.a.focus == .Chat && w.divider == 0 && !has(chat," z Expand ")
+}
+
+test "a narrow window gives a document the whole screen and a wide one shows it again" {
+    let w = planned()
+    let d = Sides {}
+    let _ = windows(mut w,mut d,160,40)
+    open_diff(mut w,2)
+    let _ = windows(mut w,mut d,159,40)
+    assert w.divider == 0 && w.a.focus == .Changes
+    let _ = windows(mut w,mut d,160,40)
+    assert w.divider > 0
+    press(mut w,terminal.KEY_TAB)
+    assert w.a.focus == .Chat
+    let narrow = windows(mut w,mut d,120,40)
+    assert w.divider == 0 && w.a.focus == .Chat && !has(narrow," n Next hunk ")
+    let _ = windows(mut w,mut d,160,40)
+    assert w.divider > 0 && w.a.focus == .Chat && w.view.kind == .Changes
+    press(mut w,terminal.KEY_TAB)
+    press(mut w,terminal.KEY_ESCAPE)
+    let _ = windows(mut w,mut d,120,40)
+    let _ = windows(mut w,mut d,160,40)
+    assert w.divider == 0 && w.view.kind == .Chat
+}
+
+test "each half of the window takes its own clicks, scrolling and selection" {
+    let w = planned()
+    let d = Sides {}
+    w.prefs.set(.Panes,"Chat only")
+    let _ = windows(mut w,mut d,200,40)
+    open_plan(mut w,1)
+    let s = windows(mut w,mut d,200,40)
+    let page = hit_of(s,.DocSelect)
+    let chat = hit_of(s,.Cursor)
+    assert page.x > w.divider && chat.x < w.divider
+    mouse(mut w,s,terminal.MOUSE_PRESS,0,chat.x+1,chat.y)
+    mouse(mut w,s,terminal.MOUSE_RELEASE,0,chat.x+1,chat.y)
+    assert w.a.focus == .Chat && beside(w)
+    mouse(mut w,s,terminal.MOUSE_PRESS,0,page.x,page.y)
+    mouse(mut w,s,terminal.MOUSE_DRAG,0,page.x+4,page.y)
+    assert w.a.focus == .Plan && w.doc_select.selected && !w.select.selection
+    let (text,at) = selected(w,0,true)
+    assert at == 0 && text.starts_with("Fin")
+    mouse(mut w,s,terminal.MOUSE_RELEASE,0,page.x+4,page.y)
+}
+
+test "an approval docks beside an open document" {
+    let w = planned()
+    let d = Sides {}
+    let _ = windows(mut w,mut d,200,40)
+    open_plan(mut w,1)
+    w.a.busy = true
+    w.a.requests.push(approval("1",false))
+    sync(mut w)
+    let s = windows(mut w,mut d,200,40)
+    assert !s.modal && docked(w) && has(s,"Final plan")
+}
+
+test "output previews grow in tall windows and shrink in short ones" {
+    assert paint.metrics("Comfortable",60).lines == 8 && paint.metrics("Comfortable",30).lines == 3 && paint.metrics("Comfortable",13).lines == 1
+}
+
+test "every size draws without spilling, with and without a document" {
+    for (cols,rows) in [(36u64,13u64),(42,16),(64,16),(80,24),(108,26),(140,32),(160,48),(200,50),(240,60)] {
+        for open in [false,true] {
+            let w = planned()
+            let d = Sides {}
+            let _ = windows(mut w,mut d,cols,rows)
+            if open { open_plan(mut w,1) }
+            let s = windows(mut w,mut d,cols,rows)
+            for r in s.runs { assert r.x < cols && r.y < rows }
+            for h in s.hits { assert h.x+h.w <= cols }
+        }
+    }
+}
+
+// The row that offers the way back to the end, as it reads on screen.
+priv fn latest_row(s: paint.Scene) -> str {
+    for y in 0..s.rows {
+        let row = ""
+        for r in s.runs { if r.y == y { row.push(r.text) } }
+        if row.contains("Ctrl-O Latest") { return row.trim() }
+    }
+    ""
+}
+test "the way back to the end says how much came in since it was left" {
+    let b = reply_bench("${paint.repeat("word ",200)}\n\n${paint.repeat("- item\n",40)}",104,30)
+    scroll(mut b.w,true,3)
+    // Nothing has come in yet.
+    assert latest_row(b.draw()) == "Ctrl-O Latest" && !b.w.a.following
+    // A new width cuts every row again, and still nothing is new.
+    for cols in [60u64,140,104] {
+        b.cols = cols
+        b.w.a.scroll = paint.sub(b.w.a.scroll,3)
+        assert latest_row(b.draw()) == "Ctrl-O Latest" && !b.w.a.following
+    }
+    // More of the same reply counts, and so does a new one. Blank rows do not.
+    let last = b.w.a.entries.len()-1
+    b.w.a.entries[last].text.push("\nalpha\n\nbeta")
+    b.w.a.version += 1
+    let s = b.draw()
+    assert latest_row(s) == "Ctrl-O Latest   2 new lines"
+    assert hit_of(s,.Follow).w == paint.width("Ctrl-O Latest   2 new lines")
+    b.w.a.entries.push(session.Entry { role:.Assistant,text:"gamma",turn:"u" })
+    b.w.a.version += 1
+    assert latest_row(b.draw()) == "Ctrl-O Latest   3 new lines"
+    // The count is for the rows as they are cut now, and it is never lost.
+    b.cols = 60
+    assert latest_row(b.draw()) == "Ctrl-O Latest   3 new lines" && !b.w.a.following
+    // Back at the end there is nothing to say, and leaving it starts again.
+    b.tap('o',terminal.MOD_CTRL)
+    assert latest_row(b.draw()) == "" && b.w.a.following
+    scroll(mut b.w,true,3)
+    assert latest_row(b.draw()) == "Ctrl-O Latest"
+    b.w.a.entries.push(session.Entry { role:.Assistant,text:"delta",turn:"u" })
+    b.w.a.version += 1
+    assert latest_row(b.draw()) == "Ctrl-O Latest   1 new line"
+}
+test "a narrow window keeps the way back to the end short" {
+    assert latest_hint(0,36) == "Ctrl-O Latest" && latest_hint(14,36) == "Ctrl-O Latest   14 new lines"
+    assert latest_hint(14,31) == "Ctrl-O Latest" && latest_hint(123456,35) == "Ctrl-O Latest"
+}
+test "opening a result that was already there brings nothing new" {
+    let w = create(prefs.defaults(),false)
+    let output = "Start of output\n"
+    for _ in 0..80 { output.push("Another line\n") }
+    output.push("End of output")
+    w.a.entries.push(session.Entry { role: .User,text: "Read the file" })
+    w.a.entries.push(session.Entry { role: .Tool,title:"cat notes",status:.Completed,text: move output })
+    w.a.activity = .Compact
+    let _ = frame(mut w,96,18)
+    fold_summary(mut w,1)
+    let group = frame(mut w,96,18)
+    for hit in group.hits { if hit.action == .Fold { click(mut w,hit,hit.x) } }
+    let expanded = frame(mut w,96,18)
+    assert has(expanded,"Start of output") && !w.a.following
+    // The row for it is set aside on the next frame.
+    assert latest_row(frame(mut w,96,18)) == "Ctrl-O Latest" && !w.a.following
+    w.a.entries.push(session.Entry { role:.Assistant,text:"Done" })
+    w.a.version += 1
+    assert latest_row(frame(mut w,96,18)) == "Ctrl-O Latest   1 new line"
+}

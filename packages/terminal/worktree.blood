@@ -1,0 +1,108 @@
+namespace platform
+
+pub struct Changes { text: str = "", issue: str = "" }
+
+// This line cannot be confused with hunk content, which has a mandatory
+// space, minus or plus prefix. Keep raw diff headers and line numbers intact.
+priv fn append_patch(mut result: Changes,comparison: str,patch: str) {
+    if patch.is_empty() { return }
+    if !result.text.is_empty() && !result.text.ends_with("\n") { result.text.push("\n") }
+    result.text.push("comparison $comparison\n")
+    result.text.push(patch)
+}
+
+// Never use the real index as scratch space. Read each comparison separately
+// so staged changes remain visible even if an unstaged edit reverses them.
+priv fn git_read(cwd: str,options: Vec<str>,args: Vec<str>,diff: bool = false,untracked: bool = false,timeout: u64 = 2_000_000_000) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("env")
+    cmd.args = ["GIT_OPTIONAL_LOCKS=0","GIT_ALLOW_PROTOCOL=","GIT_NO_LAZY_FETCH=1","git","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null","-c","core.quotePath=false"]
+    for option in options { cmd.args.push(option.clone()) }
+    if diff {
+        for word in ["diff","--no-ext-diff","--no-textconv","--no-color","--src-prefix=a/","--dst-prefix=b/","--ignore-submodules=dirty"] {
+            cmd.args.push(word.clone())
+        }
+    }
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = timeout
+    let result = std.sys.Process.run_status(cmd) ?? { return .None }
+    if result.status is .Code { code } {
+        if code == 0 || untracked && code == 1 && !result.stdout.is_empty() { return .Some(result.stdout.clone()) }
+        if args[0] == "config" && code == 1 && result.stderr.is_empty() { return .Some("") }
+    }
+    .None
+}
+
+pub fn worktree(cwd: str) -> Changes needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let error = Changes { issue:"Could not read working tree" }
+    let top = git_read(cwd,[],["rev-parse","--show-toplevel"]) ?? { return error }
+    if top.len() < 2 { return error }
+    let root = top[0..top.len()-1].clone()
+    let filters = git_read(root,[],["config","--null","--name-only","--get-regexp","^filter\\..*\\.(clean|process)$"]) ?? { return error }
+    let config: Vec<str> = []
+    for key in filters.split("\u{0}") {
+        if key.is_empty() { continue }
+        config.push("-c")
+        config.push("$key=")
+    }
+    let staged = git_read(root,config,["--cached","--"],true)
+    let working = git_read(root,config,["--"],true)
+    let files = git_read(root,config,["ls-files","--others","--exclude-standard","-z"])
+    let result = Changes {}
+    if working is .Some(patch) { append_patch(mut result,"Unstaged",patch) }
+    if staged is .Some(patch) { append_patch(mut result,"Staged",patch) }
+    if staged is .None || working is .None || files is .None { result.issue = "Incomplete diff   Git comparison failed" }
+    if files is .Some(paths) { append_untracked(mut result,root,config,paths) }
+    result
+}
+priv fn append_untracked(mut result: Changes,root: str,config: Vec<str>,paths: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let count = 0u64
+    let limit = 4_194_304u64
+    let deadline = std.sys.Clock.now()+2_000_000_000
+    for path in paths.split("\u{0}") {
+        if path.is_empty() || path.ends_with("/") { continue }
+        // Bound synchronous work on generated trees and label partial results.
+        let now = std.sys.Clock.now()
+        if count >= 64 || result.text.len() >= limit || now >= deadline {
+            result.issue = "Incomplete diff   Untracked preview limit reached"
+            break
+        }
+        count += 1
+        let stat = std.sys.Fs.lstat("$root/$path") ?? {
+            result.issue = "Incomplete diff   Could not read $path"
+            continue
+        }
+        if stat.kind != .File && stat.kind != .Symlink || stat.len > limit-result.text.len() {
+            result.issue = "Incomplete diff   Skipped large or special file   $path"
+            continue
+        }
+        let diff = git_read(root,config,["--no-index","--","/dev/null",path.clone()],true,true,deadline-now)
+        if diff is .Some(patch) {
+            if patch.len()+22 > limit-result.text.len() { result.issue = "Incomplete diff   Untracked preview limit reached" }
+            else { append_patch(mut result,"Untracked",patch) }
+        } else { result.issue = "Incomplete diff   Could not read $path" }
+    }
+}
+
+// The usual base comes first, as in Codex.
+pub fn branches(cwd: str) -> Changes needs { std.sys.Process } {
+    let found = git_read(cwd,[],["for-each-ref","--sort=refname","--format=%(refname:short)","refs/heads"]) ?? {
+        return Changes { issue:"Could not read the branches. Is this folder a Git repository?" }
+    }
+    let names = found.split("\n")
+    for base in ["main","master"] {
+        for name in names {
+            if name != base { continue }
+            let list = "$base\n"
+            for other in names { if other != base { list.push("$other\n") } }
+            return Changes { text:move list }
+        }
+    }
+    Changes { text:move found }
+}
+pub fn commits(cwd: str) -> Changes needs { std.sys.Process } {
+    let found = git_read(cwd,["-c","log.showSignature=false"],["log","-n","100","--no-color","--pretty=format:%H%x1f%ct%x1f%s"]) ?? {
+        return Changes { issue:"Could not read the commits. Is this folder a Git repository?" }
+    }
+    Changes { text:move found }
+}

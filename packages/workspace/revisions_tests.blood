@@ -1,0 +1,329 @@
+namespace desk
+
+// Two proposals with versions of both saved in turn: B1, A1, A2.
+priv fn two_plans() -> Workspace {
+    let w = live_composer()
+    w.prefs.set(.Pet,"Off")
+    for t in ["a","b"] {
+        w.a.entries.push(session.Entry { role:.User,text:"Plan $t",turn:t.clone() })
+        w.a.entries.push(session.Entry { role:.Plan,key:"plan/$t/p",turn:t.clone(),status:.Completed,text:"Keep it\n\nplan $t",original:"Keep it\n\nplan $t" })
+    }
+    w.a.version += 1
+    session.revise(mut w.a,3,"Keep it\n\nB one")
+    session.revise(mut w.a,1,"Keep it\n\nA one")
+    session.revise(mut w.a,1,"Keep it\n\nA two")
+    w
+}
+priv fn choose_version(mut w: Workspace,label: str) {
+    versions(mut w)
+    for item in w.items { if item.label == label { let one = item.clone(); dismiss(mut w); show_version(mut w,one); let _ = frame(mut w,100,30); return } }
+    assert label == ""
+}
+// What a new window reads back.
+priv fn reopened(w: Workspace) -> Workspace {
+    let next = live_composer()
+    for e in w.a.entries {
+        if e.turn.is_empty() { continue }
+        let kept = e.clone()
+        kept.own = .None
+        if e.role == .Plan { kept = session.Entry { role:.Plan,key:e.key.clone(),turn:e.turn.clone(),status:.Completed,text:e.original.clone(),original:e.original.clone() } }
+        next.a.entries.push(move kept)
+    }
+    let result = try std.json.decode<session.ReviewBook>(std.json.encode(w.a.book))
+    if result is .Ok(book) { session.restore_book(mut next.a,book.clone()) } else { assert "the saved book" == "" }
+    revalidate(mut next,false)
+    next
+}
+priv fn sent_plan(mut w: Workspace) -> str {
+    feedback(mut w)
+    preview_feedback(mut w,false)
+    assert w.confirming == "Revise"
+    w.preview_text.clone()
+}
+
+test "a comment on an older version keeps that version after a rewind and a restart" {
+    let w = two_plans()
+    choose_version(mut w,"Proposal 1  Revision 1")
+    assert w.view.text.contains("A one")
+    note(mut w,0,"About the first one")
+    assert w.a.book.comments[0].pinned && sent_plan(mut w).contains("A one")
+    w.a.focus = .Chat
+    let again = reopened(w)
+    assert sent_plan(mut again).contains("A one")
+    for back in ["b"] { assert session.rewind(mut w.a,back) }
+    after_rewind(mut w)
+    let text = sent_plan(mut w)
+    assert text.contains("A one") && !text.contains("A two") && text.contains("Proposal 1  Revision 1")
+    w.a.focus = .Chat
+    let next = reopened(w)
+    let same = sent_plan(mut next)
+    assert same.contains("A one") && !same.contains("A two")
+    // Later edits get a number of their own.
+    session.revise(mut next.a,1,"Keep it\n\nA three")
+    choose_version(mut next,"Proposal 1  Revision 3")
+    assert next.view.text.contains("A three")
+}
+
+test "a file that numbered versions across all plans still means the same" {
+    let raw = "{\"version\":3,\"submissions\":[],\"planning\":true,\"revisions\":[{\"key\":\"plan/b/p\",\"original\":\"Keep it\\n\\nplan b\",\"text\":\"Keep it\\n\\nB one\"},{\"key\":\"plan/a/p\",\"original\":\"Keep it\\n\\nplan a\",\"text\":\"Keep it\\n\\nA one\"},{\"key\":\"plan/a/p\",\"original\":\"Keep it\\n\\nplan a\",\"text\":\"Keep it\\n\\nA two\"}],\"comments\":[{\"key\":\"plan/a/p\",\"side\":\"plan\",\"pinned\":true,\"revision\":2,\"position\":0,\"quote\":\"Keep it\",\"body\":\"First\"},{\"key\":\"plan/a/p\",\"side\":\"plan\",\"pinned\":true,\"revision\":1,\"position\":0,\"quote\":\"Keep it\",\"body\":\"Lost\"}],\"dialogues\":[]}"
+    let result = try std.json.decode<session.ReviewBook>(raw)
+    let w = live_composer()
+    for t in ["a","b"] { w.a.entries.push(session.Entry { role:.Plan,key:"plan/$t/p",turn:t.clone(),status:.Completed,text:"Keep it\n\nplan $t",original:"Keep it\n\nplan $t" }) }
+    if result is .Ok(book) { session.restore_book(mut w.a,book.clone()) }
+    revalidate(mut w,false)
+    let text = sent_plan(mut w)
+    assert text.contains("A one") && text.contains("First") && !text.contains("Lost")
+    assert w.a.book.comments[1].outdated
+}
+
+priv fn commented() -> Workspace {
+    let w = two_plans()
+    choose_version(mut w,"Proposal 1  Revision 1")
+    note(mut w,0,"Shorter")
+    press(mut w,terminal.KEY_ESCAPE)
+    w
+}
+test "a comment is locked only while its request is running" {
+    let w = commented()
+    let w2 = reopened(w)
+    // A file from before could still say that it was on its way.
+    let old = w.a.book.clone()
+    old.comments[0].sent = true
+    session.restore_book(mut w2.a,old.clone())
+    assert !w2.a.book.comments[0].sent && !w2.a.sending
+    feedback(mut w2)
+    press(mut w2,'e')
+    assert w2.feedback.writing == "Comment"
+    // The turn that carries it is still running after the restart.
+    let live = reopened(w)
+    let text = sent_plan(mut w)
+    live.a.entries.push(session.Entry { role:.User,turn:"live",text })
+    live.a.busy = true
+    live.a.turn_id = "live"
+    live.a.restored = "live"
+    live.a.book.comments.push(session.Comment { key:"plan/a/p",side:"plan",quote:"Keep it",body:"Another" })
+    let book = live.a.book.clone()
+    session.restore_book(mut live.a,book)
+    assert live.a.sending && live.a.book.comments[0].sent && !live.a.book.comments[1].sent
+    session.complete_turn(mut live.a,true)
+    session.finish_turn(mut live.a)
+    assert live.a.book.comments[0].resolved && !live.a.book.comments[1].resolved && !live.a.book.comments[1].sent
+}
+
+priv fn waiting_question(turn: str,id: str,draft: str) -> session.Pending {
+    session.Pending { id:id.clone(),title:"",details:"",deferred:true,message_turn:turn.clone(),draft:draft.clone(),
+        questions:[session.Question { id:id.clone(),question:"Which $id?",isSecret:.None,options:.None }] }
+}
+priv fn editable_again(mut w: Workspace) {
+    open_plan(mut w,3)
+    assert writable(w) && w.view.text.contains("B two") && w.a.entries[3].edited
+    close_doc(mut w)
+    feedback(mut w)
+    press(mut w,'e')
+    assert w.feedback.writing == "Comment"
+    w.feedback = Feedback {}
+    assert session.ready_plan(w.a) is .Some(_)
+}
+test "undoing an implementation unlocks its plan everywhere and keeps earlier questions" {
+    let w = two_plans()
+    let first = waiting_question("b","colour","dark re")
+    session.record_questions(mut w.a,mut first,"b")
+    w.a.inbox.push(move first)
+    // An older version is submitted, while a later edit exists.
+    session.revise(mut w.a,3,"Keep it\n\nB two")
+    w.a.pending_plan = "plan/b/p"
+    w.a.pending_text = "Keep it\n\nB one"
+    w.a.entries.push(session.Entry { role:.User,text:"Implement this plan",turn:"c" })
+    session.accept_plan(mut w.a,"c")
+    let later = waiting_question("c","size","")
+    session.record_questions(mut w.a,mut later,"c")
+    w.a.inbox.push(move later)
+    w.a.book.comments.push(session.Comment { key:"plan/b/p",side:"plan",quote:"Keep it",body:"Hm",checked:false })
+    open_plan(mut w,3)
+    assert !writable(w) && w.view.text.contains("B one")
+    assert session.rewind(mut w.a,"c")
+    after_rewind(mut w)
+    assert w.a.inbox.len() == 1 && w.a.inbox[0].draft == "dark re"
+    let again = reopened(w)
+    editable_again(mut again)
+    editable_again(mut w)
+    engine.open_question(mut w.a,"colour")
+    assert w.a.answer == "dark re"
+}
+
+priv const PARTIAL: str = "Incomplete diff   Could not read big.bin"
+priv fn tree_note(path: str,at: u64,quote: str,body: str) -> session.Comment {
+    session.Comment { key:"worktree",side:"new",path:path.clone(),position:at,quote:quote.clone(),body:body.clone(),context:"@@ -8,3 +8,3 @@" }
+}
+test "a partial read of the working tree sends only lines it still shows" {
+    let b = idle_bench()
+    b.w.a.working_diff = TWO_FILES
+    b.w.a.book.comments = [tree_note("a.ts",9,"+new line","Stale one"),tree_note("b.ts",1,"+two","Fresh one")]
+    b.w.a.book.comments[1].context = "@@ -1 +1 @@"
+    revalidate(mut b.w)
+    // The first file is missing from the patch, or it changed. Nobody can tell.
+    let at = TWO_FILES.find("diff --git a/b.ts") ?? 0
+    b.w.a.working_diff = TWO_FILES[at..].clone()
+    b.w.a.working_issue = PARTIAL.clone()
+    revalidate(mut b.w)
+    assert b.w.a.book.comments[0].checked && !b.w.a.book.comments[0].outdated
+    b.w.feedback.open = true
+    let s = b.draw()
+    preview_feedback(mut b.w,true)
+    assert b.w.a.focus == .Confirm && b.w.preview_text.contains("Fresh one") && !b.w.preview_text.contains("Stale one") && !b.w.preview_text.contains("new line")
+    assert reads(s,"Unverified") && reads(b.draw(),"1 comment held back")
+    send_preview(mut b.w)
+    assert b.w.a.outbox.len() == 1 && !b.w.a.outbox[0].contains("Stale one") && !b.w.a.book.comments[0].sent && b.w.a.book.comments[1].sent
+    session.complete_turn(mut b.w.a,true)
+    session.finish_turn(mut b.w.a)
+    // Alone it is not sent at all, and the tree is read again.
+    b.w.a.focus = .Chat
+    b.w.feedback.open = true
+    preview_feedback(mut b.w,true)
+    assert b.w.a.focus != .Confirm && b.w.load.diff && b.w.a.hint.contains("big.bin")
+    // A complete read unlocks it.
+    b.w.load.diff = false
+    b.w.a.working_diff = TWO_FILES
+    b.w.a.working_issue = ""
+    revalidate(mut b.w)
+    preview_feedback(mut b.w,true)
+    assert b.w.a.focus == .Confirm && b.w.preview_text.contains("Stale one")
+    // Lines that change while the preview is open are not sent as they were.
+    b.w.a.working_diff = TWO_FILES.replace("+new line","+other line")
+    revalidate(mut b.w)
+    let before = b.w.a.outbox.len()
+    send_preview(mut b.w)
+    assert b.w.a.outbox.len() == before && !b.w.a.sending
+}
+
+test "comments from an earlier session wait for a fresh read, while plans can go" {
+    let w = commented()
+    w.a.book.comments.push(tree_note("a.ts",9,"+new line","From last week"))
+    w.a.book.comments[0].checked = false
+    let next = reopened(w)
+    next.a.last_turn = "b"
+    preview_feedback(mut next,true)
+    assert next.a.focus != .Confirm && next.load.diff
+    next.load.diff = false
+    next.diff_turn = "b"
+    next.a.working_issue = PARTIAL.clone()
+    next.a.book.comments[0].checked = true
+    preview_feedback(mut next,false)
+    assert next.confirming == "Revise" && !next.preview_text.contains("From last week")
+}
+
+priv fn sections(text: str) -> u64 { text.split("Use this saved revision as the starting point:").len()-1 }
+priv fn accept(mut w: Workspace,turn: str) {
+    let id = w.a.start_id.clone()
+    engine.receive(mut w.a,"{\"id\":$id,\"result\":{\"turn\":{\"id\":\"$turn\"}}}")
+    session.finish_turn(mut w.a)
+}
+test "rewinding a follow-up gives back only what was typed" {
+    // The second one contains the sentence that Forel adds itself.
+    for typed in ["Shorter please","Explain this:${session.SAVED}my own words"] {
+        let w = two_plans()
+        mode(mut w,true)
+        run(mut w,typed,.Plan)
+        assert sections(w.a.outbox[0]) == sections(typed)+1 && w.a.outbox[0].contains("B one")
+        accept(mut w,"c")
+        session.revise(mut w.a,3,"Keep it\n\nB two")
+        let next = reopened(w)
+        for list in [past(mut w),past(mut next)] { assert list[list.len()-1] == typed }
+        next.rewind_turn = "c"
+        next.confirm_thread = "t"
+        rewind_now(mut next)
+        assert next.a.rewind_text == typed
+        assert session.rewind(mut next.a,"c")
+        next.a.ready = true
+        next.a.outbox.clear()
+        run(mut next,next.a.rewind_text,.Plan)
+        let sent = next.a.outbox[0].clone()
+        assert sections(sent) == sections(typed)+1 && sent.contains("B two") && !sent.contains("B one")
+    }
+}
+
+test "undoing an implementation puts no made-up prompt in the composer" {
+    let w = two_plans()
+    w.a.pending_plan = "plan/b/p"
+    w.a.pending_text = "Keep it\n\nB one"
+    engine.begin_turn(mut w.a,"Implement the following plan:\n\nKeep it\n\nB one",.Code,true)
+    accept(mut w,"c")
+    let next = reopened(w)
+    next.rewind_turn = "c"
+    next.confirm_thread = "t"
+    rewind_now(mut next)
+    assert !next.a.rewind_turn.is_empty() && next.a.rewind_text.is_empty()
+}
+
+test "only a version you opened yourself holds a comment in place" {
+    // A plan that was adopted, and one that was changed back to its first text.
+    for adopted in [true,false] {
+        let w = two_plans()
+        session.revise(mut w.a,3,w.a.entries[3].original)
+        assert !w.a.entries[3].edited
+        if adopted {
+            w.a.entries.push(session.Entry { role:.User,text:"Go on",turn:"c" })
+            w.a.entries.push(session.Entry { role:.Assistant,text:"Keep it\n\nplan c",turn:"c",key:"plan/c/reply",can_plan:true })
+        }
+        current_plan(mut w)
+        let _ = frame(mut w,100,30)
+        note(mut w,0,"Follow me")
+        assert has(frame(mut w,100,30),"Follow me")
+        let i = w.view.entry
+        press(mut w,'e')
+        w.draft.set_text("Keep it\n\nand more")
+        press(mut w,'s',terminal.MOD_CTRL)
+        let c = w.a.book.comments[0]
+        assert w.a.entries[i].text.contains("and more") && !c.pinned && !c.outdated
+        assert sent_plan(mut w).contains("and more")
+    }
+    let w = two_plans()
+    choose_version(mut w,"Proposal 1")
+    note(mut w,0,"Stay here")
+    session.revise(mut w.a,1,"Keep it\n\nA three")
+    assert w.a.book.comments[0].pinned && sent_plan(mut w).contains("plan a")
+    // The newest version is the plan itself, however it was opened.
+    let now = two_plans()
+    choose_version(mut now,"Proposal 1  Revision 2")
+    note(mut now,0,"Follow me")
+    session.revise(mut now.a,1,"Keep it\n\nA three")
+    assert sent_plan(mut now).contains("A three")
+}
+
+test "reading a short older version does not count as reading the current one" {
+    let w = proposed("Short plan")
+    session.revise(mut w.a,1,long_plan())
+    w.a.version += 1
+    assert has(frame(mut w,100,30)," Read full plan ")
+    choose_version(mut w,"Proposal 1")
+    press(mut w,terminal.KEY_END)
+    let _ = frame(mut w,100,30)
+    press(mut w,terminal.KEY_ESCAPE)
+    let s = frame(mut w,100,30)
+    assert has(s," Read full plan ") && !has(s," Implement ")
+    open_plan(mut w,1)
+    let _ = frame(mut w,100,30)
+    press(mut w,terminal.KEY_END)
+    let _ = frame(mut w,100,30)
+    press(mut w,terminal.KEY_ESCAPE)
+    assert has(frame(mut w,100,30)," Implement ")
+    // Another edit adds something nobody has seen at the end.
+    session.revise(mut w.a,1,"${long_plan()}\n- one more")
+    w.a.version += 1
+    assert has(frame(mut w,100,30)," Read full plan ")
+}
+
+test "settings from two windows are merged, and Codex's own stay" {
+    let p = prefs.load("{\"version\":3,\"values\":[\"theme=Paper\",\"vim=Off\"]}")
+    p.set(.Vim,"On")
+    // Another window saved a theme, and a newer one a setting unknown here.
+    let text = prefs.merge(p,"{\"version\":3,\"values\":[\"theme=Midnight\",\"vim=Off\",\"later=Kept\"]}",[])
+    assert text.contains("theme=Midnight") && text.contains("vim=On") && text.contains("later=Kept") && !text.contains("vim=Off")
+    // Nothing is there yet, or something from an older version.
+    assert prefs.merge(p,"",[]) == prefs.serialize(p)
+    let old = prefs.merge(p,"{\"version\":2,\"values\":[\"theme=Midnight\",\"sessionsWidth=27\"]}",[])
+    assert old.contains("\"version\":3") && old.contains("theme=Midnight") && old.contains("vim=On") && !old.contains("sessionsWidth=27")
+    p.keys.push(session.Remap {})
+    p.adopt("{\"version\":3,\"values\":[\"theme=Midnight\"]}",[])
+    assert p.value(.Theme) == "Midnight" && p.value(.Vim) == "Off" && p.keys.len() == 1
+}

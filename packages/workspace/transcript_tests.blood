@@ -1,0 +1,304 @@
+namespace desk
+
+test "chat keeps timestamps on the first line and puts no button on a reply at any density" {
+    let w = create(prefs.defaults(),false)
+    w.a.entries.push(session.Entry { role:.User,time:"20:35",text:"Question" })
+    w.a.entries.push(session.Entry { role:.Assistant,time:"23 Dec 20:36",text:"Reply" })
+    for density in ["Compact","Comfortable","Spacious"] {
+        w.prefs.set(.Density,density)
+        for cols in [36u64,160] {
+            w.hover = paint.Hit {}
+            let idle = frame(mut w,cols,32)
+            assert !has(idle,"Source") && has(idle,"20:35") && has(idle,"23 Dec 20:36")
+            let asked = false
+            for row in w.history.rows {
+                if row.action == .Message { assert paint.row_text(row) == "Reply" && row.trailing == "23 Dec 20:36" }
+                if paint.row_text(row) == "Question" { assert row.trailing == "20:35" && row.surface == .Panel; asked = true }
+            }
+            assert asked
+            for j in 0..w.history.rows.len() { if w.history.rows[j].action == .Message { mouse(mut w,idle,terminal.MOUSE_MOVE,3,w.chat_left+6,w.chat_top+j-w.a.scroll) } }
+            assert !has(frame(mut w,cols,32),"Source")
+        }
+    }
+}
+
+test "chat reflows both authors and formatted lists to the current pane width" {
+    let w = create(prefs.defaults(),false)
+    let d = Sides {}
+    let body = paint.repeat("word ",18)
+    body.push("界")
+    w.a.entries.push(session.Entry { role:.User,text:body.clone() })
+    w.a.entries.push(session.Entry { role:.Assistant,text:"$body\n\n- **Item** $body" })
+    for density in ["Compact","Comfortable","Spacious"] {
+        w.prefs.set(.Density,density)
+        for wide in [true,false,true] {
+            w.prefs.set(.Panes,if wide { "Chat only" } else { "Both" })
+            let _ = windows(mut w,mut d,160,48)
+            assert w.history.width == (if wide { 128u64 } else { 96u64 })
+            let matches = 0u64
+            for row in w.history.rows {
+                let text = paint.row_text(row)
+                assert paint.width(text)+row.indent <= w.history.width
+                if text == body || text == "${paint.BULLET} Item $body" { matches += 1 }
+            }
+            assert matches == (if wide { 3u64 } else { 2u64 })
+        }
+    }
+}
+
+test "One line each lists every call and Summary folds the same calls into one line" {
+    let w = create(prefs.defaults(),false)
+    w.a.activity = .Detailed
+    w.a.thread_id = "t"
+    w.a.ready = true
+    w.a.busy = true
+    w.a.turn_id = "u"
+    let start = "{\"method\":\"item/started\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":{\"type\":\"commandExecution\",\"status\":\"inProgress\","
+    let done = "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":{\"type\":\"commandExecution\","
+    engine.receive(mut w.a,"${start}\"command\":\"one\",\"id\":\"1\"}}}")
+    engine.receive(mut w.a,"${start}\"command\":\"two\",\"id\":\"2\"}}}")
+    let streaming = frame(mut w,100,32)
+    assert has(streaming,"Running") && has(streaming,"one") && has(streaming,"two")
+    engine.receive(mut w.a,"${done}\"command\":\"two\",\"id\":\"2\",\"status\":\"failed\",\"aggregatedOutput\":\"Start of two\\n2\\n3\\nFailure detail\"}}}")
+    engine.receive(mut w.a,"${done}\"command\":\"one\",\"id\":\"1\",\"status\":\"completed\",\"aggregatedOutput\":\"Start of one\\n2\\n3\\nFirst detail\"}}}")
+    engine.receive(mut w.a,"${done}\"command\":\"next\",\"id\":\"3\",\"status\":\"declined\",\"aggregatedOutput\":\"Start of next\\n2\\n3\\nLast detail\"}}}")
+    // A folded call is one line, however it ended.
+    let closed = frame(mut w,100,32)
+    assert !has(closed,"detail") && has(closed,"Declined") && !has(closed,"Start of")
+    for hit in closed.hits { if hit.action == .Fold && hit.index == 0 { click(mut w,hit,hit.x) } }
+    let child = frame(mut w,100,32)
+    assert has(child,"Start of one") && !has(child,"Start of two") && has(child,"two")
+    execute(mut w,"activity","expand")
+    let all = frame(mut w,80,40)
+    assert has(all,"Start of one") && has(all,"Start of two") && has(all,"Start of next")
+    execute(mut w,"activity","collapse")
+    execute(mut w,"activity","detailed")
+    assert !has(frame(mut w,80,32),"Start of")
+    execute(mut w,"activity","compact")
+    let one = frame(mut w,80,32)
+    assert has(one,"3 commands") && has(one,"2 failed") && !has(one,"detail")
+    for hit in one.hits { if hit.action == .Summary { click(mut w,hit,hit.x) } }
+    let group = frame(mut w,80,32)
+    assert has(group,"Declined") && !has(group,"detail")
+    for hit in group.hits { if hit.action == .Fold { click(mut w,hit,hit.x); break } }
+    assert has(frame(mut w,80,32),"First detail")
+    press(mut w,'x',terminal.MOD_CTRL)
+    press(mut w,'a')
+    assert !has(frame(mut w,80,32),"detail")
+}
+
+test "restored calls group without timestamps and cannot cross turn boundaries" {
+    let a = session.App {}
+    let one = "{\"type\":\"commandExecution\",\"id\":\"a\",\"command\":\"a\",\"status\":\"completed\",\"startedAtMs\":30,\"completedAtMs\":50}"
+    let two = "{\"type\":\"commandExecution\",\"id\":\"b\",\"command\":\"b\",\"status\":\"completed\",\"startedAtMs\":10,\"completedAtMs\":30}"
+    let three = "{\"type\":\"commandExecution\",\"id\":\"c\",\"command\":\"c\",\"status\":\"completed\",\"startedAtMs\":20,\"completedAtMs\":40}"
+    let unknown = "{\"type\":\"commandExecution\",\"id\":\"d\",\"command\":\"d\",\"status\":\"completed\"}"
+    engine.receive(mut a,"{\"id\":2,\"result\":{\"thread\":{\"id\":\"t\",\"turns\":[{\"id\":\"first\",\"items\":[$one,$two,$three,$unknown]},{\"id\":\"second\",\"items\":[$three]}]}}}")
+    assert a.entries.len() == 5
+    assert session.group_leader(a.entries,3,.Compact) == 0 && session.group_leader(a.entries,4,.Compact) == 4
+}
+
+test "scrollbar hover expands without reflow and dragging detaches and restores follow" {
+    let w = fixture()
+    let idle = frame(mut w,80,24)
+    assert has(idle,"▌")
+    let t = idle.tracks[0]
+    let n = w.history.rows.len()
+    mouse(mut w,idle,terminal.MOUSE_MOVE,3,79,t.top)
+    let hot = frame(mut w,80,24)
+    assert has(hot,"█") && w.history.rows.len() == n
+    mouse(mut w,hot,terminal.MOUSE_PRESS,0,78,t.top)
+    mouse(mut w,hot,terminal.MOUSE_DRAG,0,36,0)
+    assert w.a.scroll == 0 && !w.a.following && !w.select.selecting
+    mouse(mut w,hot,terminal.MOUSE_DRAG,0,79,23)
+    mouse(mut w,hot,terminal.MOUSE_RELEASE,0,79,23)
+    assert w.a.following && w.drag_track.is_empty()
+    mouse(mut w,hot,terminal.MOUSE_PRESS,0,79,t.y)
+    assert w.a.scroll < t.end
+    execute(mut w,"settings")
+    let pick = frame(mut w,36,13)
+    for hit in pick.hits {
+        if hit.action == .Scroll("picker") {
+            mouse(mut w,pick,terminal.MOUSE_PRESS,0,hit.x,hit.y)
+            mouse(mut w,pick,terminal.MOUSE_DRAG,0,hit.x,12)
+            mouse(mut w,pick,terminal.MOUSE_RELEASE,0,hit.x,12)
+        }
+    }
+    assert w.picker.top > 0 && w.selected == w.picker.top
+}
+
+test "user and plan surfaces render at each density and decorations stay out of clipboard text" {
+    let w = fixture()
+    for theme in ["Monokai","Midnight","Rose","Paper","Linen","Terminal"] {
+        w.prefs.set(.Theme,theme)
+        for density in ["Comfortable","Compact","Spacious"] {
+            w.prefs.set(.Density,density)
+            let scene = frame(mut w,108,80)
+            assert has(scene,"14:32") && w.history.rows[paint.metrics(density,80).pad].mark == paint.FOCUS
+            assert w.history.rows[0].surface == .Panel && w.history.rows[1].surface == .Panel
+            let at = 0u64
+            while at < w.history.rows.len() && !paint.row_text(w.history.rows[at]).starts_with("The activity") { at += 1 }
+            assert at < w.history.rows.len() && w.history.rows[at].surface == .Panel
+            let col = 2+w.history.rows[at].indent
+            mouse(mut w,scene,terminal.MOUSE_PRESS,0,col,at+w.chat_top)
+            mouse(mut w,scene,terminal.MOUSE_DRAG,0,col+2,at+w.chat_top)
+            mouse(mut w,scene,terminal.MOUSE_RELEASE,0,col+2,at+w.chat_top)
+            copy(mut w)
+            assert w.copying() == "The"
+        }
+    }
+    w.prefs.set(.Timestamps,"Off")
+    assert !has(frame(mut w,108,80),"14:32")
+}
+
+test "only an acknowledged implementation locks the displayed plan and every revision" {
+    let w = fixture()
+    w.a.demo = false
+    w.a.thread_id = "one"
+    mode(mut w,true)
+    let original = session.plan(w.a)
+    edit(mut w)
+    w.draft.set_text("Different revision")
+    save(mut w)
+    let at = w.view.entry
+    open_plan(mut w,at,true)
+    implement(mut w)
+    assert w.a.outbox.len() == 1
+    assert w.a.planning && !w.a.pending_plan.is_empty()
+    sync(mut w)
+    let pending = frame(mut w,108,80)
+    assert has(pending,"Submitting…") && !has(pending,"Edit plan") && !w.a.entries[at].submitted
+    engine.receive(mut w.a,"{\"id\":3,\"error\":{\"message\":\"Rejected\"}}")
+    sync(mut w)
+    open_plan(mut w,at,true)
+    assert writable(w) && w.a.planning && w.prompt.is_empty()
+    implement(mut w)
+    engine.receive(mut w.a,"{\"id\":4,\"result\":{\"turn\":{\"id\":\"ok\"}}}")
+    engine.receive(mut w.a,"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"one\",\"turn\":{\"id\":\"ok\",\"status\":\"inProgress\"}}}")
+    engine.receive(mut w.a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"one\",\"turn\":{\"id\":\"ok\",\"status\":\"interrupted\"}}}")
+    sync(mut w)
+    assert w.a.book.submissions.len() == 1 && !w.a.planning
+    assert w.a.entries[at].submitted && w.a.entries[at].text == original
+    show_version(mut w,session.Choice { label:"Revision",description:"",value:"$at/1" })
+    assert w.view.text == "Different revision" && !writable(w)
+    press(mut w,'e')
+    press(mut w,'a')
+    assert w.a.focus == .Plan
+}
+
+test "old version two review files load without submission metadata" {
+    let raw = "{\"version\":2,\"planning\":true,\"comments\":[],\"revisions\":[]}"
+    let result = try std.json.decode<session.ReviewBook>(raw)
+    assert result is .Ok(_)
+}
+
+test "expanding a long tool keeps its header and first lines in view" {
+    let w = create(prefs.defaults(),false)
+    let output = "Start of output\n"
+    for _ in 0..80 { output.push("Another line\n") }
+    output.push("End of output")
+    w.a.entries.push(session.Entry { role: .User,text: "Read the file" })
+    w.a.entries.push(session.Entry { role: .Tool,title:"cat notes",status:.Completed,text: move output })
+    w.a.activity = .Compact
+    let idle = frame(mut w,96,18)
+    assert has(idle,"1 command") && !has(idle,"of output")
+    fold_summary(mut w,1)
+    let group = frame(mut w,96,18)
+    for hit in group.hits { if hit.action == .Fold { click(mut w,hit,hit.x) } }
+    let expanded = frame(mut w,96,18)
+    assert has(expanded,"cat notes")
+    assert has(expanded,"Start of output") && !has(expanded,"End of output") && !w.a.following
+    fold_visible(mut w)
+    let closed = frame(mut w,96,18)
+    assert w.a.following && has(closed,"cat notes") && !has(closed,"of output")
+}
+
+test "MCP and dynamic tool outputs keep text and errors behind disclosure controls" {
+    let w = create(prefs.defaults(),false)
+    w.a.activity = .Compact
+    let mcp = "{\"type\":\"mcpToolCall\",\"tool\":\"get\",\"server\":\"docs\","
+    let one = "${mcp}\"id\":\"a\",\"status\":\"completed\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Search results\"},{\"type\":\"image\",\"data\":\"binary payload\"}],\"_meta\":{\"secret\":123}}}"
+    let two = "${mcp}\"id\":\"b\",\"status\":\"failed\",\"error\":{\"message\":\"Missing collection\"}}"
+    let three = "{\"type\":\"dynamicToolCall\",\"tool\":\"test\",\"id\":\"c\",\"status\":\"completed\",\"contentItems\":[{\"type\":\"inputText\",\"text\":\"Tests passed\"}]}"
+    let four = "${mcp}\"id\":\"d\",\"status\":\"completed\",\"result\":{\"content\":[],\"structuredContent\":{\"rows\":21}}}"
+    engine.receive(mut w.a,"{\"id\":2,\"result\":{\"thread\":{\"id\":\"t\",\"turns\":[{\"id\":\"first\",\"items\":[$one,$two,$three,$four]}]}}}")
+    let closed = frame(mut w,108,26)
+    assert has(closed,"4 tools") && has(closed,"1 failed") && !has(closed,"Missing collection")
+    toggle_tools(mut w)
+    let open = frame(mut w,108,26)
+    assert has(open,"Search results") && has(open,"Missing collection") && has(open,"Tests passed")
+    assert has(open,"[image]") && has(open,"rows") && !has(open,"binary payload") && !has(open,"secret")
+}
+
+test "a turn started notification alone acknowledges implementation and freezes its notes" {
+    let w = fixture()
+    w.a.demo = false
+    w.a.thread_id = "test"
+    mode(mut w,true)
+    current_plan(mut w)
+    let at = w.view.entry
+    let key = w.view.key.clone()
+    w.a.book.comments.push(session.Comment { key: key.clone(),side:"plan",body:"saved for later" })
+    implement(mut w,true)
+    engine.receive(mut w.a,"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"test\",\"turn\":{\"id\":\"accepted\",\"status\":\"inProgress\"}}}")
+    assert !w.a.planning && w.a.entries[at].submitted && w.a.book.submissions.len() == 1
+    assert !w.a.book.comments[0].checked && session.comment_count(w.a) == 0
+    assert session.comment_count(w.a,key) == 1
+    annotation(mut w,"check")
+    assert !w.a.book.comments[0].checked
+    engine.receive(mut w.a,"{\"id\":3,\"result\":{\"turn\":{\"id\":\"accepted\"}}}")
+    assert w.a.book.submissions.len() == 1
+}
+
+test "a turn Codex starts follows the finished turn's footer and keeps earlier rows cached" {
+    let w = create(prefs.defaults(),false)
+    w.a.entries.push(session.Entry { role:.User,turn:"u",text:"Question",started:1000,ended:6000 })
+    w.a.entries.push(session.Entry { role:.Assistant,turn:"u",text:"Answer" })
+    w.a.entries.push(session.Entry { role:.Assistant,turn:"g",text:"Goal step" })
+    w.a.entries.push(session.Entry { role:.Notice,turn:"g",kind:.ContextCompaction,text:"Context compacted" })
+    for _ in 0..2 {
+        let _ = frame(mut w,100,32)
+        let order: Vec<str> = []
+        for row in w.history.rows {
+            let text = paint.row_text(row).trim()
+            if !text.is_empty() { order.push(text.clone()) }
+            if text == "Context compacted" { assert row.mark == paint.BULLET && row.mark_ink == .Muted }
+        }
+        assert std.text.join(order,"|") == "Question|Answer|Worked for 5s|Goal step|Context compacted"
+        assert w.history.tail == 2
+        // Only the running turn is drawn again.
+        w.a.version += 1
+    }
+}
+
+test "replies stand out from the work before them" {
+    let w = create(prefs.defaults(),false)
+    w.a.entries.push(session.Entry { role:.User,text:"fix it" })
+    w.a.entries.push(session.Entry { role:.Tool,kind:.CommandExecution,title:"make",status:.Completed })
+    w.a.entries.push(session.Entry { role:.Tool,kind:.CommandExecution,title:"make test",status:.Failed })
+    w.a.entries.push(session.Entry { role:.Assistant,text:"All fixed" })
+    for activity in [session.Activity.Compact,.Detailed] {
+        w.a.activity = activity
+        w.a.version += 1
+        for density in ["Compact","Comfortable","Spacious"] {
+            let metrics = paint.metrics(density,40)
+            transcript.refresh(mut w.history,w.a,80,transcript.Layout { collapsed:true,times:false,metrics },mut w.diagrams)
+            let rows = w.history.rows
+            let reply = for j in 0..rows.len() { if rows[j].action == .Message { break j } } else { 0u64 }
+            assert reply > 0 && rows[reply].indent == paint.GUTTER && rows[reply].mark.is_empty()
+            let breaks = 0u64
+            while rows[reply-1-breaks].spacer { breaks += 1 }
+            assert breaks == (if density == "Spacious" { 2u64 } else { 1u64 })
+            let work = 0u64
+            for j in 0..reply {
+                if rows[j].action != .Summary && rows[j].action != .Fold { continue }
+                work += 1
+                assert rows[j].indent == 2*paint.GUTTER && !rows[j].mark.is_empty()
+                for part in rows[j].parts { assert part.fg == .Muted || part.fg == .Error || part.fg == .Runs }
+            }
+            assert work == (if activity == .Compact { 1u64 } else { 2u64 })
+            // Consecutive calls sit together.
+            if activity == .Detailed { assert !rows[reply-2-breaks].spacer }
+        }
+    }
+}

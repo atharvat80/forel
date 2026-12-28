@@ -1,0 +1,148 @@
+namespace forel
+
+// What a key, a click or a paste asked for beyond the screen itself, in the
+// order it was asked. An answer can ask for more, which is done here too.
+priv fn input_effects(mut w: desk.Workspace,out: Outlet = Outlet {}) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    record_tree(mut w)
+    while w.next() is .Some(e) {
+        match e {
+            .Attach(typed) => attach(mut w,typed)
+            .Copy(text) => copy_out(mut w,text,out)
+            .Save { path,identity } => save_export(mut w,path,identity)
+            .Links => gather_links(mut w)
+            .Reveal(link) => reveal(mut w,link)
+            .Paste => paste_clipboard(mut w)
+            .Drop { paths,text } => { let kept = dropped_images(w,paths); desk.drop_result(mut w,text,kept) }
+            // A link, the ring and a file for the editor are taken elsewhere.
+            _ => ()
+        }
+    }
+}
+// A new worktree is this conversation's once the conversation is in it.
+priv fn record_tree(mut w: desk.Workspace) needs { std.sys.Fs } {
+    if w.new_tree.is_empty() || !w.a.ready || w.a.thread_id.is_empty() || !w.a.moved_from.is_empty() || !w.a.placed { return }
+    w.new_tree = ""
+    if !platform.own_tree(std.mem.take(mut w.tree_record),w.a.thread_id) { session.notice(mut w.a,"Could not record that this worktree belongs to this conversation") }
+}
+priv fn attach(mut w: desk.Workspace,typed: str) needs { std.sys.Fs } {
+    let path = if typed.starts_with("/") || w.a.project.is_empty() || w.a.demo { typed.clone() } else { "${w.a.project}/$typed" }
+    desk.image_result(mut w,path,image_issue(path))
+}
+priv fn reveal(mut w: desk.Workspace,link: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let path = platform.locate(paint.target(link).path,w.a.project)
+    if !platform.is_file(path) || !platform.reveal(path) { w.a.hint = "Could not show the file" }
+}
+priv fn save_export(mut w: desk.Workspace,typed: str,identity: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let path = platform.locate(typed,w.a.project)
+    match platform.export(path,desk.as_markdown(w),identity) {
+        .Done => desk.export_saved(mut w,path)
+        .Exists => desk.export_taken(mut w,path,platform.identity(path),platform.spare(path))
+        .Failed => desk.export_failed(mut w)
+    }
+}
+// Leaves out the files that are not there.
+priv fn gather_links(mut w: desk.Workspace) needs { std.sys.Fs, std.sys.Env } {
+    let links: Vec<session.Choice> = []
+    for item in desk.conversation_links(w) {
+        if paint.is_file_link(item.value) && !platform.is_file(platform.locate(paint.target(item.value).path,w.a.project)) { continue }
+        links.push(item.clone())
+    }
+    desk.show_links(mut w,move links)
+}
+priv fn paste_clipboard(mut w: desk.Workspace) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let seat = platform.seat()
+    // Bracketed paste needs no program, and reaches the user's own clipboard.
+    let text = platform.pasted(seat) ?? {
+        w.a.hint = if seat.remote { "Over SSH, paste with your terminal" } else { "No clipboard program. Paste with your terminal" }
+        return
+    }
+    if !w.a.demo && desk.composing(w) && (text.is_empty() || !text.contains("\n") && desk.image_name(text)) {
+        let (picture,owned) = platform.clipboard_image()
+        if !picture.is_empty() {
+            if !owned { w.ask(.Drop { paths:[picture],text }); return }
+            if image_issue(picture).is_empty() { desk.drop_result(mut w,text,[picture]) }
+            else { let _ = platform.erase(picture); desk.drop_result(mut w,text,[]) }
+            return
+        }
+    }
+    if !text.is_empty() { desk.paste(mut w,text) }
+}
+// Publish the whole batch or roll back every private copy. Never remove a source.
+priv fn dropped_images(w: desk.Workspace,dropped: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    let paths: Vec<str> = []
+    for path in dropped {
+        let full = platform.locate(path,w.a.project)
+        if !image_issue(full).is_empty() { break }
+        let kept = platform.keep_copy(full)
+        if kept.is_empty() { break }
+        if !image_issue(kept).is_empty() { platform.discard_copy(kept); break }
+        paths.push(move kept)
+    }
+    if paths.len() == dropped.len() { return paths }
+    for path in paths { platform.discard_copy(path) }
+    []
+}
+
+// Follows the link that was chosen in this conversation, if one was. The main
+// conversation is the one the screen closes for, wherever the link was.
+priv fn follow_link(mut w: desk.Workspace,mut sides: desk.Sides) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    // The keyboard can move between the press and the release. The link is
+    // followed all the same, and at once, not when its conversation is next used.
+    let edit = follow(mut w)
+    for chat in mut sides.chats {
+        let asked = follow(mut chat)
+        if edit is .None { edit = move asked }
+    }
+    for other in mut sides.mains { let _ = other.take_link() }
+    let wanted = edit ?? { return }
+    w.ask(move wanted)
+    w.external = true
+}
+// What the terminal reports about itself. False when it is for the workspace.
+priv fn terminal_report(mut win: Window,mut w: desk.Workspace,mut sides: desk.Sides,ev: terminal.Event) -> bool {
+    // Auto blends its surfaces from the background the terminal reports.
+    if ev is terminal.Event.Background { rgb,.. } {
+        if rgb is .Some(_) && desk.set_ground(mut w,mut sides,rgb) { win.dirty = true }
+        return true
+    }
+    // The terminal can show each frame at once, so half of one is never seen.
+    if ev is terminal.Event.Mode { mode,value } {
+        terminal.encoder_on_mode(mut win.rt.enc,mode.to_u64(),value.to_u64())
+        win.rt.enc.hard_scroll = win.rt.enc.sync
+        return true
+    }
+    false
+}
+// Save and Quit can share a terminal read. No next paint is guaranteed, so
+// report failed writes before leaving the TTY.
+priv fn save_and_quit(mut w: desk.Workspace,mut sides: desk.Sides,path: platform.Places) needs { std.sys.Fs, std.sys.Clock } {
+    for other in mut sides.mains { if other.a.dirty { persist(mut other,path) } }
+    if w.prefs.dirty || w.a.dirty { persist(mut w,path) }
+    if !w.exit_confirmed { desk.guard_exit(mut w,mut sides) }
+}
+// Acts on what was read. An Enter that may be in the middle of a paste is held.
+priv fn take_events(mut win: Window,mut w: desk.Workspace,mut sides: desk.Sides,path: platform.Places)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    if win.events.is_empty() && (win.held.is_empty() || win.quiet <= desk.PAUSE) { return }
+    let events = std.mem.take(mut win.held)
+    for ev in win.events { events.push(ev) }
+    let pause = std.mem.replace(mut win.quiet,0)
+    let next = 0u64
+    while next < events.len() {
+        let run = desk.burst(mut w,mut sides,events,next,win.host.now(),pause)
+        if run > 0 { next += run; win.dirty = true; continue }
+        if desk.holds_enter(mut w,mut sides,events,next,win.host.now()) { win.held.push(events[next]); break }
+        let ev = events[next]
+        next += 1
+        if terminal_report(mut win,mut w,mut sides,ev) { continue }
+        desk.dispatch(mut w,mut sides,win.scene,ev,win.rt.rx,win.host.now())
+        // A cut or paste must finish before the next key in the same input batch.
+        if sides.focused { input_effects(mut sides.chats[sides.current],outlet(win.rt.caps)) }
+        else { input_effects(mut w,outlet(win.rt.caps)) }
+        follow_link(mut w,mut sides)
+        win.dirty = true
+        if !w.a.quit { continue }
+        save_and_quit(mut w,mut sides,path)
+        if w.a.quit { break }
+    }
+}

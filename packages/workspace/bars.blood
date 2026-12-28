@@ -1,0 +1,181 @@
+namespace desk
+
+// Bars fill from both ends. These put a button at an end and move that end.
+priv fn right_button(mut s: paint.Scene,mut edge: u64,y: u64,label: str,action: paint.Action,ink: paint.Ink,gap: u64 = 2,bg: paint.Ink = .Base,keyed: bool = false) {
+    edge -= paint.width(label)
+    s.button(edge,y,label,action,ink,bg,0,keyed)
+    edge -= gap
+}
+priv fn left_button(mut s: paint.Scene,mut x: u64,y: u64,label: str,action: paint.Action,ink: paint.Ink,gap: u64 = 3,bg: paint.Ink = .Base,keyed: bool = false) {
+    s.button(x,y,label,action,ink,bg,0,keyed)
+    x += paint.width(label)+gap
+}
+
+priv fn side_header(mut s: paint.Scene,w: Workspace) {
+    let edge = s.cols-2
+    let choice = "Side ${w.a.side.serial} ${paint.disclosure(true)}"
+    s.button(2,0,choice,.Side(.Choose),if w.passive { .Muted } else { .Bright },.Base)
+    right_button(mut s,mut edge,0,"Close",.Side(.Close),.Muted)
+    right_button(mut s,mut edge,0,"Hide",.Side(.Hide),.Muted,0)
+    let label = if w.peer.contains("Waiting") { "Main needs input" } else { w.peer.clone() }
+    let begin = 4+paint.width(choice)
+    s.button(begin,0,peer_label(label,paint.sub(edge,begin+2)),if label.starts_with("Side") { .Side(.Attention) } else { .Side(.Toggle) },if label.contains("needs") { .Gold } else { .Muted },.Base)
+}
+
+// Keep the project and conversation actionable even with Sessions hidden.
+priv fn header_name(mut s: paint.Scene,w: Workspace,edge: u64) {
+    let title = if w.a.entries.is_empty() && w.a.tag.is_empty() { "" } else { thread_title(w).replace("\n"," ") }
+    if w.sessions_visible {
+        if !title.is_empty() { s.button(2,0,ui.tokens.fit(title,paint.min(72,paint.sub(edge,4)),.Right),.ThreadActions,.Bright,.Base) }
+        return
+    }
+    let end = edge
+    if s.cols >= 60 && end >= 28 && !w.passive { right_button(mut s,mut end,0,"Settings",.Settings,.Muted) }
+    let project = if w.project.is_empty() { w.a.project.clone() } else { w.project.clone() }
+    let room = paint.sub(end,4)
+    let reserve = paint.min(paint.width(title),room/2)
+    let label = if project.is_empty() { "forel" } else { project.clone() }
+    let name = ui.tokens.fit(label,paint.min(32,room-reserve),.Right)
+    s.button(2,0,name,.Sessions,.Bright,.Base)
+    let x = 4+paint.width(name)
+    let thread = ui.tokens.fit(title,paint.min(72,paint.sub(end,x)),.Right)
+    let spare = paint.sub(end,x+paint.width(thread)+2)
+    if spare >= 6 && !w.a.branch.is_empty() {
+        let branch = ui.tokens.fit(w.a.branch,spare,.Right)
+        s.put(x,0,spare,branch,.Soft)
+        x += paint.width(branch)+2
+    }
+    if !thread.is_empty() { s.button(x,0,thread,.ThreadActions,.Bright,.Base) }
+}
+
+// Where you are and which modes are on. Everything else is a command.
+priv fn header(mut s: paint.Scene, w: Workspace) {
+    s.header_height = 1
+    if w.a.side.serial != 0 { side_header(mut s,w); return }
+    let edge = s.cols-2
+    // A short window has no line of its own for other threads.
+    if w.chat_top <= 1 && w.background.contains("input") { right_button(mut s,mut edge,0,if s.cols < 60 { "? Input" } else { "? Needs input" },.Sessions,.Gold) }
+    // The footer names the mode. Without a footer, Plan still needs a label.
+    if w.a.planning && !status_visible(w) { right_button(mut s,mut edge,0,if s.cols < 60 { "Plan ${paint.CLEAR}" } else { "Plan mode ${paint.CLEAR}" },.Mode,mode_ink(w)) }
+    let count = session.comment_count(w.a)
+    if count > 0 && edge > 40 { right_button(mut s,mut edge,0,if count == 1 { "1 comment" } else { "$count comments" },.Comments,.Muted) }
+    if !w.peer.is_empty() {
+        let alert = w.peer.contains("needs")
+        right_button(mut s,mut edge,0,peer_label(w.peer,paint.sub(edge,14)),if alert { .Side(.Attention) } else { .Side(.Toggle) },if alert { .Gold } else { .Muted })
+    }
+    header_name(mut s,w,edge)
+}
+
+// A narrow header keeps the name and the mark, not half a word.
+priv fn peer_label(text: str,room: u64) -> str {
+    if paint.width(text) <= room { return text.clone() }
+    if text.ends_with(" needs input") { return ui.tokens.fit("? ${text[0..text.len()-12]}",room,.Right) }
+    ui.tokens.fit(text,room,.Right)
+}
+
+priv fn status(w: Workspace) -> str {
+    if w.a.offline { "Disconnected" }
+    else if w.a.closing { "Closing" }
+    else if !w.a.away.is_empty() { if w.a.away == engine.ARCHIVED { "Archived" } else if w.a.away == engine.DELETED { "Deleted" } else { "Not open" } }
+    else if !w.a.pages.thread.is_empty() { "Loading older history…" }
+    else if !w.a.ready { "Connecting" }
+    else if w.a.stopping { "Stopping" }
+    else if !w.a.requests.is_empty() { "Waiting for you" }
+    else if session.recapping(w.a) { "Summarizing" }
+    else if w.a.reviewing { "Reviewing" }
+    else if w.a.busy { "Working" }
+    else if w.a.demo { "Replay" }
+    else { "Ready" }
+}
+
+priv fn status_visible(w: Workspace) -> bool {
+    w.prefs.value(.Status) != "Hidden"
+}
+// Work that is only in memory, or a file that can't be used.
+priv fn unsaved(w: Workspace) -> str {
+    if w.review_failed && !w.notes_file.issue.is_empty() { return w.notes_file.issue.clone() }
+    if w.prefs_failed && !w.prefs.file.issue.is_empty() { return w.prefs.file.issue.clone() }
+    if w.review_failed || w.prefs_failed { "Unsaved    Ctrl-R Retry" } else { "" }
+}
+priv fn file_issue(w: Workspace) -> str {
+    if !w.notes_file.issue.is_empty() { return w.notes_file.issue.clone() }
+    if !w.prefs.file.issue.is_empty() { return w.prefs.file.issue.clone() }
+    if !w.notes_file.copy.is_empty() { return "Notes changed in another window. ${yours(w.notes_file)}" }
+    ""
+}
+priv fn yours(file: session.Local) -> str {
+    let parts = file.copy.split("/")
+    "Yours are in ${parts[parts.len()-1]}"
+}
+// Working and waiting have their own line. Name only unusual states here.
+priv fn state_segment(mut s: paint.Scene,w: Workspace,mut x: u64,y: u64) {
+    let state = status(w)
+    if state != "Ready" && (state == "Disconnected" || !w.a.ready || state == "Closing" || !w.a.away.is_empty() || state == "Replay" || w.a.focus != .Chat) {
+        let ink: paint.Ink = if !w.prefs.on(.Colors) { paint.Ink.Text } else if w.a.offline { .Error } else if w.a.requests.is_empty() { .Muted } else { .Gold }
+        let label = if w.a.demo { if w.replay.playing { "Ⅱ Replay" } else { "▷ Replay" } } else { state.clone() }
+        left_button(mut s,mut x,y,label,if w.a.demo { .Play } else { .Status },ink)
+    }
+}
+// The provider goes first when there is little room, then Fast, then the effort.
+priv fn model_segment(mut s: paint.Scene,w: Workspace,mut x: u64,y: u64,edge: u64) {
+    let main = w.a.side.serial == 0
+    let effort = if w.a.effort.is_empty() { "auto" } else { ui.tokens.fit(w.a.effort,10,.Right) }
+    let show_effort = edge >= x+paint.width(effort)+12
+    let fast = engine.fast(w.a) && edge >= x+paint.width(effort)+18
+    let reserve = if show_effort { paint.width(effort)+2+(if fast { 5u64 } else { 0 }) } else { 0u64 }
+    let model = ui.tokens.fit(w.a.model,paint.min(paint.sub(edge,x+reserve),36),.Right)
+    if main && w.prefs.value(.Status) == "Full" && !w.a.provider.is_empty() {
+        let provider = ui.tokens.fit(w.a.provider,16,.Right)
+        if x+paint.width(provider)+paint.width(model)+reserve+18 <= edge { left_button(mut s,mut x,y,provider,.Provider,.Muted,1) }
+    }
+    left_button(mut s,mut x,y,model,if main { .Model } else { .Inside },.Text,1)
+    if show_effort { left_button(mut s,mut x,y,effort,if main { .Effort } else { .Inside },.Muted,0) }
+    if fast { s.button(x+1,y,"Fast",if main { .Fast } else { .Inside },if w.prefs.on(.Colors) { .Accent } else { .Text },.Base); x += 5 }
+    x += 3
+}
+// The Inspector has the same number, with more about it.
+priv fn context_segment(mut s: paint.Scene,w: Workspace,x: u64,y: u64,edge: u64) {
+    if w.usage_visible { return }
+    if w.a.usage.context is .Some(used) && w.a.usage.capacity is .Some(limit) && limit > 0 {
+        let pct = percent_used(used,limit)
+        let ink: paint.Ink = if !w.prefs.on(.Colors) { .Muted } else if pct >= 90 { .Error } else if pct >= 75 { .Gold } else { .Muted }
+        let label = "$pct% context"
+        let at = x
+        if at+paint.width(label) > edge { label = "Ctx $pct%" }
+        // Keep the number when even the abbreviated label cannot fit.
+        if at+paint.width(label) > edge { label = "$pct%" }
+        if at+paint.width(label) <= edge { left_button(mut s,mut at,y,label,.Usage,ink) }
+        if w.prefs.value(.Status) == "Full" && w.a.token_count > 0 {
+            let total = "${session.abbreviated(w.a.token_count)} tokens"
+            if s.cols >= 96 && at+paint.width(total) <= edge { s.put(at,y,paint.width(total),total,.Muted) }
+        }
+    }
+}
+priv fn footer(mut s: paint.Scene, w: Workspace) {
+    let y = s.rows-1
+    if w.prefs_failed && !w.review_failed && (w.a.focus != .Chat || w.feedback.open) {
+        s.put(2,y,s.cols-4,unsaved(w),.Gold,.Base,true)
+        return
+    }
+    if !status_visible(w) { return }
+    let main = w.a.side.serial == 0
+    // Keys on the right, facts on the left. The keys go first, then the
+    // facts in this order: context, effort, model. The mode always stays.
+    let edge = draft_keys(mut s,w,y,s.cols-2)
+    let here = w.a.focus == .Chat && !w.feedback.open && !w.pane_focus
+    let idle = here && edge == s.cols-2 && main && w.a.ready && !w.a.offline && !w.a.busy && w.a.requests.is_empty() && s.cols >= 60
+    if idle { right_button(mut s,mut edge,y,"Ctrl-P commands",.Palette,.Muted,3,.Base,true) }
+    let x = 2u64
+    if main {
+        left_button(mut s,mut x,y,mode_label(w),.Mode,if w.prefs.on(.Colors) { mode_ink(w) } else { .Text })
+        let need = 78+paint.min(paint.width(w.a.model),36)+paint.min(paint.width(w.a.effort),10)
+        if idle && s.cols >= need-16 && w.a.focus == .Chat && draft_free(w) { right_button(mut s,mut edge,y,"Shift-Tab mode",.Mode,.Muted,3,.Base,true) }
+    }
+    let voice = voice_label(w)
+    if main && !voice.is_empty() { left_button(mut s,mut x,y,voice,.VoiceMute,if w.a.voice.muted || !w.prefs.on(.Colors) { .Text } else { .Error }) }
+    state_segment(mut s,w,mut x,y)
+    if w.vim_normal && w.a.focus == .Chat { s.put(x,y,6,"NORMAL",.Accent,.Base,true); x += 9 }
+    else if w.prefs.on(.Vim) && w.a.busy && w.a.focus == .Chat { s.put(x,y,10,"Esc Normal",.Muted); x += 13 }
+    if !w.a.model.is_empty() && edge > x+4 { model_segment(mut s,w,mut x,y,edge) }
+    context_segment(mut s,w,x,y,edge)
+}

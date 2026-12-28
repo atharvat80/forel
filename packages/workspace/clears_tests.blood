@@ -1,0 +1,109 @@
+namespace desk
+
+priv fn shot(n: str) -> str { "/tmp/$n.png" }
+priv fn prompt_with(text: str,image: str) -> Bench {
+    let b = idle_bench()
+    b.write(text)
+    b.w.a.attachments.push(shot(image))
+    b
+}
+priv fn holds(b: Bench,text: str,images: Vec<str>) -> bool {
+    if b.w.prompt.text() != text || b.w.a.attachments.len() != images.len() { return false }
+    for i in 0..images.len() { if b.w.a.attachments[i] != shot(images[i]) { return false } }
+    true
+}
+
+test "undoing an edit made after a clear does not attach what the clear removed" {
+    let b = prompt_with("first","a")
+    b.tap('c',CTRL)
+    assert holds(b,"",[])
+    b.write("B")
+    b.tap(terminal.KEY_BACKSPACE)
+    b.tap('z',CTRL)
+    assert holds(b,"B",[])
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox[0].contains("\"text\":\"B\"") && !b.w.a.outbox[0].contains("localImage")
+}
+
+test "undo and redo of a clear move its images both ways" {
+    let ways: Vec<(u32,u8)> = [('z',CTRL),('z',terminal.MOD_SUPER),('u',0)]
+    for (code,mods) in ways {
+        let b = prompt_with("look here","a")
+        b.w.prefs.set(.Vim,"On")
+        b.tap('c',CTRL)
+        assert holds(b,"",[])
+        b.w.vim_normal = mods == 0
+        b.tap(code,mods)
+        assert holds(b,"look here",["a"])
+        b.tap('y',CTRL)
+        assert holds(b,"",[])
+        b.tap(code,mods)
+        assert holds(b,"look here",["a"])
+    }
+    // The images are in the message that is sent, once each.
+    let b = prompt_with("look here","a")
+    b.tap('c',CTRL)
+    b.tap('z',CTRL)
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox[0].contains(shot("a")) && b.w.a.outbox[0].contains("look here")
+}
+
+test "a clear of images alone is undone and redone like any other" {
+    let b = idle_bench()
+    b.w.a.attachments.push(shot("a"))
+    b.tap('c',CTRL)
+    assert holds(b,"",[])
+    b.write("two")
+    b.tap('z',CTRL)
+    assert holds(b,"",[])
+    b.tap('z',CTRL)
+    assert holds(b,"",["a"])
+    b.tap('y',CTRL)
+    assert holds(b,"",[])
+    b.tap('y',CTRL)
+    assert holds(b,"two",[])
+    b.tap('z',CTRL)
+    b.tap('z',CTRL)
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox[0].contains(shot("a"))
+}
+
+test "each of two clears returns its own images" {
+    let b = prompt_with("one","a")
+    b.tap('c',CTRL)
+    b.write("x")
+    b.w.a.attachments.push(shot("b"))
+    b.tap('c',CTRL)
+    b.w.a.attachments.push(shot("c"))
+    b.tap('c',CTRL)
+    assert holds(b,"",[])
+    b.tap('z',CTRL)
+    assert holds(b,"",["c"])
+    b.tap('y',CTRL)
+    b.tap('z',CTRL)
+    // An image removed by hand after the undo stays removed.
+    remove_image(mut b.w,0)
+    b.tap('z',CTRL)
+    assert holds(b,"x",["b"])
+    b.tap('z',CTRL)
+    assert holds(b,"",["b"])
+    b.tap('z',CTRL)
+    assert holds(b,"one",["b","a"])
+    b.tap('y',CTRL)
+    assert holds(b,"",["b"])
+    b.tap('y',CTRL)
+    b.tap('y',CTRL)
+    b.tap('y',CTRL)
+    assert holds(b,"",[])
+}
+
+test "sending a message forgets the images cleared before it" {
+    let b = prompt_with("one","a")
+    b.tap('c',CTRL)
+    b.write("two")
+    b.tap(terminal.KEY_ENTER)
+    session.finish_turn(mut b.w.a)
+    b.wait(5000)
+    b.tap('z',CTRL)
+    assert holds(b,"",[])
+}

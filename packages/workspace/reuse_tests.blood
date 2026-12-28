@@ -1,0 +1,116 @@
+namespace desk
+
+// A thread as Codex opens it, for the choices that the current one has.
+priv fn open_blank(id: str,picks: session.Picks,reviewer: str = "") -> Workspace {
+    let w = create(prefs.defaults(),false)
+    w.a.ready = true
+    w.a.client = 9
+    w.a.launched = "/work"
+    engine.start_thread(mut w.a,picks,reviewer,"")
+    answer_open(mut w,id)
+    w
+}
+priv fn given(p: std.json.Value,key: str,normal: str) -> str { let v = p.get(key) ?? .Null; v.as_str() ?? normal }
+// Codex reports what it was given, and otherwise its own configuration.
+priv fn answer_open(mut w: Workspace,id: str) {
+    let sent = w.a.outbox[w.a.outbox.len()-1].clone()
+    let call = std.json.Value.parse(sent) ?? .Null
+    let rid = (call.get("id") ?? .Null).encode()
+    let p = call.get("params") ?? .Null
+    engine.receive(mut w.a,"{\"id\":$rid,\"result\":{\"thread\":{\"id\":\"$id\",\"turns\":[]},\"cwd\":\"/work\",\"model\":\"${given(p,"model","m1")}\",\"modelProvider\":\"p\",\"reasoningEffort\":\"medium\",\"serviceTier\":\"${given(p,"serviceTier","")}\",\"approvalPolicy\":\"${given(p,"approvalPolicy","on-request")}\",\"approvalsReviewer\":\"${given(p,"approvalsReviewer","user")}\",\"activePermissionProfile\":{\"id\":\"${given(p,"permissions",":workspace")}\"}}}")
+    sync(mut w)
+    w.a.outbox.clear()
+}
+// The next request, whatever its ID and thread.
+priv fn first_message(mut w: Workspace) -> str {
+    w.a.outbox.clear()
+    w.prompt.set_text("go")
+    submit(mut w)
+    if w.a.outbox.len() != 1 { return "${w.a.outbox.len()} requests" }
+    let line = w.a.outbox[0].clone()
+    let at = line.find("\"input\"") ?? { return line }
+    line[at..].clone()
+}
+priv fn used(id: str,picks: session.Picks,reviewer: str = "") -> Workspace {
+    let w = open_blank(id,picks,reviewer)
+    w.a.entries.push(session.Entry { role:.User,text:"Hello" })
+    w
+}
+
+// `staged` means chosen after the blank thread started, without sending anything.
+priv fn reuse(old: session.Picks,now: session.Picks,staged: bool) {
+    let blank = open_blank("blank",if staged { session.Picks {} } else { old.clone() })
+    if staged {
+        if !old.model.is_empty() { engine.pick_model(mut blank.a,old.model); engine.pick_effort(mut blank.a,"high") }
+        if !old.permission.is_empty() { engine.pick_permission(mut blank.a,old.permission) }
+        if !old.policy.is_empty() { engine.pick_policy(mut blank.a,old.policy) }
+        mode(mut blank,true)
+    }
+    let w = used("one",now)
+    let d = Sides {}
+    d.mains.push(move blank)
+    w.navigation = "new"
+    change_thread(mut w,mut d)
+    if staged { assert w.a.thread_id == "blank" }
+    if w.a.thread_id.is_empty() { answer_open(mut w,"new") }
+    let fresh = open_blank("fresh",now)
+    assert first_message(mut w) == first_message(mut fresh)
+}
+
+test "the first message of a reused blank thread is that of a new one" {
+    let kinds = [session.Picks {},session.Picks { policy:"untrusted" },
+        session.Picks { model:"m2",effort:.Some("high"),permission:":read-only",policy:"never",tier:"priority" }]
+    for old in kinds { for now in kinds { reuse(old,now,false); reuse(old,now,true) } }
+}
+
+test "a drafted blank thread is reused only with the same choices" {
+    let read = session.Picks { permission:":read-only" }
+    for (picks,reviewer,provider,same) in [(session.Picks {},"","p",true),(read,"","p",false),(session.Picks {},"auto_review","p",false),(session.Picks {},"","q",false)] {
+        let blank = open_blank("blank",picks,reviewer)
+        blank.a.provider = provider.clone()
+        blank.prompt.set_text("mine")
+        let w = used("one",session.Picks {})
+        let d = Sides {}
+        d.mains.push(move blank)
+        w.navigation = "new"
+        change_thread(mut w,mut d)
+        assert (w.a.thread_id == "blank") == same
+        if same { assert w.prompt.text() == "mine" }
+        else { assert w.prompt.is_empty() && d.mains[0].prompt.text() == "mine" && w.a.outbox.len() == 1 }
+    }
+}
+
+test "settings that changed since the start rule a blank thread out" {
+    let blank = open_blank("blank",session.Picks {})
+    engine.receive(mut blank.a,"{\"method\":\"thread/settings/updated\",\"params\":{\"threadId\":\"blank\",\"threadSettings\":{\"model\":\"m9\"}}}")
+    let w = used("one",session.Picks {})
+    let d = Sides {}
+    d.mains.push(move blank)
+    w.navigation = "new"
+    change_thread(mut w,mut d)
+    assert w.a.thread_id.is_empty() && d.mains.len() == 2
+}
+
+test "clear never lands on a draft" {
+    let w = used("one",session.Picks {})
+    let d = Sides {}
+    let blank = open_blank("blank",session.Picks {})
+    blank.prompt.set_text("mine")
+    d.mains.push(move blank)
+    execute(mut w,"clear")
+    change_thread(mut w,mut d)
+    assert w.a.thread_id.is_empty() && draft_free(w) && w.a.outbox.len() == 1 && d.mains[0].prompt.text() == "mine"
+    // The draft can also be in the thread on screen.
+    let here = open_blank("here",session.Picks {})
+    here.a.attachments.push("a.png")
+    let e = Sides {}
+    execute(mut here,"clear")
+    change_thread(mut here,mut e)
+    assert here.a.thread_id.is_empty() && draft_free(here) && e.mains.len() == 1 && e.mains[0].a.attachments.len() == 1
+    // A clean one is good enough, also twice.
+    let clean = open_blank("clean",session.Picks {})
+    execute(mut clean,"clear")
+    let f = Sides {}
+    change_thread(mut clean,mut f)
+    assert clean.a.thread_id == "clean" && f.mains.is_empty() && clean.a.outbox.is_empty()
+}

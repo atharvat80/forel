@@ -1,0 +1,346 @@
+namespace desk
+
+priv fn conversations_in(b: Bench) -> str {
+    let out: Vec<str> = []
+    for r in b.d.panes.left.lines { if r.action == "thread" { out.push(r.value.clone()) } }
+    std.text.join(out,",")
+}
+priv fn pane_row(p: Panel,action: str,value: str = "") -> u64 {
+    for i in 0..p.lines.len() { if p.lines[i].action == action && (value.is_empty() || p.lines[i].value == value) { return i } }
+    p.lines.len()
+}
+priv fn press_row(mut b: Bench,i: u64,x: u64) {
+    let s = b.draw()
+    let _ = panel_mouse(mut b.w,mut b.d,s,terminal.MOUSE_PRESS,0,x,s.header_height+1+i-b.d.panes.left.top)
+    let _ = panel_mouse(mut b.w,mut b.d,s,terminal.MOUSE_RELEASE,0,x,s.header_height+1+i-b.d.panes.left.top)
+    let _ = b.draw()
+}
+priv fn three_threads() -> Bench {
+    let b = quiet_bench(120,34)
+    b.d.mains.push(other_thread("two",true))
+    b.d.mains.push(other_thread("three",true))
+    // Codex can stop a turn only once it has an ID, so leaving waits for that.
+    for other in mut b.d.mains { other.a.turn_id = "u" }
+    let _ = b.draw()
+    b
+}
+
+test "Sessions keeps the open thread, waiting thread, cursor and pointer distinct" {
+    let b = three_threads()
+    b.w.a.tag = "one"
+    b.w.a.busy = true
+    b.w.a.turn_id = "u"
+    b.d.mains[0].a.tag = "two"
+    b.d.mains[1].a.tag = "three"
+    b.d.mains[1].a.busy = false
+    engine.receive(mut b.d.mains[0].a,RUN.replace("\"t\"","\"id-two\""))
+    b.d.panes.focus = "left"
+    let _ = b.draw()
+    b.d.panes.left.cursor = pane_row(b.d.panes.left,"thread","id-two")
+    for cols in [140u64,80,160] {
+        b.cols = cols
+        let before = b.draw()
+        let y = before.header_height+1+pane_row(b.d.panes.left,"thread","id-three")-b.d.panes.left.top
+        let _ = panel_mouse(mut b.w,mut b.d,before,terminal.MOUSE_MOVE,0,6,y)
+        let s = b.draw()
+        let current = for r in s.runs { if r.x == 4 && r.text == "one" { break r.bold && r.decoration == .Plain } } else { false }
+        let waiting = for r in s.runs { if r.x == 2 && r.text == "! " { break r.fg == .Gold && r.bg == .Select } } else { false }
+        let pointed = for r in s.runs { if r.x == 4 && r.text == "three" { break r.bg == .Hover } } else { false }
+        assert current && waiting && pointed && reads(s,"${paint.RUNNING} one")
+        let cursor = before.header_height+1+b.d.panes.left.cursor-b.d.panes.left.top
+        assert b.d.panes.left.lines[b.d.panes.left.cursor].value == "id-two" && cursor != y
+        let marked = for r in s.runs { if r.x == 0 && r.text == paint.FOCUS { break r.y == cursor } } else { false }
+        assert marked
+        let grid = terminal.new_grid(cols,b.rows)
+        paint.draw(s,mut grid,false,.Mono)
+        let here = s.header_height+1+pane_row(b.d.panes.left,"thread","t")-b.d.panes.left.top
+        let title = terminal.cell_style(grid,4,here).attr.bits
+        assert title & terminal.ATTR_BOLD.bits != 0 && title & terminal.ATTR_UNDERLINE.bits == 0
+        assert terminal.cell_style(grid,4,cursor).attr.bits & terminal.ATTR_REVERSE.bits != 0
+        assert terminal.cell_style(grid,4,y).attr.bits & terminal.ATTR_REVERSE.bits == 0
+    }
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.thread_id == "id-two" && !b.w.a.requests.is_empty()
+}
+
+test "Sessions lends focus to Settings and returns to the same thread on dismissal" {
+    for cols in [80u64,140] {
+        let b = three_threads()
+        b.cols = cols
+        chord(mut b,'b')
+        let target = b.d.panes.left.lines[b.d.panes.left.cursor].value.clone()
+        b.tap(',')
+        assert !b.w.menu.is_empty() && b.d.panes.focus.is_empty() && !b.d.panes.drawer
+        b.tap(terminal.KEY_ESCAPE)
+        assert b.w.menu.is_empty() && b.d.panes.focus == "left" && b.d.panes.left.lines[b.d.panes.left.cursor].value == target
+        assert b.d.panes.drawer == (cols == 80)
+        b.tap(',')
+        b.w.prefs.set(.Panes,"Inspector")
+        b.tap(terminal.KEY_ESCAPE)
+        assert b.d.panes.focus.is_empty() && !b.d.panes.drawer && b.d.panes.dock_left == 0
+    }
+}
+
+test "a choice in a pane's dialog gives the keyboard to the draft" {
+    for cols in [80u64,140] {
+        let b = three_threads()
+        b.cols = cols
+        chord(mut b,'b')
+        b.d.panes.left.cursor = pane_row(b.d.panes.left,"thread","t")
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.menu == THREAD_MENU
+        // Going back returns to the row.
+        b.tap(terminal.KEY_ESCAPE)
+        assert b.w.menu.is_empty() && b.d.panes.focus == "left"
+        // Copying the ID is done, so what is typed next is for Codex.
+        b.tap(terminal.KEY_ENTER)
+        b.tap(terminal.KEY_DOWN)
+        b.tap(terminal.KEY_DOWN)
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.menu.is_empty() && b.w.copying() == "t" && b.d.panes.focus.is_empty() && !b.d.panes.drawer
+        b.write("hello")
+        assert b.w.prompt.text() == "hello"
+        // An earlier choice does not count for the next dialog.
+        b.w.prompt.set_text("")
+        chord(mut b,'b')
+        b.tap(',')
+        b.tap(terminal.KEY_ESCAPE)
+        assert b.d.panes.focus == "left"
+    }
+}
+
+test "conversations keep their places while you switch and they work" {
+    let b = three_threads()
+    let order = conversations_in(b)
+    let rows = b.d.panes.left.lines.len()
+    assert order.contains("id-two,id-three") && !reads(b.draw(),"Working  ")
+    for name in ["id-two","id-three","t","id-three","id-two"] {
+        let at = pane_row(b.d.panes.left,"thread",name)
+        press_row(mut b,at,6)
+        assert b.w.a.thread_id == name && conversations_in(b) == order
+        // Nothing moves, not even by a line.
+        assert pane_row(b.d.panes.left,"thread",name) == at && b.d.panes.left.lines[at].current
+        if name != "t" { assert b.d.panes.left.lines.len() == rows }
+    }
+    b.w.a.busy = false
+    for other in mut b.d.mains { other.a.busy = !other.a.busy }
+    let _ = b.draw()
+    assert conversations_in(b) == order
+}
+
+test "a new conversation goes to the end of the list and a closed one leaves the rest" {
+    let b = three_threads()
+    let order = conversations_in(b)
+    b.d.mains.push(other_thread("four"))
+    let _ = b.draw()
+    assert conversations_in(b) == "$order,id-four"
+    let gone = for i in 0..b.d.mains.len() { if b.d.mains[i].a.thread_id == "id-three" { break i } } else { 0u64 }
+    let _ = b.d.mains.remove(gone) ?? { return }
+    let _ = b.draw()
+    assert conversations_in(b) == "$order,id-four".replace(",id-three","")
+}
+
+test "Enter in Sessions goes to another open conversation right away" {
+    let ways: Vec<(u64,u32)> = [(160,'b'),(160,'t'),(80,'b')]
+    for (cols,key) in ways {
+        let b = three_threads()
+        b.cols = cols
+        let _ = b.draw()
+        let from = b.w.a.thread_id.clone()
+        chord(mut b,key)
+        // Enter can follow before anything is drawn.
+        if key == 't' { b.tap(terminal.KEY_ENTER); let _ = b.draw(); assert b.w.a.thread_id != from && b.w.menu.is_empty(); continue }
+        let _ = b.draw()
+        let row = b.d.panes.left.lines[b.d.panes.left.cursor].clone()
+        assert b.d.panes.focus == "left" && row.action == "thread" && !row.current
+        b.tap(terminal.KEY_ENTER)
+        let _ = b.draw()
+        assert b.w.a.thread_id == row.value && b.w.a.thread_id != from && b.d.panes.focus.is_empty() && b.w.menu.is_empty()
+    }
+    // Alone, there is nowhere to go, so it starts at the heading.
+    let b = quiet_bench(160,40)
+    let _ = b.draw()
+    chord(mut b,'b')
+    let _ = b.draw()
+    assert b.d.panes.left.lines[b.d.panes.left.cursor].heading
+}
+
+test "the home screen takes its place only when it is used" {
+    let w = new_thread("home")
+    let d = Sides {}
+    w.home = true
+    place_threads(mut w,mut d)
+    assert w.place == 0
+    let other = other_thread("opened")
+    std.mem.swap(mut w,mut other)
+    d.mains.push(move other)
+    place_threads(mut w,mut d)
+    assert w.place == 1 && d.mains[0].place == 0
+    d.mains[0].a.entries.push(session.Entry { role:.User,text:"Go" })
+    place_threads(mut w,mut d)
+    assert d.mains[0].place == 2 && open_order(w,d)[0] == 1 && open_order(w,d)[1] == 0
+}
+
+test "the search has a row of its own between New thread and the past conversations" {
+    for cols in [80u64,105,120,172] {
+        let b = quiet_bench(cols,30)
+        chord(mut b,'b')
+        let _ = b.draw()
+        let new = pane_row(b.d.panes.left,"new")
+        let at = pane_row(b.d.panes.left,"search")
+        let recent = pane_row(b.d.panes.left,"section","recent")
+        assert new == pane_row(b.d.panes.left,"thread")+1 && at == new+2 && recent == at+2 && b.d.panes.left.lines[new+1].spacer
+        assert reads(b.draw(),"${paint.SEARCH} Search sessions") && has(b.draw(),"New thread")
+        assert b.d.panes.left.lines[at].visual.parts[0].fg == .Text
+        let rows = b.d.panes.left.lines.len()
+        let width = if b.d.panes.dock_left > 0 { b.d.panes.dock_left-1 } else { cols }
+        // Any place on the row starts it, and New thread stays.
+        for x in [2u64,width/2,width-3] {
+            press_row(mut b,at,x)
+            assert b.d.panes.search && b.w.navigation.is_empty() && b.d.panes.left.cursor == at && b.d.panes.left.lines.len() == rows
+            b.write("zz")
+            assert b.d.panes.query.text() == "zz" && reads(b.draw(),"zz▏") && has(b.draw(),"New thread")
+            // The button at the end of the row gives up the search.
+            press_row(mut b,pane_row(b.d.panes.left,"search"),width-3)
+            assert !b.d.panes.search && b.d.panes.query.is_empty() && pane_row(b.d.panes.left,"search") == at && b.d.panes.left.cursor == at
+        }
+        // After a click, typing goes to the composer. This is the keyboard's way.
+        chord(mut b,'b')
+        b.tap('/')
+        assert b.d.panes.search && has(b.draw(),"New thread")
+        b.write("t")
+        b.tap(terminal.KEY_ESCAPE)
+        assert !b.d.panes.search && b.d.panes.query.is_empty() && b.d.panes.focus == "left" && b.d.panes.left.cursor == at
+        // From its row the results are one step down and New thread one step up.
+        b.tap(terminal.KEY_ENTER)
+        assert b.d.panes.search
+        b.tap(terminal.KEY_ESCAPE)
+        b.tap(terminal.KEY_DOWN)
+        assert b.d.panes.left.cursor == recent
+        b.tap(terminal.KEY_UP)
+        b.tap(terminal.KEY_UP)
+        assert b.d.panes.left.cursor == new
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.navigation == "new" || b.w.a.thread_id != "t"
+    }
+}
+
+test "a short window leaves out the blank row above the search" {
+    let b = quiet_bench(120,22)
+    let at = pane_row(b.d.panes.left,"search")
+    assert at < b.d.panes.left.lines.len() && at == pane_row(b.d.panes.left,"new")+1
+}
+
+test "the search finds sessions when Recent is folded or turned off" {
+    for off in [false,true] {
+        let b = quiet_bench(120,34)
+        earlier(mut b,3)
+        if off { b.w.prefs.set(.Recent,"Off") } else { expand_section(mut b.d.panes.left,"recent",false) }
+        let _ = b.draw()
+        assert pane_row(b.d.panes.left,"resume") == b.d.panes.left.lines.len()
+        press_row(mut b,pane_row(b.d.panes.left,"search"),4)
+        b.write("websocket")
+        assert pane_row(b.d.panes.left,"resume","old-2") < b.d.panes.left.lines.len()
+        // The list of matches is still asked for.
+        let sent = b.w.a.outbox.len()
+        let _ = tick_panes(mut b.w,mut b.d,b.now)
+        b.wait(250)
+        let _ = tick_panes(mut b.w,mut b.d,b.now)
+        assert b.w.a.outbox.len() == sent+1 && b.w.a.outbox[sent].contains("\"searchTerm\":\"websocket\"")
+    }
+}
+
+test "New thread stays when Open is folded" {
+    let b = quiet_bench(120,30)
+    expand_section(mut b.d.panes.left,"open",false)
+    let _ = b.draw()
+    assert conversations_in(b).is_empty() && pane_row(b.d.panes.left,"new") < b.d.panes.left.lines.len()
+}
+
+test "the title, its row and the Inspector open the same actions" {
+    for way in ["title","row","inspector"] {
+        let b = quiet_bench(172,40)
+        b.w.a.tag = "Old name"
+        if way == "title" { b.click(.ThreadActions) }
+        else if way == "row" { let _ = b.draw(); press_row(mut b,pane_row(b.d.panes.left,"thread","t"),6) }
+        else {
+            expand_section(mut b.d.panes.right,"details",true)
+            let _ = b.draw()
+            inspector_action(mut b.w,mut b.d.panes,PaneRow { label:"",action:"thread-actions" })
+            assert pane_row(b.d.panes.right,"thread-actions") < b.d.panes.right.lines.len()
+        }
+        assert b.w.menu == THREAD_MENU && b.w.items.len() == 6 && b.w.confirm_thread == "t"
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.menu == RENAME_MENU && b.w.query.text() == "Old name"
+    }
+}
+
+test "Rename offers a name and leaves what you typed alone" {
+    let b = quiet_bench()
+    b.w.a.catalog = session.Catalog { provider:b.w.a.provider.clone(),state:.Ready,models:[session.Model { name:"gpt-6.1-terra" }] }
+    b.w.a.entries.push(session.Entry { role:.Assistant,text:"Done" })
+    execute(mut b.w,"rename")
+    assert b.w.a.naming.suggest && !b.w.a.naming.save && reads(b.draw(),"Thinking of a name…")
+    b.write("Mine")
+    b.w.a.naming = session.Naming { suggestion:"Fix the login" }
+    assert b.w.query.text() == "Mine" && reads(b.draw(),"Tab  Fix the login")
+    b.tap(terminal.KEY_TAB)
+    assert b.w.query.text() == "Fix the login" && !reads(b.draw(),"Tab  Fix")
+    b.tap(terminal.KEY_ESCAPE)
+    assert b.w.menu.is_empty() && b.w.a.naming.suggestion.is_empty() && b.w.a.tag.is_empty()
+    b.w.prefs.set(.Names,"Off")
+    let sent = b.w.a.outbox.len()
+    execute(mut b.w,"rename")
+    assert !b.w.a.naming.running && b.w.a.outbox.len() == sent
+}
+
+priv fn queued_bench() -> Bench {
+    let b = bench()
+    b.w.prefs.set(.Pet,"Off")
+    for text in ["first","second"] { b.w.a.queued.push(session.Queued { text:text.clone(),kind:.Code }) }
+    b
+}
+priv fn finish_u(mut a: session.App) { engine.receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"${a.thread_id}\",\"turn\":{\"id\":\"u\",\"status\":\"completed\"}}}") }
+
+test "queued messages wait until their conversation is on screen again" {
+    for paused in [false,true] {
+        let b = queued_bench()
+        if paused { session.pause_queue(mut b.w.a,"Paused manually") }
+        let other = live_composer()
+        other.a.thread_id = "b"
+        other.a.client = 1
+        b.d.mains.push(move other)
+        switch_open(mut b.w,mut b.d,0)
+        assert b.w.a.thread_id == "b"
+        // The turn that already runs goes on and ends.
+        finish_u(mut b.d.mains[0].a)
+        for _ in 0..3 { sync(mut b.w); sync_sides(mut b.w,mut b.d) }
+        let a = b.d.mains[0].a
+        assert !a.busy && a.outbox.is_empty() && a.queued.len() == 2 && a.queue_paused == paused
+        switch_open(mut b.w,mut b.d,0)
+        for _ in 0..3 { sync(mut b.w); sync_sides(mut b.w,mut b.d) }
+        assert b.w.a.thread_id == "t" && b.w.a.outbox.len() == (if paused { 0u64 } else { 1u64 })
+        assert b.w.a.queue_paused == paused && b.w.a.queued.len() == (if paused { 2u64 } else { 1u64 })
+        if !paused { assert b.w.a.outbox[0].contains("first") && b.w.a.queued[0].text == "second" }
+    }
+}
+
+test "a hidden side chat keeps its queue until it is shown" {
+    let b = queued_bench()
+    let chat = queued_bench().w
+    chat.a.thread_id = "s"
+    chat.a.side.serial = 1
+    chat.a.side.parent = "t"
+    chat.a.side.phase = .Open
+    b.w.a.queued.clear()
+    b.d.chats.push(move chat)
+    b.d.current = 0
+    b.d.visible = false
+    finish_u(mut b.d.chats[0].a)
+    for _ in 0..3 { sync_sides(mut b.w,mut b.d) }
+    assert b.d.chats[0].a.outbox.is_empty() && b.d.chats[0].a.queued.len() == 2 && !b.d.chats[0].a.queue_paused
+    b.w.side_action = "toggle"
+    side_actions(mut b.w,mut b.d)
+    for _ in 0..3 { sync_sides(mut b.w,mut b.d) }
+    assert b.d.visible && b.d.chats[0].a.outbox.len() == 1 && b.d.chats[0].a.outbox[0].contains("first") && b.d.chats[0].a.queued.len() == 1
+}

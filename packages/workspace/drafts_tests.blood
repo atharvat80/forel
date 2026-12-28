@@ -1,0 +1,509 @@
+namespace desk
+
+// A draft is the user's own work. No key, command or failure may lose it.
+priv fn idle_bench(cols: u64 = 104,rows: u64 = 30) -> Bench {
+    let b = bench(cols,rows)
+    b.w.a.busy = false
+    b.w.a.turn_id = ""
+    b
+}
+pub fn Bench.paste(mut b: Bench,text: str) {
+    let s = b.draw()
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(text)
+    let ev = terminal.Event.Paste { span:std.bytes.Span { off:0,len:text.len().to_u32() } }
+    dispatch(mut b.w,mut b.d,s,ev,rx,b.now)
+    let _ = b.draw()
+}
+priv fn team_bench(state: session.AgentState = .Running,cols: u64 = 104) -> Bench {
+    let b = idle_bench(cols)
+    b.w.a.info.agents.push(session.Agent { id:"one",name:"Scout",parent:"t",state:state.clone(),direct:true,turn:"x" })
+    b
+}
+pub fn Bench.write_agent(mut b: Bench) {
+    b.tap('x',terminal.MOD_CTRL)
+    b.tap('g')
+    b.tap('m')
+    assert b.w.team.writing
+}
+// The number Codex must answer.
+priv fn rpc_id(line: str) -> str {
+    let at = (line.find("\"id\":") ?? 0)+5
+    let end = at
+    while end < line.len() && line.byte(end) != ',' && line.byte(end) != '}' { end += 1 }
+    line[at..end].clone()
+}
+const CTRL: u8 = terminal.MOD_CTRL
+
+test "a paste goes into the message to an agent" {
+    let b = team_bench()
+    b.write_agent()
+    b.write("fix ")
+    b.paste("the login\nbug")
+    assert b.w.team.message.text() == "fix the login bug" && b.w.prompt.is_empty()
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox[b.w.a.outbox.len()-1].contains("fix the login bug")
+}
+
+test "a rejected or abandoned message to an agent is kept for the next try" {
+    let b = team_bench()
+    b.write_agent()
+    b.write("check the parser")
+    b.tap(terminal.KEY_ESCAPE)
+    b.tap('m')
+    assert b.w.team.message.text() == "check the parser"
+    b.tap(terminal.KEY_ENTER)
+    let sent = b.w.a.outbox[b.w.a.outbox.len()-1].clone()
+    let id = rpc_id(sent)
+    engine.receive(mut b.w.a,"{\"id\":$id,\"error\":{\"message\":\"turn has ended\"}}")
+    let s = b.draw()
+    assert has(s,"Not sent") && has(s,"turn has ended")
+    b.tap('m')
+    assert b.w.team.message.text() == "check the parser"
+}
+
+test "Ctrl-C after an interrupt neither quits nor clears, and Ctrl-Z restores a cleared draft" {
+    let b = bench()
+    b.tap('c',CTRL)
+    assert b.w.a.stopping
+    session.finish_turn(mut b.w.a)
+    b.wait(200)
+    b.tap('c',CTRL)
+    assert !b.w.a.quit
+    b.write("half a thought")
+    b.tap('c',CTRL)
+    assert b.w.prompt.text() == "half a thought"
+    b.wait(2500)
+    b.w.a.attachments.push("/tmp/shot.png")
+    b.tap('c',CTRL)
+    assert b.w.prompt.is_empty() && b.w.a.attachments.is_empty() && !b.w.a.quit
+    b.tap('z',CTRL)
+    assert b.w.prompt.text() == "half a thought" && b.w.a.attachments.len() == 1
+    b.tap('c',CTRL)
+    b.tap('c',CTRL)
+    assert !b.w.a.quit && has(b.draw(),"Ctrl-C again to quit")
+    // Any other key withdraws it.
+    b.tap(terminal.KEY_LEFT)
+    b.tap('c',CTRL)
+    assert !b.w.a.quit
+    b.tap('c',CTRL)
+    assert b.w.a.quit
+}
+
+test "looking through earlier messages can be undone" {
+    let b = idle_bench()
+    b.write("half")
+    b.tap('c',CTRL)
+    b.tap(terminal.KEY_UP)
+    assert b.w.prompt.text() == "Set it up"
+    b.tap('z',CTRL)
+    b.tap('z',CTRL)
+    assert b.w.prompt.text() == "half"
+}
+
+test "Rename and Attach ask in a dialog and leave the draft alone" {
+    for name in ["rename","attach"] {
+        let b = idle_bench()
+        b.w.a.project = "/tmp"
+        b.write("fix the login bug")
+        b.tap('p',CTRL)
+        b.write(name)
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.prompt.text() == "fix the login bug" && !b.w.menu.is_empty() && b.w.menu != COMMANDS_MENU
+        b.write("Login work")
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.prompt.text() == "fix the login bug"
+        if name == "rename" {
+            assert b.w.menu.is_empty() && b.w.a.outbox[b.w.a.outbox.len()-1].contains("\"name\":\"Login work\"")
+        } else { assert b.w.asks(.Attach("Login work")) }
+    }
+}
+
+test "quitting asks first while agents work" {
+    for state in [session.AgentState.Running,session.AgentState.Completed] {
+        let b = team_bench(state)
+        b.tap('q',CTRL)
+        assert b.w.a.quit == (state == .Completed)
+        if state == .Running { assert b.w.menu == QUIT_MENU && has(b.draw(),"1 agent working") }
+    }
+}
+
+test "Delete in a comment editor keeps the edit until it is confirmed" {
+    let b = idle_bench()
+    b.w.a.entries.push(session.Entry { role:.Plan,status:.Completed,key:"plan/u",text:"# Plan\n\nDo it",turn:"u" })
+    open_plan(mut b.w,1)
+    let _ = b.draw()
+    start_comment(mut b.w)
+    b.write("first")
+    b.tap(terminal.KEY_ENTER)
+    edit_note(mut b.w,0)
+    b.write(" and more")
+    b.click(.NoteDelete)
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.note.text() == "first and more" && b.w.feedback.writing == "Comment" && b.w.a.book.comments.len() == 1
+    b.click(.NoteDelete)
+    b.tap(terminal.KEY_DOWN)
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.book.comments.is_empty() && b.w.feedback.writing.is_empty()
+}
+
+test "a message sent while Codex connects goes out once it is ready" {
+    let b = idle_bench()
+    b.w.a.ready = false
+    b.write("hello")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox.is_empty() && b.w.prompt.text() == "hello" && has(b.draw(),"Sends when Codex is ready")
+    b.w.a.ready = true
+    // The host reads the saved mode and plan first.
+    let _ = b.draw()
+    assert b.w.a.outbox.is_empty()
+    b.w.loaded_thread = b.w.a.thread_id.clone()
+    let s = b.draw()
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("hello") && b.w.prompt.is_empty() && !has(s,"Sends when")
+    // Changing the text takes the promise back.
+    let c = idle_bench()
+    c.w.a.ready = false
+    c.write("hello")
+    c.tap(terminal.KEY_ENTER)
+    c.write("!")
+    c.w.a.ready = true
+    c.w.loaded_thread = c.w.a.thread_id.clone()
+    let after = c.draw()
+    assert c.w.a.outbox.is_empty() && c.w.prompt.text() == "hello!" && !has(after,"Sends when")
+}
+
+test "only the draft that was sent goes out by itself, and Esc takes it back" {
+    for change in ["none","image","no image","skill","esc","shell"] {
+        let b = idle_bench()
+        b.w.a.ready = false
+        b.w.a.attachments.push("/tmp/one.png")
+        b.write(if change == "shell" { "!echo $$hello" } else { "say $$hello" })
+        b.w.a.mentioned.push(session.Choice { label:"hello",description:"",value:"/a" })
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.a.outbox.is_empty()
+        let s = b.draw()
+        assert has(s,"Sends when Codex is ready") == (change != "shell") && !has(s,"Codex is not connected")
+        if change == "image" { b.w.a.attachments.push("/tmp/two.png") }
+        if change == "no image" { b.w.a.attachments.clear() }
+        if change == "skill" { b.w.a.mentioned[0].value = "/b" }
+        if change == "esc" { b.tap(terminal.KEY_ESCAPE); assert !has(b.draw(),"Sends when") }
+        let text = b.w.prompt.text()
+        b.w.a.ready = true
+        b.w.loaded_thread = b.w.a.thread_id.clone()
+        for _ in 0..3 { let _ = b.draw() }
+        assert b.w.a.outbox.len() == (if change == "none" { 1u64 } else { 0u64 })
+        assert b.w.prompt.text() == (if change == "none" { "" } else { text }) && !has(b.draw(),"Sends when")
+    }
+}
+
+test "an image can be sent on its own" {
+    for busy in [false,true] {
+        let b = if busy { bench() } else { idle_bench() }
+        b.w.a.attachments.push("/tmp/shot.png")
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("localImage") && !b.w.a.outbox[0].contains("\"text\":\"\"")
+        assert b.w.a.attachments.is_empty()
+        let last = b.w.a.entries[b.w.a.entries.len()-1]
+        assert last.role == .User && last.images.len() == 1
+    }
+    let q = bench()
+    q.w.a.attachments.push("/tmp/shot.png")
+    q.tap(terminal.KEY_TAB)
+    assert q.w.a.queued.len() == 1 && has(q.draw(),"1 image")
+}
+
+test "rewinding brings back the images of a message" {
+    let b = idle_bench()
+    b.w.a.entries.push(session.Entry { role:.User,text:"look [attachment]",turn:"v",images:["/tmp/shot.png","blob:1"] })
+    b.w.confirm_thread = "t"
+    b.w.rewind_turn = "v"
+    b.w.a.last_turn = "v"
+    rewind_now(mut b.w)
+    engine.receive(mut b.w.a,"{\"id\":${rpc_id(b.w.a.outbox[0])},\"result\":{\"data\":[{\"id\":\"v\"}]}}")
+    engine.receive(mut b.w.a,"{\"id\":${rpc_id(b.w.a.outbox[1])},\"result\":{\"thread\":{\"id\":\"t\"}}}")
+    let s = b.draw()
+    assert b.w.prompt.text() == "look" && b.w.a.attachments.len() == 1 && b.w.a.attachments[0] == "/tmp/shot.png"
+    assert has(s,"1 image could not be restored")
+}
+
+test "undo steps back by words and keeps a long history" {
+    let b = idle_bench()
+    b.write("fix the login",0)
+    b.tap('z',CTRL)
+    assert b.w.prompt.text() == "fix the "
+    b.tap('z',CTRL)
+    assert b.w.prompt.text() == "fix "
+    b.tap('y',CTRL)
+    assert b.w.prompt.text() == "fix the "
+    b.tap('y',CTRL)
+    assert b.w.prompt.text() == "fix the login"
+    // A paste, a replacement and a deletion are steps of their own.
+    b.tap('u',CTRL)
+    b.paste("A paragraph worth keeping.")
+    b.tap('u',CTRL)
+    b.write("0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789",0)
+    for _ in 0..9 { b.tap('z',CTRL) }
+    assert b.w.prompt.text() == "A paragraph worth keeping."
+    b.tap('z',CTRL)
+    assert b.w.prompt.is_empty()
+    b.tap('z',CTRL)
+    assert b.w.prompt.text() == "fix the login"
+    // The caret stays with the change that was undone.
+    b.tap(terminal.KEY_HOME)
+    b.write("so ",0)
+    b.tap('z',CTRL)
+    assert b.w.prompt.text() == "fix the login" && b.w.prompt.caret() == 0
+}
+
+test "file completion works in the middle of a draft" {
+    let b = idle_bench()
+    b.w.files.list = [session.Choice { label:"src/main.c",description:"" },session.Choice { label:"notes.md",description:"" }]
+    b.w.files.loaded = true
+    b.write("look at  today",0)
+    for _ in 0..6 { b.tap(terminal.KEY_LEFT) }
+    b.write("@mai",0)
+    assert b.w.inline_menu == .Files
+    b.tap(terminal.KEY_TAB)
+    assert b.w.prompt.text() == "look at @src/main.c today"
+    // Moving through a mention does not open the list and take the arrow keys.
+    b.tap(terminal.KEY_LEFT)
+    assert b.w.inline_menu == .None
+}
+
+test "text that starts with a path is a message, not a command" {
+    for text in ["/Users/me/app.log is empty","/usr/bin/env: node: No such file"] {
+        let b = idle_bench()
+        b.paste(text)
+        assert !has(b.draw(),"↵ Run")
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains(text) && b.w.prompt.is_empty()
+    }
+    let b = idle_bench()
+    b.write("/nope")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox.is_empty() && b.w.prompt.text() == "/nope"
+}
+
+test "the wheel scrolls a long draft under the pointer and shows the position" {
+    let b = idle_bench(80,24)
+    for i in 0..12 { b.w.a.entries.push(session.Entry { role:.Assistant,text:"reply $i" }) }
+    let text = "line 0"
+    for i in 1..20 { text.push("\nline $i") }
+    b.paste(text)
+    let s = b.draw()
+    assert has(s,"line 19") && !has(s,"line 3 ") && hit_of(s,.Scroll("prompt")).w > 0
+    let at = hit_of(s,.Cursor)
+    let before = b.w.a.scroll
+    for _ in 0..12 {
+        let ev = terminal.Event.Mouse { kind:terminal.MOUSE_SCROLL_UP,button:0,col:at.x.to_u32(),row:at.y.to_u32(),mods:0 }
+        let now = b.draw()
+        dispatch(mut b.w,mut b.d,now,ev,std.bytes.Bytes.new(),b.now)
+    }
+    let top = b.draw()
+    assert has(top,"line 0") && !has(top,"line 19") && b.w.a.scroll == before && b.w.prompt.caret() == text.len()
+    b.write("!")
+    assert has(b.draw(),"line 19!")
+}
+
+test "word and line deletion keys work in the composer" {
+    let cases: Vec<(u32,u8,str)> = [(terminal.KEY_BACKSPACE,terminal.MOD_ALT,"one two "),(terminal.KEY_BACKSPACE,terminal.MOD_CTRL,"one two "),
+        (terminal.KEY_BACKSPACE,terminal.MOD_SUPER,""),(terminal.KEY_BACKSPACE,terminal.MOD_SHIFT,"one two thre")]
+    for (code,mods,want) in cases {
+        let b = idle_bench()
+        b.write("one two three",0)
+        b.tap(code,mods)
+        assert b.w.prompt.text() == want
+    }
+    let b = idle_bench()
+    b.write("one two three",0)
+    b.tap(terminal.KEY_HOME)
+    b.tap('d',CTRL)
+    assert b.w.prompt.text() == "ne two three"
+    b.tap('d',terminal.MOD_ALT)
+    assert b.w.prompt.text() == " two three"
+    b.tap(terminal.KEY_DELETE,terminal.MOD_ALT)
+    assert b.w.prompt.text() == " three"
+}
+
+priv fn long_paste(b: Bench) -> str { "${"word ".repeat(249)}\nlast 界 line" }
+
+test "a pasted exclamation mark is a message and a typed one is a command" {
+    let b = idle_bench()
+    b.paste("!touch gone")
+    let s = b.draw()
+    assert b.w.prompt.text() == " !touch gone" && has(s,"Pasted as text") && has(s,"↵ Send") && !has(s,"↵ Run")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("turn/start")
+    // The space came with the paste, so undo takes both.
+    b = idle_bench()
+    b.paste("!ls")
+    b.tap('z',CTRL)
+    assert b.w.prompt.is_empty()
+    // It is still a command after a typed mark, and anywhere else just text.
+    b.write("!")
+    b.paste("ls")
+    assert b.w.prompt.text() == "!ls" && has(b.draw(),"↵ Run")
+    b.tap('u',CTRL)
+    b.write("say ")
+    b.paste("!ls")
+    assert b.w.prompt.text() == "say !ls"
+}
+
+test "a long paste shows as one label and is sent whole" {
+    let b = idle_bench()
+    let long = long_paste(b)
+    b.write("Read ")
+    b.paste("x".repeat(1000))
+    assert b.w.prompt.text().ends_with("xxx")
+    b.tap('u',CTRL)
+    b.write("Read ")
+    b.paste(long)
+    let label = "[Pasted text, 1257 characters]"
+    assert b.w.prompt.text() == "Read $label" && b.w.prompt.full() == "Read $long"
+    b.write(" and ")
+    b.paste("$long!")
+    assert b.w.prompt.text().ends_with("[Pasted text 2, 1258 characters]")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.prompt.is_empty() && b.w.a.outbox[0].contains(std.json.encode("Read $long and $long!"))
+    // A pasted command or path stays part of the message.
+    b = idle_bench()
+    b.paste("!$long")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox[0].contains("turn/start") && b.w.a.outbox[0].contains("!word")
+}
+
+test "the label of a paste is changed as if it were one letter" {
+    let label = "[Pasted text, 1257 characters]"
+    let b = idle_bench()
+    let long = long_paste(b)
+    b.write("a ")
+    b.paste(long)
+    b.write(" b")
+    let whole = "a $label b"
+    // The caret steps across it.
+    for _ in 0..3 { b.tap(terminal.KEY_LEFT) }
+    assert b.w.prompt.caret() == 2
+    b.write("[")
+    assert b.w.prompt.text() == "a [$label b"
+    b.tap(terminal.KEY_BACKSPACE)
+    b.tap(terminal.KEY_RIGHT)
+    assert b.w.prompt.text() == whole && b.w.prompt.caret() == 2+label.len()
+    // Backspace, Delete and deleting a word take all of it, and undo returns it.
+    for way in 0..3 {
+        composer.place(mut b.w.prompt,if way == 1 { 2 } else { 2+label.len() })
+        if way == 0 { b.tap(terminal.KEY_BACKSPACE) } else if way == 1 { b.tap(terminal.KEY_DELETE) } else { b.tap('w',CTRL) }
+        assert b.w.prompt.text() == "a  b"
+        b.tap('z',CTRL)
+        assert b.w.prompt.text() == whole && b.w.prompt.full() == "a $long b"
+    }
+    // A click can land inside. Typing there goes behind it.
+    composer.place(mut b.w.prompt,9)
+    b.write("!")
+    assert b.w.prompt.text() == "a $label! b"
+    b.tap(terminal.KEY_BACKSPACE)
+    composer.place(mut b.w.prompt,9)
+    b.paste("界")
+    assert b.w.prompt.text() == "a $label界 b"
+    // Copying it copies the text.
+    b.w.prompt.select_all()
+    assert b.w.prompt.selected() == "a $long界 b"
+    b.tap(terminal.KEY_BACKSPACE)
+    assert b.w.prompt.is_empty()
+}
+
+priv fn typed_run(text: str) -> Vec<terminal.Event> {
+    let list: Vec<terminal.Event> = []
+    for i in 0..text.len() {
+        let c = text.byte(i).to_u32()
+        let code = if c == '\n' { terminal.KEY_ENTER } else { c }
+        list.push(terminal.Event.Key { code,mods:0,kind:terminal.KEY_PRESS,key:code,us_key:.None })
+    }
+    list
+}
+
+test "several lines that arrive as keys at once are one paste" {
+    let b = idle_bench()
+    let run = typed_run("Fix A\nthen B\n")
+    assert burst(mut b.w,mut b.d,run,0,b.now) == run.len() && b.w.prompt.text() == "Fix A\nthen B\n" && b.w.a.outbox.is_empty()
+    // The next read brings the end of it, even when that is one Enter.
+    let tail = typed_run("\n")
+    assert burst(mut b.w,mut b.d,tail,0,b.now+50_000_000) == 1
+    assert burst(mut b.w,mut b.d,tail,0,b.now+SECOND) == 0
+    b = idle_bench()
+    for text in ["send this\n","\n\n","ab\n","1\n2","/skills\n/diff\n"] {
+        for i in 0..text.len() { assert burst(mut b.w,mut b.d,typed_run(text),i,b.now) == 0 }
+    }
+    assert burst(mut b.w,mut b.d,typed_run("!ls\n"),0,b.now) == 4 && b.w.prompt.text() == " !ls\n"
+    b = idle_bench()
+    let path = typed_run("/tmp/a.txt\nis gone")
+    assert burst(mut b.w,mut b.d,path,0,b.now) == path.len()
+    // Keys for a dialog or for Vim are never text.
+    b = idle_bench()
+    b.w.vim_normal = true
+    assert burst(mut b.w,mut b.d,run,0,b.now) == 0
+}
+
+// Every read of the terminal, the way the host handles it. `gap` is how long
+// it waited for each. Returns whether an Enter is still in doubt.
+pub fn Bench.reads(mut b: Bench,parts: Vec<str>,gap: u64) -> bool {
+    let held = false
+    for part in parts {
+        b.now += gap
+        let events = typed_run(if held { "\n$part" } else { part.clone() })
+        held = false
+        let i = 0u64
+        while i < events.len() {
+            let n = burst(mut b.w,mut b.d,events,i,b.now,gap)
+            if n > 0 { i += n; continue }
+            if holds_enter(mut b.w,mut b.d,events,i,b.now) { held = true; break }
+            let .Key { code,.. } = events[i] else { break }
+            b.tap(code)
+            i += 1
+        }
+    }
+    held
+}
+
+test "a paste that arrives as keys in two reads sends nothing and runs nothing" {
+    for text in ["!echo demo\n","fix the\nbug","fix it\nand test it\n"] { for at in 1..text.len() { for before in ["","See "] {
+        let b = idle_bench()
+        b.write(before)
+        b.wait(500)
+        let held = b.reads([text[0..at].clone(),text[at..].clone()],2_000_000)
+        assert !held && b.w.a.outbox.is_empty() && b.w.prompt.text().trim_start() == "$before$text"
+        // Enter works again once the paste is over.
+        b.wait(200)
+        let _ = b.reads(["\n"],50_000_000)
+        assert b.w.a.outbox.len() == 1 && b.w.prompt.is_empty()
+    } } }
+    // The mark was typed and the command pasted.
+    let b = idle_bench()
+    b.write("!")
+    let _ = b.reads(["echo demo\n"],SECOND)
+    assert b.w.a.outbox.is_empty() && b.w.prompt.text() == "!echo demo\n"
+    // A shortcut ends it at once.
+    let run = typed_run("c\n")
+    run[0] = terminal.Event.Key { code:'c',mods:CTRL,kind:terminal.KEY_PRESS,key:'c',us_key:.None }
+    assert burst(mut b.w,mut b.d,typed_run("\n"),0,b.now) == 1
+    assert burst(mut b.w,mut b.d,run,0,b.now) == 0 && burst(mut b.w,mut b.d,run,1,b.now) == 0
+}
+
+test "typing is never taken for a paste, however slow the screen is" {
+    // Real pauses between the keys, a slow frame that hides them, or a whole line at once.
+    for gap in [60_000_000u64,9_000_000] {
+        let b = idle_bench()
+        assert !b.reads(["h","e","l","l","o"," ","y","o","u","\n"],gap)
+        assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("hello you")
+    }
+    let b = idle_bench()
+    for key in ["h","e","l","l","o","\n"] { b.wait(60); let _ = b.reads([key.clone()],0) }
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("hello")
+    // An Enter at the end of a read waits for a moment, and then it is a key.
+    let c = idle_bench()
+    assert c.reads(["hello\n"],SECOND) && c.w.a.outbox.is_empty()
+    let _ = c.reads(["\n"],9_000_000)
+    assert c.w.a.outbox.len() == 1 && c.w.a.outbox[0].contains("hello") && c.w.prompt.is_empty()
+    // Commands can be typed ahead.
+    let d = idle_bench()
+    assert !d.reads(["/mod","el\n"],1_000_000) && d.w.menu == engine.MODEL_MENU
+}

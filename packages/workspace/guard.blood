@@ -1,0 +1,125 @@
+namespace desk
+
+// A request can arrive while the user is typing. It takes the keyboard only
+// after it has been on screen, and the keyboard quiet, for this long.
+const QUIET: u64 = 1_000_000_000
+// A held key repeats faster than this. A deliberate second press is slower.
+const REPEAT: u64 = 300_000_000
+
+priv struct Guard {
+    // Monotonic time of the current event or frame. Snapshots have no clock,
+    // and nothing waits there.
+    clock: u64 = 0
+    // The request in front when it was last drawn, and when the wait began.
+    id: str = ""
+    from: u64 = 0
+    // The current frame has it on screen.
+    drawn: bool = false
+    // The last frame showed it ready to answer.
+    shown: bool = false
+    // The key that answered the request before this one, and when it was last down.
+    key: u32 = 0
+    key_at: u64 = 0
+    // What was typed into an empty draft while this request waited.
+    early: str = ""
+    early_id: str = ""
+    // The request and wider permission that wait for a second key or click.
+    wider: str = ""
+    wider_at: u64 = 0
+    // The end of the formatted details has been on screen.
+    read: bool = false
+}
+
+// The request takes the keyboard, unless a document beside it has it.
+priv fn reachable(w: Workspace) -> bool { w.a.focus == .Chat || w.a.focus == .Confirm || !beside(w) }
+priv fn ready(w: Workspace) -> bool {
+    if w.a.requests.is_empty() || w.guard.clock == 0 { return true }
+    w.guard.id == w.a.requests[0].id && w.guard.clock >= w.guard.from+QUIET
+}
+priv fn answering(w: Workspace) -> bool { !w.a.requests.is_empty() && reachable(w) && ready(w) }
+
+priv fn begin_guard(mut w: Workspace) {
+    if w.a.requests.is_empty() || w.guard.id == w.a.requests[0].id { return }
+    w.guard.id = w.a.requests[0].id.clone()
+    w.guard.from = w.guard.clock
+}
+// Out of sight, a request neither waits nor wakes anything. Its quiet second
+// starts over once it is back.
+priv fn pause_guard(mut w: Workspace) { if !w.guard.drawn && !w.guard.shown { w.guard.id = "" } }
+// A request the user opened is already expected.
+priv fn skip_guard(mut w: Workspace,id: str) { w.guard.id = id.clone(); w.guard.from = 0 }
+
+pub fn tell_time(mut w: Workspace,now: u64) { if now > 1 { w.guard.clock = now } }
+// When the request on screen starts to accept answers, or zero.
+pub fn request_deadline(w: Workspace) -> u64 {
+    if w.a.requests.is_empty() || w.guard.shown || w.guard.clock == 0 || w.guard.id != w.a.requests[0].id { 0 } else { w.guard.from+QUIET }
+}
+
+// The text field below a request that still waits, if one has the keyboard.
+priv fn typing_below(w: Workspace) -> bool {
+    if !w.menu.is_empty() { return !is_confirm(w.menu) && w.menu != VIEW_SOURCE_MENU && w.menu != SHORTCUTS_MENU && !(browsing(w) && w.browser.detail) }
+    if viewing(w) { return false }
+    if !w.feedback.writing.is_empty() { return true }
+    if w.feedback.open { return false }
+    if w.a.focus == .Editing { return !w.view.preview }
+    w.a.focus == .Chat && (w.find.open || !w.vim_normal)
+}
+
+priv fn front_request(w: Workspace) -> str { if w.a.requests.is_empty() { "" } else { w.a.requests[0].id.clone() } }
+priv fn request_key(mut w: Workspace,k: tui.KeyEvent) {
+    let id = front_request(w)
+    if extra_key(w,k.code).is_empty() && !w.guard.wider.is_empty() {
+        w.guard.wider = ""
+        if k.code == terminal.KEY_ESCAPE { return }
+    }
+    answer_key(mut w,k)
+    if front_request(w) == id { return }
+    w.guard.key = k.code
+    w.guard.key_at = w.guard.clock
+    // The same key pressed a moment too early went into an empty draft.
+    let text = w.prompt.text()
+    if w.guard.early_id != id || w.guard.early != text { return }
+    if text.is_empty() || text.len() > 3 || k.mods != 0 || k.code > 126 { return }
+    for i in 0..text.len() { if text.byte(i).to_u32() != k.code { return } }
+    w.prompt.clear()
+}
+// A permission that outlives this request takes two separate actions, however
+// each is made.
+priv fn wider_waits(w: Workspace,name: str) -> bool { w.guard.wider == "${front_request(w)}/$name" }
+priv fn confirm_wider(mut w: Workspace,name: str) -> bool {
+    let again = wider_waits(w,name) && (w.guard.clock == 0 || w.guard.clock >= w.guard.wider_at+REPEAT)
+    w.guard.wider = if again { "" } else { "${front_request(w)}/$name" }
+    w.guard.wider_at = w.guard.clock
+    again
+}
+priv fn read_through(w: Workspace) -> bool { !w.a.requests.is_empty() && w.guard.read || w.a.request_scroll >= w.a.request_end }
+
+// Keep the letters of an unfinished sentence, and nothing that acts.
+priv fn held_key(mut w: Workspace,k: tui.KeyEvent) {
+    let c = k.code
+    if c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN { answer_key(mut w,k); return }
+    let repeated = c == w.guard.key && w.guard.clock < w.guard.key_at+QUIET
+    w.guard.from = w.guard.clock
+    if repeated { w.guard.key_at = w.guard.clock; return }
+    w.guard.key = 0
+    if c == terminal.KEY_ESCAPE || c == terminal.KEY_TAB || !typing_below(w) { return }
+    if c == terminal.KEY_ENTER && (k.mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) == 0 && w.a.focus != .Editing { return }
+    if !w.menu.is_empty() {
+        if c == terminal.KEY_BACKSPACE || c >= ' ' && c < 57344 && (k.mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0 { menu_key(mut w,k) }
+        return
+    }
+    if !w.feedback.writing.is_empty() { w.note.key(k); w.view.reveal = true; return }
+    if w.a.focus == .Editing {
+        if c == terminal.KEY_ENTER { let _ = w.draft.insert("\n") } else { w.draft.key(k) }
+        return
+    }
+    if w.find.open { composer.key(mut w.find.query,k); return }
+    let id = front_request(w)
+    if w.guard.early_id != id { w.guard.early_id = id.clone(); w.guard.early = "" }
+    // Text that was there before is the user's, even if it looks like an answer.
+    let ours = w.prompt.text() == w.guard.early
+    w.prompt.key(k)
+    if ours { w.guard.early = w.prompt.text() }
+    w.inline_menu = .None
+    reconcile_skills(mut w)
+}

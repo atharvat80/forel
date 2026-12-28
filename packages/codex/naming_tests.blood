@@ -1,0 +1,195 @@
+namespace engine
+
+test "a name is only ever a name" {
+    let words = ["release","recap/1","agent/kid\nhello","agent/kid","rewind","seek","trees","tree/one","default/a","plugin/a","hooks/a","keys","keys/a","mcp","delete","moved","gate",
+        "thread","pages","reload/closed","select/models","select/other","name","shell/turn","new/goal","held","reviewers"]
+    for name in words { named_so(name,true); named_so(name,false) }
+}
+priv fn named_so(name: str,refused: bool) {
+    let a = session.App { thread_id:"t",ready:true,tag:"Old",provider:"p" }
+    a.entries.push(session.Entry { role:.User,text:"Hello" })
+    rename(mut a,name)
+    assert !settling(a) && !check_choice(mut a,1) && !check_choice(mut a,20_000_000_000)
+    let id = a.rpc[0].id.clone()
+    receive(mut a,if refused { "{\"id\":$id,\"error\":{\"message\":\"no\"}}" } else { "{\"id\":$id,\"result\":{}}" })
+    assert a.tag == (if refused { "Old" } else { name }) && a.hint == (if refused { "no" } else { "Thread renamed" })
+    assert a.ready && !a.offline && !a.closed && a.thread_id == "t" && a.outbox.len() == 1 && a.notes.is_empty() && !models_ready(a)
+}
+
+test "messages that Codex rejects one after the other keep their order" {
+    let a = session.App { thread_id:"t",ready:true }
+    a.info.agents = [session.Agent { id:"kid",parent:"t",turn:"k1",live:true,state:.Running,direct:true }]
+    for text in ["first","second\nin two lines","third"] { assert message_agent(mut a,"kid",text) }
+    let ids: Vec<str> = []
+    for call in a.rpc { ids.push(call.id.clone()) }
+    session.keep_note(mut a,"kid","written since")
+    for id in ids { receive(mut a,"{\"id\":$id,\"error\":{\"message\":\"busy\"}}") }
+    assert session.take_note(mut a,"kid") == "first\nsecond\nin two lines\nthird\nwritten since"
+    // One that comes back while the others are open in the editor goes after them.
+    assert message_agent(mut a,"kid","fourth")
+    receive(mut a,"{\"id\":${a.rpc[0].id},\"error\":{\"message\":\"busy\"}}")
+    session.keep_note(mut a,"kid","edited")
+    assert message_agent(mut a,"kid","fifth")
+    receive(mut a,"{\"id\":${a.rpc[0].id},\"error\":{\"message\":\"busy\"}}")
+    assert session.take_note(mut a,"kid") == "edited\nfourth\nfifth"
+}
+
+priv fn untitled() -> session.App {
+    let a = session.App { thread_id:"t",ready:true,provider:"p",model:"big",project:"/work" }
+    a.catalog = session.Catalog { provider:"p",state:.Ready,models:[session.Model { name:"big" },session.Model { name:TITLE_MODEL.clone() }] }
+    a
+}
+priv fn say(mut a: session.App,text: str) {
+    a.busy = true
+    receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":{\"type\":\"userMessage\",\"id\":\"m\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}}}")
+}
+priv fn last_call(a: session.App) -> str { if a.rpc.is_empty() { "" } else { a.rpc[a.rpc.len()-1].method.clone() } }
+priv fn respond_last(mut a: session.App,body: str) { let id = a.rpc[a.rpc.len()-1].id.clone(); receive(mut a,"{\"id\":$id,$body}") }
+const TEMPORARY: str = "\"result\":{\"thread\":{\"id\":\"temp\",\"ephemeral\":true},\"modelProvider\":\"p\",\"sandbox\":{\"type\":\"readOnly\"}}"
+priv fn to_turn(mut a: session.App) {
+    respond_last(mut a,"\"result\":{\"config\":{\"mcp_servers\":{\"db\":{}}}}")
+    respond_last(mut a,TEMPORARY)
+    respond_last(mut a,"\"result\":{\"turn\":{\"id\":\"n\"}}")
+}
+priv fn written(mut a: session.App,reply: str,status: str = "completed") {
+    receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"temp\",\"turnId\":\"n\",\"item\":{\"type\":\"agentMessage\",\"id\":\"x\",\"text\":${std.json.encode(reply)}}}}")
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"temp\",\"turn\":{\"id\":\"n\",\"status\":\"$status\"}}}")
+}
+priv fn sent(a: session.App,method: str) -> str { for i in 0..a.outbox.len() { let line = a.outbox[a.outbox.len()-1-i]; if line.contains("\"method\":\"$method\"") { return line.clone() } }; "" }
+
+test "the first message names a conversation without a word" {
+    let a = untitled()
+    say(mut a,"please fix the login bug")
+    assert a.rpc.is_empty() && !check_naming(mut a,1,true) && last_call(a) == "config/read"
+    to_turn(mut a)
+    let start = sent(a,"thread/start")
+    assert start.contains("\"model\":\"gpt-6.1-terra\"") && start.contains("\"ephemeral\":true") && start.contains("\"threadSource\":\"thread_title\"")
+    assert start.contains("\"db\":{\"enabled\":false}") && start.contains("\"features.shell_tool\":false")
+    let turn = sent(a,"turn/start")
+    assert turn.contains("\"effort\":\"low\"") && turn.contains("please fix the login bug") && turn.contains("outputSchema")
+    written(mut a,"{\"title\":\"“Fix the login bug.”\"}")
+    assert sent(a,"thread/unsubscribe").contains("temp") && last_call(a) == "thread/read" && a.tag.is_empty()
+    respond_last(mut a,"\"result\":{\"thread\":{\"id\":\"t\",\"name\":null}}")
+    assert sent(a,"thread/name/set").contains("\"name\":\"Fix the login bug\"")
+    respond_last(mut a,"\"result\":{}")
+    assert a.tag == "Fix the login bug" && a.hint.is_empty() && a.busy && !a.naming.running && a.rpc.is_empty() && a.entries.is_empty()
+    say(mut a,"and the logout")
+    assert !check_naming(mut a,2,true) && a.rpc.is_empty()
+}
+
+test "a failed name falls back to the start of the message" {
+    let long = "# Look `into` why the nightly\nbuild takes twice as long as it did before the last release"
+    for how in ["config","start","writable","turn","text","time"] {
+        let a = untitled()
+        say(mut a,long)
+        let _ = check_naming(mut a,1,true)
+        if how == "config" { respond_last(mut a,"\"error\":{\"message\":\"no\"}") }
+        else if how == "start" { respond_last(mut a,"\"result\":{\"config\":{}}"); respond_last(mut a,"\"error\":{\"message\":\"no\"}") }
+        else if how == "writable" {
+            respond_last(mut a,"\"result\":{\"config\":{}}")
+            respond_last(mut a,TEMPORARY.replace("readOnly","workspaceWrite"))
+            assert sent(a,"turn/start").is_empty() && sent(a,"thread/unsubscribe").contains("temp")
+        } else {
+            to_turn(mut a)
+            if how == "turn" { written(mut a,"{\"title\":\"Half\"}","failed") }
+            else if how == "text" { written(mut a,"I cannot do that") }
+            else {
+                assert !check_naming(mut a,2,true) && !check_naming(mut a,TITLE_WAIT,true) && check_naming(mut a,TITLE_WAIT+2,true)
+                assert sent(a,"turn/interrupt").contains("temp")
+            }
+        }
+        assert last_call(a) == "thread/read"
+        respond_last(mut a,"\"result\":{\"thread\":{\"id\":\"t\"}}")
+        respond_last(mut a,"\"result\":{}")
+        assert a.tag == "Look into why the nightly build takes twice as long as it d…" && a.hint.is_empty() && !a.naming.running
+    }
+}
+
+test "your name wins over one being written" {
+    for how in ["here","elsewhere","unseen","late"] {
+        let a = untitled()
+        say(mut a,"hello there")
+        let _ = check_naming(mut a,1,true)
+        to_turn(mut a)
+        if how == "here" {
+            rename(mut a,"Mine")
+            assert !a.naming.running && sent(a,"turn/interrupt").contains("temp") && sent(a,"thread/unsubscribe").contains("temp")
+            respond_last(mut a,"\"result\":{}")
+        } else if how == "elsewhere" { receive(mut a,"{\"method\":\"thread/name/updated\",\"params\":{\"threadId\":\"t\",\"threadName\":\"Mine\"}}") }
+        written(mut a,"{\"title\":\"Theirs\"}")
+        if how == "unseen" { respond_last(mut a,"\"result\":{\"thread\":{\"id\":\"t\",\"name\":\"Mine\"}}") }
+        if how == "late" {
+            respond_last(mut a,"\"result\":{\"thread\":{\"id\":\"t\"}}")
+            let ours = a.rpc[0].id.clone()
+            rename(mut a,"Mine")
+            receive(mut a,"{\"id\":$ours,\"result\":{}}")
+            assert a.tag.is_empty()
+            respond_last(mut a,"\"result\":{}")
+        }
+        assert a.tag == "Mine" && !a.naming.running && a.rpc.is_empty()
+        if how != "late" { assert sent(a,"thread/name/set").is_empty() || sent(a,"thread/name/set").contains("Mine") }
+    }
+}
+
+test "only a saved conversation of yours without a name gets one" {
+    for how in ["named","side","temporary","off","waiting"] {
+        let a = untitled()
+        if how == "named" { a.tag = "Old" }
+        if how == "side" { a.side.serial = 1 }
+        if how == "temporary" { a.ephemeral = true }
+        if how == "waiting" { a.next_name = "Soon" }
+        say(mut a,"hello there")
+        assert !check_naming(mut a,1,how != "off") && a.rpc.is_empty() && a.naming.due.is_empty()
+    }
+    // History that is read again is not a new message.
+    let a = untitled()
+    load_thread(mut a,std.json.Value.parse("{\"thread\":{\"id\":\"old\",\"turns\":[{\"id\":\"1\",\"items\":[{\"type\":\"userMessage\",\"id\":\"m\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}]}}") ?? .Null)
+    assert a.thread_id == "old" && a.naming.due.is_empty()
+}
+
+test "a missing title model uses local names without inference" {
+    let a = untitled()
+    a.catalog = session.Catalog {}
+    say(mut a,"hello there")
+    assert !check_naming(mut a,1,true) && a.rpc.is_empty() && !check_naming(mut a,MODELS_WAIT,true) && a.rpc.is_empty()
+    let _ = check_naming(mut a,MODELS_WAIT+1,true)
+    assert last_call(a) == "thread/read" && sent(a,"config/read").is_empty()
+    respond_last(mut a,"\"result\":{\"thread\":{\"id\":\"t\",\"name\":null}}")
+    assert sent(a,"thread/name/set").contains("hello there")
+    respond_last(mut a,"\"result\":{}")
+    a.entries.push(session.Entry { role:.User,turn:"u",text:"another question" })
+    suggest_name(mut a)
+    assert a.naming.suggestion == "another question" && !a.naming.running && a.rpc.is_empty()
+    // Another conversation took its place. The message was not for that one.
+    let b = untitled()
+    b.catalog = session.Catalog {}
+    say(mut b,"hello there")
+    load_thread(mut b,std.json.Value.parse("{\"thread\":{\"id\":\"new\"}}") ?? .Null)
+    assert !check_naming(mut b,1,true) && b.rpc.is_empty() && b.naming.due.is_empty()
+}
+
+test "a suggestion is offered and never saved" {
+    let a = untitled()
+    a.tag = "Old"
+    a.entries.push(session.Entry { role:.User,turn:"u",text:"Fix it" })
+    a.entries.push(session.Entry { role:.Assistant,text:"Fixed" })
+    suggest_name(mut a)
+    assert suggesting(a)
+    to_turn(mut a)
+    assert sent(a,"turn/start").contains("User: Fix it") && sent(a,"turn/start").contains("Assistant: Fixed")
+    written(mut a,"{\"title\":\"Fix it for good and in every single place\"}")
+    assert a.naming.suggestion == "Fix it for good and in every single" && !suggesting(a) && a.tag == "Old" && a.rpc.is_empty()
+    suggest_name(mut a)
+    let _ = to_turn(mut a)
+    forget_suggestion(mut a)
+    assert !a.naming.running && a.naming.suggestion.is_empty() && a.hint.is_empty()
+    // The dialog takes the name being written for the conversation, which goes on without it.
+    let b = untitled()
+    b.entries.push(session.Entry { role:.User,turn:"u",text:"Fix it" })
+    say(mut b,"Fix it")
+    let _ = check_naming(mut b,1,true)
+    suggest_name(mut b)
+    assert suggesting(b) && b.rpc.len() == 1
+    forget_suggestion(mut b)
+    assert b.naming.running && b.naming.save
+}

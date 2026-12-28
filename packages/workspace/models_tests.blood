@@ -1,0 +1,78 @@
+namespace desk
+
+priv fn model_picker() -> Workspace {
+    let w = new_thread("t")
+    w.a.model = "cloud/current"
+    engine.load_models(mut w.a)
+    engine.receive(mut w.a,"{\"id\":3,\"result\":{\"data\":[{\"model\":\"cloud/old\",\"displayName\":\"Old\"},{\"model\":\"cloud/current\",\"displayName\":\"Current\"},{\"model\":\"cloud/hidden\",\"hidden\":true}]}}")
+    execute(mut w,"model")
+    w
+}
+
+test "the model picker is usable immediately and refresh keeps the search and highlighted ID" {
+    let w = model_picker()
+    assert w.a.listing.id == "4" && w.items.len() == 2 && w.selected == 1 && w.items[1].label == "Current"
+    assert w.a.outbox[1].contains("\"includeHidden\":true")
+    paste(mut w,"cloud/")
+    assert w.order.len() == 2 && w.items[w.order[w.selected]].value == "cloud/old"
+    engine.receive(mut w.a,"{\"id\":4,\"result\":{\"data\":[{\"model\":\"cloud/current\"},{\"model\":\"cloud/new\",\"displayName\":\"New\",\"description\":\"Just added\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"max\"}],\"defaultReasoningEffort\":\"max\",\"serviceTiers\":[{\"name\":\"Fast\",\"id\":\"quick\"}]},{\"model\":\"cloud/old\",\"displayName\":\"Renamed\"}]}}")
+    sync(mut w)
+    assert w.query.text() == "cloud/" && w.order.len() == 3 && w.selected == 2 && w.items[2].label == "Renamed"
+    assert w.items[1].label == "New" && w.items[1].description == "Just added"
+    press(mut w,terminal.KEY_UP)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == LEVELS && w.next_model == "cloud/new" && w.order.len() == 2 && w.selected == 1
+    press(mut w,terminal.KEY_TAB)
+    assert w.a.model == "cloud/new" && w.a.effort == "max" && engine.has_fast(w.a) && w.a.outbox.len() == 2
+    execute(mut w,"model","cloud/new --speed=fast --reasoning=low")
+    assert w.a.picks.tier == "quick" && w.a.effort == "low"
+}
+
+test "retry keeps cached models and ignores replies from an earlier picker" {
+    let w = model_picker()
+    press(mut w,terminal.KEY_UP)
+    engine.receive(mut w.a,"{\"id\":4,\"error\":{\"message\":\"Offline\"}}")
+    sync(mut w)
+    assert has(frame(mut w,104,30),"Showing cached models") && w.items.len() == 2
+    press(mut w,'r',terminal.MOD_CTRL)
+    assert w.a.listing.id == "5" && w.items.len() == 2 && w.selected == 0
+    press(mut w,terminal.KEY_ESCAPE)
+    execute(mut w,"model")
+    engine.receive(mut w.a,"{\"id\":5,\"result\":{\"data\":[{\"model\":\"obsolete\"}]}}")
+    sync(mut w)
+    assert w.a.listing.id == "6" && w.items.len() == 2 && w.a.catalog.models.len() == 3
+    engine.receive(mut w.a,"{\"id\":6,\"result\":{\"data\":[{\"model\":\"only\"}]}}")
+    sync(mut w)
+    assert w.items.len() == 1 && w.items[0].value == "only" && w.selected == 0
+}
+
+test "another provider cannot inherit the open picker or a pending reasoning choice" {
+    for level in [false,true] {
+        let w = model_picker()
+        if level {
+            engine.receive(mut w.a,"{\"id\":4,\"result\":{\"data\":[{\"model\":\"m\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"high\"}]}]}}")
+            sync(mut w)
+            press(mut w,terminal.KEY_ENTER)
+            assert w.menu == LEVELS
+        }
+        engine.receive(mut w.a,"{\"method\":\"thread/settings/updated\",\"params\":{\"threadId\":\"t\",\"threadSettings\":{\"modelProvider\":\"elsewhere\"}}}")
+        sync(mut w)
+        assert w.menu.is_empty() && w.a.listing.id.is_empty() && w.a.picks.model.is_empty()
+        execute(mut w,"model")
+        assert w.items.is_empty() && w.a.outbox[2].contains("\"modelProvider\":\"elsewhere\"")
+    }
+}
+
+test "account changes clear models in every open conversation, including outstanding lookups" {
+    let w = model_picker()
+    let d = Sides { mains:[model_picker()],chats:[model_picker()] }
+    w.a.queued.push(session.Queued { text:"next",kind:.Code })
+    route(mut w,mut d,"{\"method\":\"account/updated\",\"params\":{\"authMode\":\"chatgpt\"}}")
+    sync(mut w)
+    assert w.menu.is_empty() && !engine.models_ready(w.a) && w.a.rpc.is_empty()
+    assert w.a.queue_paused && !sent_turn(w)
+    assert !engine.models_ready(d.mains[0].a) && !engine.models_ready(d.chats[0].a)
+    engine.receive(mut w.a,"{\"id\":4,\"result\":{\"data\":[{\"model\":\"old-account\"}]}}")
+    execute(mut w,"model")
+    assert w.items.is_empty() && w.a.listing.id == "5"
+}

@@ -1,0 +1,116 @@
+namespace engine
+
+test "a spoken request is unwrapped, also when a list cut it short" {
+    assert session.spoken_text("Fix <input>x</input>") is .None
+    assert session.plain_text("<realtime_delegation>\n<input>Is a &lt; b &amp;&amp; c?</input>\n</realtime_delegation>") == "Is a < b && c?"
+    assert session.plain_text("<realtime_delegation><source>voice</source><input>Run the te") == "Run the te"
+    assert session.plain_text("<realtime_delegation>") == "" && session.plain_text("Hello") == "Hello"
+}
+
+test "captions of both speakers grow separately and finish with the final text" {
+    let a = session.App { demo:false }
+    session.caption(mut a,.User," ",false)
+    assert a.entries.is_empty()
+    session.caption(mut a,.User,"Run ",false)
+    session.caption(mut a,.Assistant,"Sure",false)
+    session.caption(mut a,.User,"the tests",false)
+    assert a.entries.len() == 2 && a.entries[0].text == "Run the tests" && a.entries[1].text == "Sure"
+    session.caption(mut a,.User,"Run the tests.",true)
+    session.caption(mut a,.Assistant,"",true)
+    assert a.entries[0].text == "Run the tests." && a.entries[1].text == "Sure"
+    session.caption(mut a,.User,"Thanks",true)
+    assert a.entries.len() == 3 && !a.entries[2].steered
+}
+
+priv fn calling() -> session.App {
+    let a = session.App { demo:false,ready:true,thread_id:"t" }
+    start_voice(mut a,false)
+    voice_offer(mut a,"offer")
+    a
+}
+priv fn told(mut a: session.App,name: str,rest: str) { receive(mut a,"{\"method\":\"thread/realtime/$name\",\"params\":{\"threadId\":\"t\"$rest}}") }
+
+test "a call connects, ends when asked and ignores what belongs to another one" {
+    let a = calling()
+    assert a.voice.stage == .Starting && a.outbox.len() == 1 && a.outbox[0].contains("\"version\":\"v3\"") && a.outbox[0].contains("\"sdp\":\"offer\"")
+    // The end of an earlier call arrives late.
+    told(mut a,"closed",",\"reason\":\"requested\"")
+    assert a.voice.stage == .Starting
+    told(mut a,"started","")
+    told(mut a,"sdp",",\"sdp\":\"answer\"")
+    assert a.voice.begun && a.voice.answer == "answer"
+    voice_live(mut a)
+    start_voice(mut a,true)
+    assert a.voice.stage == .Live && !a.voice.muted
+    stop_voice(mut a)
+    assert a.voice.stage == .Stopping && a.outbox[1].contains("thread/realtime/stop")
+    start_voice(mut a,false)
+    assert a.voice.stage == .Stopping && a.hint == "Voice is still stopping"
+    told(mut a,"closed",",\"reason\":\"requested\"")
+    assert a.voice.stage == .Off && a.entries.is_empty()
+    told(mut a,"transcript/delta",",\"role\":\"user\",\"delta\":\"late\"")
+    assert a.entries.is_empty()
+}
+
+test "a failed connection is tried once more and then explained" {
+    let a = calling()
+    let first = a.voice.serial
+    told(mut a,"started","")
+    told(mut a,"closed",",\"reason\":\"transport_closed\"")
+    assert a.voice.stage == .Starting && a.voice.serial > first && a.entries.is_empty()
+    voice_offer(mut a,"again")
+    told(mut a,"started","")
+    told(mut a,"closed",",\"reason\":\"transport_closed\"")
+    assert a.voice.stage == .Off && a.entries.len() == 1 && a.entries[0].role == .Notice
+    let b = calling()
+    receive(mut b,"{\"id\":${b.sequence},\"error\":{\"message\":\"No voice for you\"}}")
+    assert b.voice.stage == .Off && b.entries[0].text.contains("No voice for you") && b.outbox.len() == 1
+    let c = calling()
+    voice_failed(mut c,"Lost",true)
+    assert c.voice.stage == .Stopping && c.entries.is_empty()
+    told(mut c,"closed",",\"reason\":\"requested\"")
+    assert c.voice.stage == .Starting && c.voice.retried
+}
+
+test "a call without a goodbye from Codex ends by itself, and a lost connection ends it at once" {
+    let a = calling()
+    stop_voice(mut a)
+    assert !check_voice(mut a,1) && !check_voice(mut a,14_000_000_000)
+    assert check_voice(mut a,16_000_000_000) && a.voice.stage == .Off
+    let b = calling()
+    session.disconnected(mut b)
+    assert b.voice.stage == .Off
+}
+
+test "a spoken request belongs to the words that asked for it" {
+    let a = calling()
+    told(mut a,"started","")
+    voice_live(mut a)
+    a.now_ms = 1000
+    told(mut a,"transcript/delta",",\"role\":\"user\",\"delta\":\"Run the tests\"")
+    told(mut a,"transcript/done",",\"role\":\"user\",\"text\":\"Run the tests.\"")
+    told(mut a,"transcript/done",",\"role\":\"assistant\",\"text\":\"On it.\"")
+    receive(mut a,"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"v\",\"status\":\"inProgress\"}}}")
+    assert a.busy
+    receive(mut a,"{\"method\":\"item/started\",\"params\":{\"threadId\":\"t\",\"turnId\":\"v\",\"item\":{\"type\":\"userMessage\",\"id\":\"u\",\"content\":[{\"type\":\"text\",\"text\":\"<realtime_delegation><input>Run the tests</input></realtime_delegation>\"}]}}}")
+    assert a.entries.len() == 2 && a.turn_start == 0 && a.entries[0].turn == "v" && a.entries[0].text == "Run the tests."
+    // What you say while Codex works does not open another turn.
+    told(mut a,"transcript/done",",\"role\":\"user\",\"text\":\"And lint\"")
+    assert a.entries[2].steered && a.entries[2].turn.is_empty()
+    a.now_ms = 9000
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"v\",\"status\":\"completed\"}}}")
+    assert !a.busy && a.entries[0].ended == 9000
+}
+
+test "typing silences the old answer until you speak again" {
+    let a = calling()
+    hush_voice(mut a)
+    assert !a.voice.quiet
+    told(mut a,"started","")
+    voice_live(mut a)
+    hush_voice(mut a)
+    told(mut a,"transcript/delta",",\"role\":\"assistant\",\"delta\":\"As I said\"")
+    assert a.voice.quiet
+    told(mut a,"transcript/delta",",\"role\":\"user\",\"delta\":\"Wait\"")
+    assert !a.voice.quiet
+}

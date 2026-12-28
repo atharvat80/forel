@@ -1,0 +1,207 @@
+namespace engine
+
+// Opens an earlier session, or a branch of it. The session is given by its ID,
+// by its name, or as the latest one. It may belong to another folder, and then
+// you choose where Codex works, unless a setting has the answer.
+
+pub fn is_uuid(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for i in 0..36 {
+        let c = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 { if c != '-' { return false } }
+        else if !std.text.is_ascii_hexdigit(c) { return false }
+    }
+    true
+}
+
+pub fn open_session(mut a: session.App,move wanted: session.Seek) {
+    a.start_method = wanted.method.clone()
+    a.seek = move wanted
+    a.ready = false
+    // A branch goes to the provider in use here, so only sessions that have it
+    // are looked through. An ID already says which one it is.
+    if a.seek.method == "thread/fork" && (a.seek.latest || !is_uuid(a.seek.target)) {
+        ask(mut a,"config/read","{\"includeLayers\":false,\"cwd\":${if a.seek.here.is_empty() { "null" } else { std.json.encode(a.seek.here) }}}","seek")
+    } else { look_for(mut a) }
+}
+priv fn look_for(mut a: session.App) {
+    if a.seek.latest {
+        let cwd = if a.seek.anywhere { "null" } else { std.json.encode(a.seek.here) }
+        ask(mut a,"thread/list","{\"limit\":1,\"sortKey\":\"updated_at\",${seek_providers(a)},\"archived\":false,$MINE,\"cwd\":$cwd}","seek")
+    } else if !is_uuid(a.seek.target) { seek_name(mut a,"") }
+    else { let id = a.seek.target.clone(); read_found(mut a,id) }
+}
+// Going on with a session keeps its provider, so then any of them will do.
+priv fn seek_providers(a: session.App) -> str { "\"modelProviders\":[${if a.seek.provider.is_empty() { "" } else { std.json.encode(a.seek.provider) }}]" }
+
+// Names are not unique, so every page has to be read.
+priv fn seek_name(mut a: session.App,cursor: str) {
+    let params = "{\"limit\":100,\"sortKey\":\"created_at\",${seek_providers(a)},\"archived\":false"
+    if !cursor.is_empty() { params.push(",\"cursor\":${std.json.encode(cursor)}") }
+    params.push("}")
+    ask(mut a,"thread/list",params,"seek")
+}
+// A list can be older than the session, so each one is read before it is used.
+priv fn read_found(mut a: session.App,id: str) {
+    a.seek.checking = id.clone()
+    ask(mut a,"thread/read","{\"threadId\":${std.json.encode(id)},\"includeTurns\":false}","seek")
+}
+// What the lists call a session, from either name or first message.
+priv fn listed_name(thread: std.json.Value) -> str {
+    let name = field(thread,"name").trim().clone()
+    if name.is_empty() { field(thread,"preview").trim().clone() } else { name }
+}
+// A place in the list that names the last session. A time alone can skip others
+// from the same moment, so what follows it is not all there is.
+priv fn exact_place(cursor: str) -> bool {
+    let at = cursor.find("|") ?? { return false }
+    at >= 19 && cursor.byte(4) == '-' && cursor.byte(10) == 'T' && is_uuid(cursor[at+1..])
+}
+
+priv fn seek_reply(mut a: session.App,method: str,result: std.json.Value,err: std.json.Value) {
+    let why = field(err,"message")
+    if method == "thread/read" { found_read(mut a,result.get("thread") ?? .Null,why); return }
+    if method == "config/read" {
+        let config = result.get("config") ?? .Null
+        if !err.is_null() || !config.is_object() { not_opened(mut a,if why.is_empty() { "Codex did not say which provider it uses" } else { why.clone() }); return }
+        a.seek.provider = field(config,"model_provider")
+        if a.seek.provider.is_empty() { a.seek.provider = "openai" }
+        look_for(mut a)
+        return
+    }
+    let data = result.get("data") ?? .Null
+    if !err.is_null() || !data.is_array() {
+        not_opened(mut a,if why.is_empty() { "Codex did not list the sessions" } else { why.clone() })
+        return
+    }
+    if a.seek.latest {
+        latest_found(mut a,data.at(0) ?? .Null)
+        return
+    }
+    for i in 0..data.len() {
+        let row = data.at(i) ?? .Null
+        let id = field(row,"id")
+        if !id.is_empty() && listed_name(row) == a.seek.target && id != a.seek.found && !a.seek.matches.contains(id) { a.seek.matches.push(id.clone()) }
+    }
+    a.seek.cursor = field(result,"nextCursor")
+    if !a.seek.cursor.is_empty() {
+        if !exact_place(a.seek.cursor) { a.seek.loose = true }
+        if a.seek.followed.contains(a.seek.cursor) { a.seek.cut = true; a.seek.cursor = "" }
+        else { a.seek.followed.push(a.seek.cursor.clone()) }
+    }
+    next_match(mut a)
+}
+priv fn latest_found(mut a: session.App,row: std.json.Value) {
+    let id = field(row,"id")
+    if id.is_empty() {
+        let here = a.seek.here.clone()
+        a.seek = session.Seek {}
+        a.start_method = "thread/start"
+        a.hint = "No earlier session here, so this is a new one"
+        let params = a.start_params.clone()
+        open_in(mut a,"thread/start",params,here)
+        return
+    }
+    a.seek.label = field(row,"name").trim().clone()
+    read_found(mut a,id)
+}
+// One match at a time, and then the rest of the list.
+priv fn next_match(mut a: session.App) {
+    if a.seek.matches.len() > 0 { let id = a.seek.matches[0].clone(); read_found(mut a,id); return }
+    if !a.seek.cursor.is_empty() { let next = a.seek.cursor.clone(); seek_name(mut a,next); return }
+    let name = a.seek.target.clone()
+    if !a.seek.found.is_empty() {
+        if a.seek.cut || a.seek.loose { not_opened(mut a,"Codex could not show that only one session is called “$name”. If ${a.seek.found} is the one, use this ID"); return }
+        a.seek.target = a.seek.found.clone()
+        seek_done(mut a)
+    } else if a.seek.stale { not_opened(mut a,"The list of sessions is out of date, so “$name” could not be confirmed. Use an ID") }
+    else {
+        // It can still be an ID of another form.
+        a.seek.unknown = true
+        read_found(mut a,name)
+    }
+}
+priv fn found_read(mut a: session.App,thread: std.json.Value,why: str) {
+    let id = std.mem.take(mut a.seek.checking)
+    let gone = why == "thread not loaded: $id"
+    let same = why.is_empty() && field(thread,"id") == id
+    let provided = a.seek.provider.is_empty() || field(thread,"modelProvider").is_empty() || field(thread,"modelProvider") == a.seek.provider
+    if a.seek.latest {
+        if !same || !provided || field(thread,"name").trim() != a.seek.label {
+            not_opened(mut a,"The latest session could not be confirmed. ${if why.is_empty() || gone { "" } else { "$why. " }}Use its ID if it is the one: $id")
+            return
+        }
+        a.seek.target = id.clone()
+    } else if a.seek.matches.len() > 0 {
+        let _ = a.seek.matches.remove(0) ?? ""
+        if !why.is_empty() && !gone { not_opened(mut a,why); return }
+        if !same || !provided || listed_name(thread) != a.seek.target { a.seek.stale = true; next_match(mut a); return }
+        if !a.seek.found.is_empty() { not_opened(mut a,"Several sessions have this name. Use an ID: ${a.seek.found} or $id"); return }
+        a.seek.found = id.clone()
+        a.seek.cwd = field(thread,"cwd")
+        next_match(mut a)
+        return
+    } else if !same {
+        a.seek.unknown = !a.seek.cut && (gone || a.seek.unknown)
+        not_opened(mut a,if a.seek.cut { "Codex did not list every session, so “$id” was not found. Use an ID" }
+            else if why.is_empty() { "Codex answered with another session" } else { why.clone() })
+        return
+    }
+    a.seek.unknown = false
+    a.seek.cwd = field(thread,"cwd")
+    seek_done(mut a)
+}
+// Whether Codex opened something else than what was found.
+priv fn opened_other(a: session.App,thread: std.json.Value) -> bool {
+    if a.seek.target.is_empty() || a.start_method != a.seek.method { return false }
+    let source = field(thread,"forkedFromId")
+    if a.seek.method == "thread/resume" { field(thread,"id") != a.seek.target }
+    else { field(thread,"id") == a.seek.target || !source.is_empty() && source != a.seek.target }
+}
+
+priv const NO_FOLDER: str = "Codex did not say which folder this session works in"
+priv fn seek_done(mut a: session.App) {
+    if a.seek.opened.contains(a.seek.target) {
+        a.seek.elsewhere = a.seek.target.clone()
+        not_opened(mut a,"Already open")
+        return
+    }
+    let s = a.seek
+    if s.cwd.is_empty() && s.folder != "Current" { not_opened(mut a,NO_FOLDER); return }
+    if s.folder == "Session" || s.here.is_empty() || s.cwd == s.here { open_found(mut a,false) }
+    else { a.seek.compare = true }
+}
+// The host has compared the two folders. Those it could not find are not the same.
+pub fn folders_compared(mut a: session.App,same: bool) {
+    a.seek.compare = false
+    if same { open_found(mut a,false) }
+    else if a.seek.folder == "Current" { open_found(mut a,true) }
+    else { a.seek.choose = true }
+}
+
+// `current` keeps Codex in the folder you are in now.
+pub fn open_found(mut a: session.App,current: bool) {
+    a.seek.choose = false
+    let params = "{\"threadId\":${std.json.encode(a.seek.target)}"
+    if current { params.push(",\"cwd\":${std.json.encode(a.seek.here)}") }
+    params.push("}")
+    let method = a.seek.method.clone()
+    let cwd = if current { a.seek.here.clone() } else { a.seek.cwd.clone() }
+    open_in(mut a,method,params,cwd)
+}
+
+priv fn not_opened(mut a: session.App,why: str) {
+    let text = if a.seek.unknown && a.start_method == a.seek.method { "No session has the ID or name “${a.seek.target}”" } else { why.clone() }
+    a.next_name = ""
+    if a.vacant {
+        // The old thread is gone too, so nothing may go to it any more.
+        a.thread_id = ""
+        a.tag = ""
+        a.entries.clear()
+        text = "No new conversation   $text"
+    }
+    a.hint = text.clone()
+    session.notice(mut a,text)
+    // The first conversation has nothing to go back to.
+    if a.client == 0 && a.thread_id.is_empty() && !a.vacant { a.offline = true } else { a.ready = true }
+}

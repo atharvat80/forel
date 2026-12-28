@@ -1,0 +1,7 @@
+.build/
+.cache/
+.blood/
+pkg/
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,0 +1,353 @@
+namespace desk
+
+priv fn fixture() -> Workspace {
+    let w = create(prefs.defaults(),true)
+    sample(mut w)
+    w.a.launched = w.a.project.clone()
+    w
+}
+priv fn press(mut w: Workspace, c: u32, mods: u8 = 0) {
+    key(mut w,tui.KeyEvent { code: c,mods })
+}
+priv fn has(s: paint.Scene, text: str) -> bool {
+    for r in s.runs { if r.text.contains(text) { return true } }
+    false
+}
+// Like has, for text that is drawn in several colors.
+priv fn reads(s: paint.Scene, text: str) -> bool {
+    for y in 0..s.rows {
+        let row = ""
+        for r in s.runs { if r.y == y { row.push(r.text) } }
+        if row.contains(text) { return true }
+    }
+    false
+}
+test "chat fills its pane up to the column limit without dormant inspector hits" {
+    let w = fixture()
+    for n in [36u64,80,108,160] {
+        let s = frame(mut w,n,26)
+        for hit in s.hits { assert hit.action.name() != "split" && hit.action.name() != "sidebar" }
+        assert w.history.width == paint.min(n,paint.COLUMN)-4 && w.chat_left == paint.sub(n,paint.COLUMN)/2
+        press(mut w,terminal.KEY_TAB)
+        assert w.a.focus == .Chat
+    }
+}
+
+test "slash list, fuzzy palette and settings stay above the workspace" {
+    let w = fixture()
+    w.prefs.set(.Theme,"Monokai")
+    press(mut w,'/')
+    press(mut w,'s')
+    press(mut w,'e')
+    assert w.inline_menu == .Commands
+    assert w.items[w.order[0]].label == "settings"
+    press(mut w,terminal.KEY_TAB)
+    assert w.prompt.text() == "/settings "
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == SETTINGS_MENU
+    let s = frame(mut w,108,26)
+    assert has(s,"Theme") && has(s,"gpt-5.4")
+    assert s.at(1,0).action == .Dismiss
+    press(mut w,terminal.KEY_RIGHT)
+    assert w.prefs.value(.Theme) == "Midnight"
+    press(mut w,terminal.KEY_ESCAPE)
+    press(mut w,'p',terminal.MOD_SUPER)
+    assert w.menu == COMMANDS_MENU
+    press(mut w,'d')
+    press(mut w,'f')
+    press(mut w,'f')
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.focus == .Changes && w.view.key == "worktree"
+    assert w.menu.is_empty()
+}
+
+test "floating dialogs preserve dock geometry, selection and transcript position" {
+    for cols in [108u64,140,160] {
+        let w = fixture()
+        let d = Sides {}
+        let _ = windows(mut w,mut d,cols,26)
+        let left = d.panes.dock_left
+        let right = d.panes.dock_right
+        let width = w.history.width
+        w.select.selection = true
+        w.a.following = false
+        w.a.scroll = 2
+        press(mut w,'p',terminal.MOD_CTRL)
+        let dialog = windows(mut w,mut d,cols,26)
+        assert dialog.modal && dialog.at(1,0).action == .Dismiss
+        assert d.panes.dock_left == left && d.panes.dock_right == right
+        assert w.select.selection && w.a.scroll == 2 && w.history.width == width
+        press(mut w,terminal.KEY_ESCAPE)
+        let restored = windows(mut w,mut d,cols,26)
+        assert !restored.modal && w.select.selection && w.a.scroll == 2 && w.history.width == width
+    }
+}
+
+test "side dialogs own terminal coordinates while the split remains stable" {
+    let w = fixture()
+    let d = Sides { visible:true,focused:true }
+    let side = fixture()
+    side.a.side.serial = 1
+    d.chats.push(move side)
+    let _ = windows(mut w,mut d,144,30)
+    let divider = d.divider
+    assert divider > 0
+    let draft = "keep me"
+    d.chats[0].prompt.set_text(draft.clone())
+    palette(mut d.chats[0])
+    let s = windows(mut w,mut d,144,30)
+    assert s.modal && d.divider == divider
+    assert s.at(0,0).action == .Dismiss
+    assert s.at(72,10).action == .Choose
+    assert d.chats[0].prompt.text() == draft
+}
+
+test "autocomplete covers every visible cell of its hint and retains plan controls" {
+    let w = fixture()
+    w.a.planning = true
+    press(mut w,'/')
+    let s = frame(mut w,36,13)
+    let list = for h in s.hits { if h.action == .Suggestions { break h.clone() } } else { paint.Hit {} }
+    let y = list.y+list.h-2
+    for x in 1..35 {
+        assert s.at(x,y).action == .Suggestions
+        mouse(mut w,s,terminal.MOUSE_PRESS,0,x,y)
+    }
+    assert w.a.focus == .Chat && w.feedback.writing.is_empty() && w.prompt.text() == "/"
+    assert s.at(3,12).action == .Mode && s.at(4,y-1).action == .Complete
+}
+
+test "comments close with q and typing q in a comment keeps editing" {
+    let w = fixture()
+    current_plan(mut w)
+    press(mut w,'c')
+    press(mut w,'q')
+    assert w.note.text() == "q"
+    press(mut w,terminal.KEY_ENTER)
+    press(mut w,'f')
+    assert w.feedback.open
+    let comments = frame(mut w,80,24)
+    mouse(mut w,comments,terminal.MOUSE_PRESS,0,12,2)
+    assert w.a.book.comments[0].checked
+    mouse(mut w,comments,terminal.MOUSE_PRESS,0,3,2)
+    assert !w.a.book.comments[0].checked
+    press(mut w,' ')
+    assert w.a.book.comments[0].checked
+    press(mut w,'q')
+    assert !w.feedback.open && w.a.focus == .Plan
+}
+
+test "plan edits survive new proposals and reorder without mutating progress" {
+    let w = fixture()
+    edit(mut w)
+    w.draft.set_text("Build\nTest")
+    composer.reorder(mut w.draft,true)
+    assert w.draft.text() == "Test\nBuild"
+    press(mut w,'z',terminal.MOD_CTRL)
+    assert w.draft.text() == "Build\nTest"
+    press(mut w,'y',terminal.MOD_CTRL)
+    press(mut w,'s',terminal.MOD_SUPER)
+    w.a.turn_id = "other"
+    session.update_proposal(mut w.a,"new","Other",true)
+    assert session.plan(w.a) == "Other"
+    assert w.view.text == "Test\nBuild"
+    assert w.a.book.revisions.len() == 1
+    press(mut w,'a')
+    assert w.a.outbox.is_empty()
+    assert w.a.focus == .Plan
+}
+test "inline changes open one document with indexed hunks" {
+    let w = fixture()
+    let s = frame(mut w,108,26)
+    for hit in s.hits {
+        if hit.action == .Changes { click(mut w,hit,hit.x); break }
+    }
+    let next = frame(mut w,108,26)
+    assert w.a.focus == .Changes
+    assert w.view.doc.files.len() == 2 && w.view.doc.hunks.len() == 3
+    assert has(next,"src/client.ts")
+    press(mut w,terminal.KEY_ESCAPE)
+    let count = w.history.rows.len()
+    fold_summary(mut w,2)
+    fold(mut w,2)
+    let _ = frame(mut w,108,26)
+    assert w.history.rows.len() > count
+}
+test "approval requires explicit review, paste cannot choose or confirm" {
+    let w = fixture()
+    w.a.requests.push(session.Pending { id: "1", title: "Command?", details: paint.repeat("echo hello\n",42) })
+    sync(mut w)
+    let _ = frame(mut w,80,24)
+    press(mut w,'y')
+    assert w.a.outbox.is_empty()
+    w.a.request_scroll = w.a.request_end
+    paste(mut w,"y\r")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.is_empty()
+    press(mut w,'y')
+    assert w.a.outbox.len() == 1
+    assert w.a.outbox[0].contains("accept")
+}
+test "tiny and resized scenes clip hits and text safely" {
+    let w = fixture()
+    for n in 0..115 {
+        let s = frame(mut w,n,13+n%17)
+        for r in s.runs { assert r.x+r.w <= n && r.y+r.h <= s.rows }
+    }
+}
+
+test "full width diff preserves draft and chat position" {
+    let w = fixture()
+    w.prompt.set_text("Draft")
+    w.a.following = false
+    w.a.scroll = 2
+    execute(mut w,"diff","turn")
+    let s = frame(mut w,108,26)
+    assert w.view.doc.split && reads(s,"+   const stream = open(url") && has(s,", cursor")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.a.focus == .Chat && w.prompt.text() == "Draft" && w.a.scroll == 2
+}
+test "spelling excludes code, urls, identifiers and keeps Unicode byte positions" {
+    let text = "é `smple` main.ts foo_bar https://example.invalid smple"
+    let masked = composer.prose(text)
+    assert masked.len() == text.len()
+    assert masked.trim().ends_with("smple")
+    assert !masked.contains("main.ts")
+    assert !masked.contains("foo_bar")
+    let w = fixture()
+    w.prompt.set_text(text.clone())
+    w.spelling = true
+    schedule_spelling(mut w,1)
+    receive_spelling(mut w,w.spell.generation,session.Spelling { source: "Dictionary",
+        issues: [session.Typo { word: "smple", offset: text.len()-5, guesses: ["sample"] }] })
+    take_fix(mut w)
+    assert w.prompt.text().ends_with(" sample")
+    assert w.prompt.text().contains("`smple`")
+}
+test "queued prompts pause after an interrupt" {
+    let w = fixture()
+    w.a.demo = false
+    w.a.busy = true
+    w.a.turn_id = "turn"
+    run(mut w,"later")
+    engine.send_interrupt(mut w.a)
+    session.finish_turn(mut w.a)
+    sync(mut w)
+    assert w.a.queued.len() == 1
+    assert !w.a.busy
+}
+
+test "status controls move together, prompt has a stop button, and old activity migrates" {
+    let p = prefs.load("{\"version\":1,\"width\":43,\"collapsed\":false,\"values\":[\"activity=Separate\",\"theme=Paper\"]}")
+    assert p.value(.Activity) == "Summary" && p.value(.Theme) == "Paper"
+    for (saved,now) in [("activity=Compact","Summary"),("activity=Compact\",\"collapse=Off","Summary"),("activity=Detailed\",\"collapse=On","One line each"),
+        ("collapse=Off\",\"activity=Detailed","Full"),("activity=One line each\",\"collapse=Off","One line each"),("activity=Full","Full")] {
+        let q = prefs.load("{\"version\":3,\"values\":[\"$saved\"]}")
+        assert q.value(.Activity) == now && prefs.load(prefs.serialize(q)).value(.Activity) == now
+    }
+    let w = fixture()
+    let s = frame(mut w,160,48)
+    assert w.history.width == paint.COLUMN-4
+    assert !has(s," Tools ") && !has(s,"@ files")
+    for hit in s.hits {
+        if hit.action == .Model || hit.action == .Effort || hit.action == .Provider { assert hit.y == 47 }
+        if hit.action == .Send { assert hit.y == 44 && hit.y == w.prompt.y }
+    }
+    for _ in 0..3 { press(mut w,'t',terminal.MOD_CTRL) }
+    assert w.a.activity == .Compact
+    w.a.busy = true
+    w.a.demo = false
+    w.a.turn_id = "review"
+    w.a.thread_id = "t"
+    let working = frame(mut w,108,26)
+    for hit in working.hits {
+        if hit.action == .Stop { click(mut w,hit,hit.x) }
+    }
+    assert w.a.stopping && w.a.outbox.len() == 1
+    execute(mut w,"settings")
+    press(mut w,'c',terminal.MOD_CTRL)
+    assert w.menu.is_empty() && w.a.outbox.len() == 2 && w.a.outbox[1].contains("config/read")
+    w.stop_overdue = true
+    press(mut w,'c',terminal.MOD_CTRL)
+    assert w.a.interrupt.force_stop
+}
+
+test "settings wheel clamps, tabs never edit values and global search preserves selection" {
+    let w = fixture()
+    execute(mut w,"settings")
+    let s = frame(mut w,36,13)
+    assert w.picker.height == 4
+    mouse(mut w,s,terminal.MOUSE_SCROLL_UP,0,7,7)
+    assert w.picker.top == 0 && w.selected == 0
+    mouse(mut w,s,terminal.MOUSE_SCROLL_DOWN,0,7,7)
+    assert w.picker.top == 3 && w.selected == 3
+    for _ in 0..32 { wheel(mut w,false) }
+    assert w.picker.top == w.order.len()-4
+    press(mut w,terminal.KEY_PAGE_DOWN)
+    press(mut w,terminal.KEY_DOWN)
+    assert w.selected == w.order.len()-1
+    press(mut w,terminal.KEY_TAB)
+    assert w.picker.category == 1 && w.picker.top == 0
+    assert w.prefs.value(.Diff) == "Auto"
+    press(mut w,terminal.KEY_TAB,terminal.MOD_SHIFT)
+    assert w.picker.category == 0
+    paste(mut w,"reason")
+    assert w.items[w.order[0]].label == "Reasoning summary"
+    w.a.config = "detailed"
+    sync(mut w)
+    assert w.items[w.order[0]].value == "detailed"
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu.is_empty() && w.query.is_empty()
+    execute(mut w,"settings")
+    let wide = frame(mut w,108,26)
+    for hit in wide.hits {
+        if hit.action == .Category && hit.index == 3 { click(mut w,hit,hit.x) }
+    }
+    assert w.items[w.order[0]].label == "Notifications"
+}
+
+test "spelling deadlines, manual mode, stale drafts and code spans" {
+    let w = fixture()
+    w.prompt.set_text("teh")
+    schedule_spelling(mut w,10)
+    assert w.spell.due == 150_000_010
+    let generation = w.spell.generation
+    w.prompt.set_text("the")
+    schedule_spelling(mut w,40)
+    receive_spelling(mut w,generation,session.Spelling { source: "Dictionary",
+        issues: [session.Typo { word: "teh", offset: 0, guesses: ["the"] }] })
+    assert w.spell.issues.is_empty() && w.spell.due == 150_000_040
+    w.prefs.set(.Spell,"Manual")
+    schedule_spelling(mut w,60)
+    assert w.spell.due == 0
+    press(mut w,'g',terminal.MOD_CTRL)
+    schedule_spelling(mut w,70)
+    assert w.spell.due == 70
+    let text = "```ts\nlet x = `foo`; smple\n```\nfooBar foo_bar foo.ts TUI /test teh"
+    let filtered = composer.prose(text)
+    assert filtered.trim() == "teh" && filtered.len() == text.len()
+}
+
+test "diagram expansion keeps the original message and keyboard focus" {
+    let w = fixture()
+    let original = "```mermaid\nflowchart LR\nA[One] --> B[Two]\n```"
+    w.a.entries.push(session.Entry { role: .Assistant, text: original.clone() })
+    let s = frame(mut w,108,26)
+    assert has(s," Expand ")
+    for hit in s.hits {
+        if hit.action == .SourceView { click(mut w,hit,hit.x) }
+    }
+    assert w.diagrams.views[0].raw
+    press(mut w,'x',terminal.MOD_CTRL)
+    press(mut w,'m')
+    assert w.diagrams.expanded == 1
+    press(mut w,'s')
+    let full = frame(mut w,108,26)
+    assert has(full,"▶")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.diagrams.expanded == 0 && w.a.focus == .Chat && w.diagrams.views[0].raw
+    copy(mut w)
+    assert w.menu == COPY_MENU && w.items[0].label == "Whole response"
+    press(mut w,terminal.KEY_ENTER)
+    assert w.copying() == original
+}

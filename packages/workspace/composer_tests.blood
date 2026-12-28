@@ -1,0 +1,242 @@
+namespace desk
+
+priv fn live_composer() -> Workspace {
+    let w = create(prefs.defaults(),false)
+    w.a.ready = true
+    w.a.thread_id = "t"
+    w
+}
+
+priv fn reject_start(mut w: Workspace) {
+    let id = w.a.start_id.clone()
+    engine.receive(mut w.a,"{\"id\":$id,\"error\":{\"message\":\"rejected\"}}")
+    sync(mut w)
+}
+
+priv fn test_skill() -> session.Choice {
+    session.Choice { label:"build-tools",description:"Build",value:"/tmp/build/SKILL.md" }
+}
+
+test "composer recovery preserves escaped commands and structured multiline input" {
+    let w = live_composer()
+    for original in ["//quit","//reply\nsecond line"] {
+        w.prompt.set_text(original.clone())
+        submit(mut w)
+        reject_start(mut w)
+        assert w.prompt.text() == original && !w.a.quit
+        submit(mut w)
+        assert !w.a.quit && w.a.outbox[w.a.outbox.len()-1].contains(std.json.encode(original[1..].clone()))
+        session.finish_turn(mut w.a)
+    }
+    let skill = test_skill()
+    insert_skill(mut w,skill,0,0)
+    paste(mut w,"please check\n界")
+    w.a.attachments.push("/tmp/my image.png")
+    let prompt = w.prompt.text()
+    submit(mut w)
+    assert w.a.mentioned.is_empty() && w.a.attachments.is_empty()
+    reject_start(mut w)
+    assert w.prompt.text() == prompt && w.a.attachments.len() == 1 && w.a.mentioned.len() == 1
+    submit(mut w)
+    let request = w.a.outbox[w.a.outbox.len()-1]
+    assert request.contains("/tmp/my image.png") && request.contains(skill.value) && request.contains(std.json.encode(prompt))
+}
+
+test "composer recovery reopens confirmation for rejected custom and default reviews" {
+    for command in ["/review","/review  focus here\n  second line"] {
+        let w = live_composer()
+        w.prompt.set_text(command.clone())
+        submit(mut w)
+        press(mut w,terminal.KEY_DOWN)
+        press(mut w,terminal.KEY_ENTER)
+        assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("review/start")
+        reject_start(mut w)
+        assert w.prompt.text() == command
+        press(mut w,terminal.KEY_ENTER)
+        assert (w.menu == TARGETS || w.menu == REVIEW_MENU) && w.selected == 0 && w.a.outbox.len() == 1
+        press(mut w,terminal.KEY_DOWN)
+        press(mut w,terminal.KEY_ENTER)
+        assert w.a.outbox.len() == 2 && w.a.outbox[1].contains("review/start")
+        assert w.a.outbox[0].replace("\"id\":3","\"id\":4") == w.a.outbox[1]
+    }
+}
+
+test "composer recovery never auto sends reviews or changes an occupied draft" {
+    let w = live_composer()
+    w.prompt.set_text("/review inspect changes")
+    submit(mut w)
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_ENTER)
+    w.prompt.set_text("another draft")
+    w.a.attachments.push("/tmp/keep.png")
+    reject_start(mut w)
+    assert w.a.queued.len() == 1 && w.a.queued[0].kind == .Review && w.a.queue_paused
+    assert w.prompt.text() == "another draft" && w.a.attachments[0] == "/tmp/keep.png"
+    queue_action(mut w,0,.QueueSend)
+    assert w.a.queued.len() == 1 && w.a.outbox.len() == 1
+    press(mut w,'c',terminal.MOD_CTRL)
+    queue_action(mut w,0,.QueueEdit)
+    assert w.prompt.text() == "/review inspect changes" && w.a.queued.is_empty()
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == REVIEW_MENU && w.a.outbox.len() == 1
+}
+
+test "composer recovery applies a saved plan revision only once on retry" {
+    let w = live_composer()
+    w.a.entries.push(session.Entry { role:.Plan,edited:true,status:.Completed,text:"edited steps" })
+    w.prompt.set_text("/plan  build it")
+    submit(mut w)
+    reject_start(mut w)
+    assert w.prompt.text() == "/plan  build it"
+    submit(mut w)
+    assert w.a.outbox[0].contains("edited steps") && w.a.outbox[0].replace("\"id\":3","\"id\":4") == w.a.outbox[1]
+}
+
+test "composer queued sends leave the active mode intact and unconfirmed starts survive EOF" {
+    let w = live_composer()
+    mode(mut w,true)
+    w.prompt.set_text("plan draft")
+    w.a.attachments.push("keep.png")
+    w.a.queued.push(session.Queued { kind:.Code,text:"/quit",images:["recover.png"] })
+    queue_action(mut w,0,.QueueSend)
+    assert w.a.planning && w.a.kind == .Code && w.prompt.text() == "plan draft"
+    assert w.a.outbox[0].contains("recover.png") && !w.a.outbox[0].contains("keep.png")
+    session.disconnected(mut w.a)
+    sync(mut w)
+    assert w.a.queued.len() == 1 && w.a.queue_paused && w.a.outbox.is_empty()
+    assert w.a.attachments[0] == "keep.png"
+    press(mut w,'c',terminal.MOD_CTRL)
+    queue_action(mut w,0,.QueueEdit)
+    assert w.prompt.text() == "//quit" && w.a.attachments[0] == "recover.png"
+    submit(mut w)
+    assert !w.a.quit && w.a.outbox.is_empty() && w.prompt.text() == "//quit"
+}
+
+test "composer skill selection reconciles undo redo cut replacement and clear" {
+    let w = live_composer()
+    let skill = test_skill()
+    w.a.skills.push(skill.clone())
+    // The apps are listed already, so that the only request is the turn.
+    w.a.apps_known = true
+    press(mut w,'$')
+    press(mut w,terminal.KEY_TAB)
+    assert w.prompt.text() == "$$build-tools " && w.a.mentioned.len() == 1
+    press(mut w,terminal.KEY_BACKSPACE)
+    press(mut w,terminal.KEY_BACKSPACE)
+    assert w.a.mentioned.is_empty()
+    press(mut w,'z',terminal.MOD_CTRL)
+    assert w.a.mentioned.len() == 1 && w.a.mentioned[0].value == skill.value
+    press(mut w,'y',terminal.MOD_CTRL)
+    assert w.a.mentioned.is_empty()
+    press(mut w,'z',terminal.MOD_CTRL)
+    press(mut w,'a',terminal.MOD_SUPER)
+    press(mut w,'x',terminal.MOD_SUPER)
+    answer_copy(mut w,true)
+    assert w.prompt.is_empty() && w.a.mentioned.is_empty()
+    press(mut w,'z',terminal.MOD_CTRL)
+    assert w.a.mentioned.len() == 1
+    press(mut w,'a',terminal.MOD_SUPER)
+    paste(mut w,"$$build-tools-other")
+    assert w.a.mentioned.is_empty()
+    clear_prompt(mut w)
+    open(mut w,SKILLS_MENU,[skill.clone()])
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.mentioned.len() == 1
+    press(mut w,'c',terminal.MOD_CTRL)
+    assert w.a.mentioned.is_empty() && w.prompt.is_empty()
+    paste(mut w,"hello")
+    submit(mut w)
+    assert w.a.outbox.len() == 1 && !w.a.outbox[0].contains(skill.value)
+}
+
+test "composer attachment manager isolates images and skills and preserves the draft on errors" {
+    let w = live_composer()
+    let skill = test_skill()
+    insert_skill(mut w,skill,0,0)
+    attachments(mut w)
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == ATTACH_MENU
+    paste(mut w,"missing.png")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.asks(.Attach("missing.png"))
+    image_result(mut w,"","Image missing")
+    assert w.query.text() == "missing.png" && w.menu == ATTACH_MENU && w.a.attachments.is_empty()
+    image_result(mut w,"/tmp/one.png","")
+    w.a.attachments.push("/tmp/two.png")
+    attachments(mut w)
+    assert w.items[2].label.contains("one.png") && w.items[3].label.contains("two.png")
+    w.selected = 2
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.attachments.len() == 1 && w.a.mentioned.len() == 1
+    submit(mut w)
+    assert w.a.outbox[0].contains("two.png") && !w.a.outbox[0].contains("one.png") && w.a.outbox[0].contains(skill.value)
+}
+
+test "composer replay preserves refused multiline prompts and selected commands match pointer" {
+    let w = fixture()
+    w.prefs.set(.Status,"Hidden")
+    paste(mut w,"one\ntwo")
+    assert has(frame(mut w,36,13),"Demo")
+    submit(mut w)
+    assert w.prompt.text() == "one\ntwo" && w.a.outbox.is_empty()
+    w.prompt.set_text("/se")
+    completion(mut w)
+    click(mut w,paint.Hit { action:.Send },0)
+    assert w.menu == SETTINGS_MENU && w.prompt.is_empty()
+    dismiss(mut w)
+    press(mut w,'/')
+    press(mut w,'s')
+    press(mut w,'e')
+    press(mut w,terminal.KEY_DOWN)
+    click(mut w,paint.Hit { action:.Send },0)
+    assert w.pane_action == "sessions" && w.prompt.is_empty()
+}
+
+test "composer Esc clears selection and Vim Insert before interrupting" {
+    let w = live_composer()
+    w.a.busy = true
+    w.a.turn_id = "u"
+    w.prefs.set(.Vim,"On")
+    w.select.selection = true
+    w.prompt.set_text("draft")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert !w.select.selection && !w.vim_normal && w.a.outbox.is_empty()
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.vim_normal && w.a.outbox.is_empty() && w.prompt.text() == "draft"
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("turn/interrupt")
+}
+
+test "composer paused queue supports undo resume and background delivery without taking focus" {
+    let w = live_composer()
+    w.a.busy = true
+    w.a.reviewing = true
+    w.a.turn_id = "u"
+    for text in ["first","second","last"] {
+        w.prompt.set_text(text.clone())
+        assert !has(frame(mut w,80,24),"Send ↵")
+        press(mut w,terminal.KEY_TAB)
+    }
+    engine.send_interrupt(mut w.a)
+    session.finish_turn(mut w.a)
+    sync(mut w)
+    assert has(frame(mut w,36,13),"3 paused")
+    queue_action(mut w,1,.QueueRemove)
+    queue_menu(mut w)
+    w.selected = 3
+    press(mut w,terminal.KEY_ENTER)
+    sync(mut w)
+    assert w.a.queued[1].text == "second" && w.a.outbox.len() == 1 && w.a.queue_paused
+    queue_menu(mut w)
+    w.selected = 3
+    press(mut w,terminal.KEY_ENTER)
+    open(mut w,SETTINGS_MENU,prefs.choices(w.prefs))
+    sync(mut w)
+    assert !w.a.queue_paused && w.a.outbox.len() == 2 && w.menu == SETTINGS_MENU
+    session.finish_turn(mut w.a)
+    dismiss(mut w)
+    w.a.focus = .Changes
+    sync(mut w)
+    assert w.a.focus == .Changes && w.a.outbox.len() == 3 && w.a.outbox[2].contains("second")
+}

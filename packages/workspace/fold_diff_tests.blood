@@ -1,0 +1,92 @@
+namespace desk
+
+// Files of a diff that show only their name.
+priv fn at_file(mut b: Bench,k: u64) { b.w.view.cursor = b.w.view.doc.files[k] }
+
+test "Enter folds the file under the cursor and opens it again" {
+    for layout in ["Unified","Split"] {
+        let b = diff_bench(100,layout,PATCH)
+        let full = b.w.view.doc.rows.len()
+        assert b.w.view.doc.files.len() == 2 && b.w.view.doc.hunks.len() == 2
+        at_file(mut b,0)
+        b.tap(terminal.KEY_ENTER)
+        let s = b.draw()
+        assert b.w.view.doc.shut[0] && !b.w.view.doc.shut[1] && b.w.view.doc.hunks.len() == 1 && b.w.view.doc.files[1] == 1
+        assert has(s,"▸") && has(s,"▾") && has(s,"+2") && !has(s,"cursor)") && has(s,"new")
+        // The next hunk is in the other file.
+        b.tap('n')
+        assert b.w.view.cursor == b.w.view.doc.hunks[0]
+        at_file(mut b,0)
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.view.doc.rows.len() == full && b.w.view.folded.is_empty()
+        // On a line of the source it does nothing.
+        b.w.view.cursor = b.w.view.doc.files[0]+2
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.view.doc.rows.len() == full
+    }
+}
+
+test "x folds every file and opens them all, and a click folds one" {
+    let b = diff_bench(100,"Unified",PATCH)
+    let full = b.w.view.doc.rows.len()
+    b.w.view.cursor = full-1
+    b.tap('x')
+    assert b.w.view.doc.rows.len() == 2 && b.w.view.cursor == 1
+    b.tap('n')
+    b.tap('x')
+    assert b.w.view.doc.rows.len() == full
+    b.click(.FoldFile)
+    assert b.w.view.doc.shut[0] && !b.w.view.doc.shut[1]
+    b.tap('x')
+    assert b.w.view.doc.rows.len() == 2
+}
+
+test "folds stay when the size or the text changes and open when the file is asked for" {
+    let b = diff_bench(100,"Unified",PATCH)
+    at_file(mut b,1)
+    b.tap(terminal.KEY_ENTER)
+    b.cols = 70
+    let _ = b.draw()
+    assert b.w.view.doc.shut[1] && b.w.view.cursor == b.w.view.doc.files[1]
+    let i = b.w.view.entry
+    b.w.a.entries[i].text = PATCH.replace("+const b = 2\n","+const b = 2\n+const c = 3\n")
+    let _ = b.draw()
+    assert b.w.view.doc.shut[1] && b.w.view.doc.added[0] == 3 && b.w.view.cursor == b.w.view.doc.files[1] && !b.w.view.missing
+    diff_files(mut b.w)
+    b.tap(terminal.KEY_ENTER)
+    assert !b.w.view.doc.shut[1] && b.w.view.cursor == b.w.view.doc.files[1]
+}
+
+test "comments in a folded file are counted and stay valid" {
+    let b = diff_bench(100,"Unified",PATCH)
+    let at = row_of(b,"const b = 2")
+    b.w.view.cursor = at
+    b.tap('c')
+    b.write("Why two")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.book.comments.len() == 1
+    at_file(mut b,0)
+    b.tap(terminal.KEY_ENTER)
+    let s = b.draw()
+    assert has(s,"1 comment") && !has(s,"Why two")
+    revalidate(mut b.w)
+    assert !b.w.a.book.comments[0].outdated
+    b.tap(terminal.KEY_ENTER)
+    let open = b.draw()
+    assert has(open,"Why two") && !has(open,"1 comment ")
+}
+
+test "a space parts the sign from the source, which is copied without either" {
+    for layout in ["Unified","Split"] {
+        for lines in ["Wrap","Scroll"] {
+            let b = diff_bench(100,layout,PATCH,lines)
+            let at = row_of(b,"const b = 2")
+            assert paint.row_text(b.w.view.doc.rows[at]).contains("2 + const b = 2")
+            assert paint.row_text(b.w.view.doc.rows[row_of(b,"same")]).contains("3   same")
+            let side = review.side(b.w.view.doc,at,false) ?? review.Side {}
+            assert side.text == "const b = 2"
+            let row = paint.row_text(b.w.view.doc.rows[at])
+            assert row[cell_start(row,side.x)..].starts_with("const b = 2")
+        }
+    }
+}

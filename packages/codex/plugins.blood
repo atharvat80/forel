@@ -1,0 +1,104 @@
+namespace engine
+
+// What a plugin contains, and installing, removing or switching it. The list
+// itself is in inventory.blood.
+
+// Where Codex finds a plugin: a marketplace file here, or a name on its server.
+priv fn plugin_place(row: session.Registration) -> str {
+    if !row.path.is_empty() { return "\"marketplacePath\":${std.json.encode(row.path)},\"pluginName\":${std.json.encode(row.name)}" }
+    "\"remoteMarketplaceName\":${std.json.encode(row.marketplace)},\"pluginName\":${std.json.encode(if row.remote.is_empty() { row.name.clone() } else { row.remote.clone() })}"
+}
+pub fn read_plugin(mut a: session.App,index: u64) {
+    if index >= a.inventory.rows.len() || !a.inventory.rows[index].about.is_empty() { return }
+    let row = a.inventory.rows[index].clone()
+    if row.id.is_empty() { return }
+    a.inventory.rows[index].about = "Loading details…"
+    ask(mut a,"plugin/read","{${plugin_place(row)}}","plugin/read/${row.id}")
+}
+
+@derive(Copy,std.Eq)
+pub enum PluginStep { Install, Remove, On, Off }
+pub fn change_plugin(mut a: session.App,row: session.Registration,step: PluginStep) {
+    if !a.plugin_busy.is_empty() { a.hint = "Wait for ${a.plugin_busy} first"; return }
+    a.plugin_busy = row.name.clone()
+    let context = "plugin/${match step { .Install => "installed", .Remove => "removed", .On => "turned on", .Off => "turned off" }}/${row.name}"
+    a.hint = match step { .Install => "Installing ${row.name}…", .Remove => "Removing ${row.name}…", _ => "Saving…" }
+    match step {
+        .Install => ask(mut a,"plugin/install","{${plugin_place(row)}}",context)
+        .Remove => ask(mut a,"plugin/uninstall","{\"pluginId\":${std.json.encode(if row.remote.is_empty() { row.id.clone() } else { row.remote.clone() })}}",context)
+        _ => ask(mut a,"config/value/write","{\"keyPath\":${std.json.encode("plugins.${std.json.encode(row.id)}")},\"value\":{\"enabled\":${step == .On}},\"mergeStrategy\":\"upsert\"}",context)
+    }
+}
+
+priv fn plugin_reply(mut a: session.App,method: str,context: str,result: std.json.Value,err: std.json.Value) {
+    let why = field(err,"message")
+    if method == "plugin/read" {
+        let id = context[12..].clone()
+        for row in mut a.inventory.rows {
+            if row.id == id { row.about = if err.is_null() { plugin_about(result.get("plugin") ?? .Null) } else { "Codex did not read the details. $why" } }
+        }
+        return
+    }
+    a.plugin_busy = ""
+    let cut = context[7..].find("/") ?? 0
+    let done = context[7..7+cut].clone()
+    let name = context[8+cut..].clone()
+    if !err.is_null() {
+        a.hint = "$name was not $done"
+        session.notice(mut a,"${a.hint}. $why")
+        return
+    }
+    a.hint = "$name $done"
+    a.plugins_changed = true
+    // Its skills come and go with it, and so does the version of the settings.
+    a.skills.clear()
+    forget_mentions(mut a)
+    if !a.config_version.is_empty() { load_summary(mut a) }
+    if method != "plugin/install" { return }
+    let text = "$name is installed."
+    let apps = result.get("appsNeedingAuth") ?? .Null
+    for i in 0..apps.len() {
+        let one = apps.at(i) ?? .Null
+        if i == 0 { text.push(" It also needs these apps in ChatGPT:") }
+        let url = field(one,"installUrl")
+        text.push("\n${field(one,"name")}${if url.is_empty() { "" } else { "   $url" }}")
+    }
+    session.notice(mut a,text)
+}
+
+priv fn plugin_about(p: std.json.Value) -> str {
+    let summary = p.get("summary") ?? .Null
+    let face = summary.get("interface") ?? .Null
+    let out = field(p,"description").trim().clone()
+    for key in ["longDescription","shortDescription"] { if out.is_empty() { out = field(face,key).trim().clone() } }
+    if !out.is_empty() { out.push("\n\n") }
+    let source = summary.get("source") ?? .Null
+    let from = match field(source,"type") {
+        "local" => field(source,"path")
+        "git" => field(source,"url")
+        "npm" => "npm ${field(source,"package")}"
+        "remote" => "Codex’s plugin catalog"
+        _ => "Unknown"
+    }
+    out.push("Source: $from\n")
+    // Hooks and servers are programs that run here, so they come first.
+    out.push("Hooks: ${names_in(p,"hooks","eventName")}\n")
+    out.push("MCP servers: ${names_in(p,"mcpServers","")}\n")
+    out.push("Skills: ${names_in(p,"skills","name")}\n")
+    out.push("Apps: ${names_in(p,"apps","name")}")
+    for (key,label) in [("termsOfServiceUrl","Terms"),("privacyPolicyUrl","Privacy")] {
+        let url = field(face,key)
+        if !url.is_empty() { out.push("\n$label: $url") }
+    }
+    out
+}
+priv fn names_in(p: std.json.Value,list: str,key: str) -> str {
+    let all = p.get(list) ?? .Null
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        let one = all.at(i) ?? .Null
+        let name = if key.is_empty() { one.as_str() ?? "" } else { field(one,key) }
+        if !name.is_empty() && !out.contains(name) { out.push(name.clone()) }
+    }
+    if out.is_empty() { "none" } else { std.text.join(out,", ") }
+}

@@ -1,0 +1,460 @@
+namespace engine
+
+test "nonblocking questions retain answers around an approval and expire on resolution" {
+    let a = session.App { ready:true,busy:true,thread_id:"t",turn_id:"u" }
+    let q = "{\"id\":42,\"method\":\"item/tool/requestUserInput\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"isBlocking\":false,\"questions\":[{\"id\":\"x\",\"question\":\"one\"},{\"id\":\"y\",\"question\":\"two\"}]}}"
+    receive(mut a,q)
+    receive(mut a,q)
+    assert a.inbox.len() == 1 && a.requests.is_empty() && a.busy && a.outbox.is_empty()
+    open_question(mut a,"42")
+    a.answer = "first"
+    answer_request(mut a,.Respond)
+    a.answer = "part"
+    receive(mut a,"{\"id\":\"approve\",\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\"}}")
+    assert a.inbox.len() == 1 && !asking(a) && a.requests.len() == 1
+    decide(mut a,"decline")
+    open_question(mut a,"42")
+    assert a.answer == "part" && a.answers.len() == 1 && a.answers[0] == "first"
+    defer_question(mut a)
+    receive(mut a,"{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"other\",\"requestId\":42}}")
+    assert a.inbox.len() == 1
+    receive(mut a,"{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"t\",\"requestId\":42}}")
+    assert !session.waiting(a) && a.outbox.len() == 1 && a.outbox[0].contains("decline")
+}
+
+test "usage is scoped, distinct from context and invalidated by compaction" {
+    let a = session.App { ready:true,thread_id:"thread" }
+    let event = "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"thread\",\"turnId\":\"t\",\"tokenUsage\":{\"total\":{\"totalTokens\":81723,\"cachedInputTokens\":4100},\"last\":{\"totalTokens\":6000},\"modelContextWindow\":10000}}}"
+    receive(mut a,event)
+    assert a.version == 0 && a.token_count == 81723
+    assert (a.usage.context ?? 0) == 6000 && (a.usage.cached ?? 0) == 4100
+    receive(mut a,"{\"method\":\"thread/compacted\",\"params\":{\"threadId\":\"thread\",\"turnId\":\"t\"}}")
+    assert a.usage.context is .None && a.token_count == 81723
+    receive(mut a,"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"thread\",\"tokenUsage\":{\"total\":{\"totalTokens\":90000}}}}")
+    assert a.usage.capacity is .None && a.usage.context is .None && a.token_count == 90000
+}
+
+test "completed spawn is not agent completion and metadata cannot overwrite later lifecycle" {
+    let a = session.App { ready:true,thread_id:"root",turn_id:"u",busy:true }
+    receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"root\",\"turnId\":\"u\",\"item\":{\"type\":\"collabAgentToolCall\",\"id\":\"i\",\"status\":\"completed\",\"tool\":\"spawnAgent\",\"senderThreadId\":\"root\",\"receiverThreadIds\":[\"child\"],\"agentsStates\":{\"child\":{\"status\":\"running\"}}}}}")
+    assert a.info.agents.len() == 1 && a.info.agents[0].state == .Running
+    inspect_agent(mut a,"child")
+    let _ = tick_panels(mut a,1,true)
+    receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"root\",\"turnId\":\"u\",\"item\":{\"type\":\"subAgentActivity\",\"id\":\"j\",\"kind\":\"completed\",\"agentThreadId\":\"child\",\"agentPath\":\"/root/worker\"}}}")
+    receive(mut a,"{\"id\":4,\"result\":{\"thread\":{\"id\":\"child\",\"parentThreadId\":\"root\",\"agentNickname\":\"Bee\",\"status\":{\"type\":\"active\"}}}}")
+    assert a.info.agents[0].name == "Bee" && a.info.agents[0].state == .Completed
+    inspect_agent(mut a,"")
+    receive(mut a,"{\"id\":3,\"result\":{\"data\":[{\"turnId\":\"u\",\"item\":{\"type\":\"agentMessage\",\"id\":\"k\",\"text\":\"late\"}}]}}")
+    assert a.info.transcript.is_empty() && a.entries.len() == 1 && a.picker.is_empty()
+}
+
+test "nested agent metadata must connect to the current root" {
+    let a = session.App { ready:true,thread_id:"r" }
+    let leaf = agent(mut a,"leaf","parent")
+    assert session.agent_depth(a,leaf) == 0
+    let parent = agent(mut a,"parent","r")
+    assert session.agent_depth(a,leaf) == 2 && session.agent_depth(a,parent) == 1
+    a.info.agents[parent].parent = "leaf"
+    assert session.agent_depth(a,leaf) == 0
+}
+
+test "stale session searches cannot open pickers or replace newer results" {
+    let a = session.App { ready:true,thread_id:"r" }
+    recent(mut a,"Project","first",false)
+    recent(mut a,"Project","second",false)
+    receive(mut a,"{\"id\":4,\"result\":{\"data\":[{\"id\":\"two\",\"name\":\"Second\"}]}}")
+    receive(mut a,"{\"id\":3,\"result\":{\"data\":[{\"id\":\"one\",\"name\":\"First\"}]}}")
+    assert a.info.recent.len() == 1 && a.info.recent[0].value == "two" && a.picker.is_empty()
+}
+
+test "async replies survive turn boundaries and refusals without sending composer attachments" {
+    let a = session.App { busy:true,ready:true,thread_id:"t",turn_id:"u",attachments:["draft.png"] }
+    let question = "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":{\"type\":\"agentMessage\",\"id\":\"one\",\"text\":\"Which?\",\"delivery\":\"async\",\"questions\":[{\"title\":\"Which?\"}]}}}"
+    receive(mut a,question)
+    assert a.inbox.len() == 1 && a.outbox.is_empty()
+    let key = a.inbox[0].id.clone()
+    open_question(mut a,key)
+    a.answer = "draft"
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\",\"status\":\"completed\"}}}")
+    assert !a.busy && asking(a) && a.answer == "draft"
+    answer_request(mut a,.Respond)
+    assert a.outbox.is_empty() && asking(a)
+    answer_request(mut a,.FollowUp)
+    assert a.busy && a.outbox.len() == 1 && a.outbox[0].contains("turn/start") && !a.outbox[0].contains("draft.png")
+    assert a.attachments.len() == 1 && a.queued.is_empty()
+    receive(mut a,"{\"id\":3,\"error\":{\"message\":\"rejected\"}}")
+    assert !a.busy && a.inbox.len() == 1 && a.restore is .None && a.replying.is_empty()
+    open_question(mut a,key)
+    assert a.answer == "draft" && a.answers.is_empty()
+    answer_request(mut a,.FollowUp)
+    receive(mut a,"{\"id\":4,\"result\":{\"turn\":{\"id\":\"v\"}}}")
+    assert a.turn_id == "v" && a.replying.is_empty() && !session.waiting(a)
+    receive(mut a,question)
+    assert a.inbox.is_empty()
+}
+
+test "a rejected steering reply never starts another turn and skipping remains local" {
+    let a = session.App { busy:true,ready:true,thread_id:"t",turn_id:"u" }
+    let q = "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":{\"type\":\"agentMessage\",\"id\":\"two\",\"text\":\"Hi\",\"delivery\":\"async\",\"questions\":[{\"title\":\"A\"},{\"title\":\"B\"}]}}}"
+    receive(mut a,q)
+    let key = a.inbox[0].id.clone()
+    open_question(mut a,key)
+    a.answer = "first"
+    answer_request(mut a,.Respond)
+    a.answer = "second"
+    answer_request(mut a,.Respond)
+    assert a.replying.len() == 1 && a.outbox.len() == 1 && a.outbox[0].contains("turn/steer")
+    receive(mut a,"{\"id\":3,\"error\":{\"message\":\"stale\"}}")
+    assert a.inbox.len() == 1 && a.replying.is_empty()
+    open_question(mut a,key)
+    assert a.answers.len() == 1 && a.answers[0] == "first" && a.answer == "second"
+    answer_request(mut a,.Skip)
+    receive(mut a,q)
+    assert !session.waiting(a) && a.outbox.len() == 1
+}
+
+test "resuming a steered turn shows the answer without creating more questions or turns" {
+    let saved = "<send_user_message_question_reply>\n[{\"questionItemId\":\"id\",\"question\":\"Which?\",\"answer\":\"Beta\"}]\n</send_user_message_question_reply>"
+    let quoted = std.json.encode(saved)
+    let a = session.App {}
+    let first = "{\"type\":\"userMessage\",\"content\":[{\"type\":\"text\",\"text\":\"Start\"}]}"
+    let question = "{\"type\":\"agentMessage\",\"id\":\"item\",\"text\":\"Which?\",\"delivery\":\"async\",\"questions\":[{\"title\":\"Which?\"}]}"
+    let reply = "{\"type\":\"userMessage\",\"content\":[{\"type\":\"text\",\"text\":$quoted}]}"
+    receive(mut a,"{\"id\":2,\"result\":{\"thread\":{\"id\":\"r\",\"turns\":[{\"id\":\"t\",\"items\":[$first,$question,$reply]}]}}}")
+    assert a.entries.len() == 3 && !session.waiting(a) && !a.busy && a.outbox.is_empty()
+    // The message only repeated its question, so the record is the one copy.
+    assert a.entries[1].text.is_empty() && a.entries[2].role == .Questions
+    assert a.entries[2].dialogue.questions[0] == "Which?" && a.entries[2].dialogue.answers[0] == "Beta"
+    // Without the question in reach, the answer names it.
+    let later = session.App {}
+    receive(mut later,"{\"id\":2,\"result\":{\"thread\":{\"id\":\"r\",\"turns\":[{\"id\":\"t\",\"items\":[$reply]}]}}}")
+    assert later.entries.len() == 1 && later.entries[0].role == .User && later.entries[0].text == "Which?  →  Beta"
+    assert saved_answer("Explain $saved") is .None
+    assert saved_answer("<send_user_message_question_reply>example</send_user_message_question_reply>") is .None
+}
+
+test "activity uses parsed actions and keeps complex commands intact" {
+    let a = session.App { thread_id:"t",turn_id:"u",busy:true,ready:true }
+    let start = "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":{\"id\":\"task\",\"type\":\"commandExecution\",\"command\":\"rg cursor\",\"commandActions\":"
+    receive(mut a,"${start}[{\"type\":\"search\",\"query\":\"cursor\"},{\"type\":\"read\",\"name\":\"editor.blood\"}]}}}")
+    assert a.entries[0].summary == "Search cursor +1" && a.entries[0].title == "rg cursor"
+    receive(mut a,"${start}[{\"type\":\"listFiles\",\"path\":\"/tmp/src\"}]}}}")
+    assert a.entries[0].summary == "List src"
+    assert read_summary("/bin/zsh -lc \"sed -n '1,3p' src/pets.blood\"") == "Read pets.blood"
+    assert read_summary("cat config.toml") == "Read config.toml"
+    assert read_summary("cat a && cat b").is_empty() && read_summary("sed -n '1p' a;b").is_empty()
+}
+
+test "agent history projects rich chronological entries without replaying events in the root" {
+    let a = session.App { ready:true,busy:true,thread_id:"root",turn_id:"active" }
+    let _ = agent(mut a,"kid","root")
+    inspect_agent(mut a,"kid")
+    assert a.outbox.len() == 1 && a.outbox[0].contains("thread/items/list") && a.outbox[0].contains("desc")
+    let user = "{\"turnId\":\"t\",\"startedAtMs\":11,\"item\":{\"type\":\"userMessage\",\"id\":\"u\",\"content\":[{\"type\":\"text\",\"text\":\"Check \"},{\"type\":\"image\"}]}}"
+    let plan = "{\"turnId\":\"t\",\"item\":{\"type\":\"plan\",\"id\":\"p\",\"text\":\"# Plan\",\"startedAtMs\":21}}"
+    let command = "{\"turnId\":\"t\",\"completedAtMs\":34,\"item\":{\"type\":\"commandExecution\",\"id\":\"cmd\",\"startedAtMs\":30,\"status\":\"failed\",\"command\":\"cat file\",\"aggregatedOutput\":\"missing\"}}"
+    let file = "{\"turnId\":\"t\",\"item\":{\"type\":\"fileChange\",\"id\":\"f\",\"changes\":[{\"path\":\"code\",\"diff\":\"+line\"}]}}"
+    let tool = "{\"turnId\":\"t\",\"item\":{\"type\":\"mcpToolCall\",\"id\":\"m\",\"server\":\"docs\",\"tool\":\"read\",\"result\":{\"content\":[{\"text\":\"hello\"},{\"type\":\"image\"}]}}}"
+    let spawn = "{\"turnId\":\"t\",\"item\":{\"type\":\"collabAgentToolCall\",\"id\":\"s\",\"tool\":\"spawnAgent\",\"receiverThreadIds\":[\"nested\"],\"prompt\":\"Check this\"}}"
+    let reply = "{\"turnId\":\"t\",\"item\":{\"type\":\"agentMessage\",\"id\":\"a\",\"text\":\"Done.\",\"delivery\":\"async\",\"questions\":[{\"title\":\"Continue?\"}]}}"
+    receive(mut a,"{\"id\":3,\"result\":{\"data\":[$reply,$spawn,$tool,$file,$command,$plan,$user]}}")
+    let rows = a.info.transcript
+    assert rows.len() == 7 && rows[0].role == .User && rows[0].text == "Check [attachment]" && rows[0].started == 11
+    assert rows[1].role == .Plan && rows[1].text == "# Plan" && rows[1].status == .Completed && rows[1].started == 21
+    assert rows[2].role == .Tool && rows[2].title == "cat file" && rows[2].summary == "Read file" && rows[2].status == .Failed
+    assert rows[2].text == "missing" && rows[2].started == 30 && rows[2].ended == 34 && !rows[2].running
+    assert rows[3].title == "File changes" && rows[3].text.contains("code") && rows[3].text.contains("+line")
+    assert rows[4].title == "docs / read" && rows[4].text == "hello\n[image]" && rows[5].text == "Check this"
+    assert rows[6].role == .Assistant && rows[6].text == "Done.\n\nContinue?" && !rows[6].question_seen
+    assert a.info.agents.len() == 1 && a.info.agents[0].activity == rows[6].text
+    assert a.entries.is_empty() && a.version == 0 && !session.waiting(a) && a.outbox.len() == 1
+    assert a.busy && a.turn_id == "active" && !a.planning && !a.dirty
+}
+
+test "agent pages deduplicate by turn and item, retain folds and older cursor across overlapping refreshes" {
+    let a = session.App { ready:true,thread_id:"root" }
+    let _ = agent(mut a,"kid","root")
+    inspect_agent(mut a,"kid")
+    let first = "{\"turnId\":\"a\",\"item\":{\"type\":\"agentMessage\",\"id\":\"1\",\"text\":\"First\"}}"
+    let second = "{\"turnId\":\"b\",\"item\":{\"type\":\"agentMessage\",\"id\":\"1\",\"text\":\"Second\"}}"
+    let live = "{\"turnId\":\"b\",\"item\":{\"type\":\"commandExecution\",\"id\":\"2\",\"command\":\"ls\",\"status\":\"inProgress\"}}"
+    let done = "{\"turnId\":\"b\",\"item\":{\"type\":\"commandExecution\",\"id\":\"2\",\"command\":\"ls\",\"status\":\"completed\",\"aggregatedOutput\":\"file\"}}"
+    let last = "{\"turnId\":\"c\",\"item\":{\"type\":\"agentMessage\",\"id\":\"1\",\"text\":\"Last\"}}"
+    receive(mut a,"{\"id\":3,\"result\":{\"data\":[$live,$second],\"nextCursor\":\"before-b\"}}")
+    assert a.info.transcript.len() == 2 && a.info.transcript[1].running
+    a.info.transcript[1].fold = 1
+    a.info.transcript[1].summary_fold = 1
+    agent_page(mut a,true)
+    assert a.outbox[1].contains("before-b")
+    receive(mut a,"{\"id\":4,\"result\":{\"data\":[$second,$first,$first],\"nextCursor\":\"before-a\"}}")
+    assert a.info.transcript.len() == 3 && a.info.transcript[0].turn == "a" && a.info.transcript[1].turn == "b"
+    assert a.info.transcript[0].key != a.info.transcript[1].key && a.info.agents[0].activity == "ls"
+    let version = a.info.transcript_version
+    // The rest is already on its way. A refresh takes its place here.
+    assert reading(a,"older") && a.outbox[2].contains("before-a")
+    cancel_read(mut a,"older")
+    agent_page(mut a,false)
+    receive(mut a,"{\"id\":6,\"result\":{\"data\":[$last,$done,$live],\"nextCursor\":\"before-c\"}}")
+    assert a.info.transcript.len() == 4 && a.info.transcript[2].text == "file" && !a.info.transcript[2].running
+    assert a.info.transcript[2].fold == 1 && a.info.transcript[2].summary_fold == 1
+    assert a.info.transcript[3].text == "Last" && a.info.cursor == "before-a" && a.info.transcript_version > version
+    cancel_read(mut a,"older")
+    agent_page(mut a,false)
+    receive(mut a,"{\"id\":8,\"result\":{\"data\":[{\"turnId\":\"x\",\"item\":{\"type\":\"agentMessage\",\"id\":\"1\",\"text\":\"Replaced\"}}],\"nextCursor\":\"before-x\"}}")
+    assert a.info.transcript.len() == 1 && a.info.transcript[0].text == "Replaced" && a.info.cursor == "before-x"
+}
+
+test "agent history ignores late errors, detached replies and malformed pages" {
+    let a = session.App { ready:true,thread_id:"root" }
+    let _ = agent(mut a,"one","root")
+    let i = agent(mut a,"two","root")
+    inspect_agent(mut a,"one")
+    let version = a.info.transcript_version
+    inspect_agent(mut a,"two")
+    assert a.info.transcript_version > version
+    receive(mut a,"{\"id\":3,\"error\":{\"message\":\"late\"}}")
+    assert a.info.history_error.is_empty() && reading(a,"latest")
+    a.info.agents[i].parent = "other"
+    receive(mut a,"{\"id\":4,\"result\":{\"data\":[{\"turnId\":\"u\",\"item\":{\"type\":\"agentMessage\",\"id\":\"k\",\"text\":\"foreign\"}}]}}")
+    assert a.info.transcript.is_empty() && !reading(a,"latest")
+    inspect_agent(mut a,"one")
+    receive(mut a,"{\"id\":5,\"result\":{\"data\":{}}}")
+    assert !a.info.history_error.is_empty() && a.info.transcript.is_empty()
+    agent_page(mut a,false)
+    a.info.agents[0].revision += 1
+    a.info.agents[0].state = .Completed
+    a.info.agents[0].result = "Final"
+    receive(mut a,"{\"id\":6,\"result\":{\"data\":[{\"turnId\":\"u\",\"item\":{\"type\":\"agentMessage\",\"id\":\"k\",\"text\":\"Draft\"}}]}}")
+    assert a.info.agents[0].result == "Final" && a.info.transcript.len() == 1
+}
+
+priv fn family() -> session.App {
+    let a = session.App { ready:true,thread_id:"root",turn_id:"u",busy:true,now_ms:5000 }
+    receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"root\",\"turnId\":\"u\",\"item\":{\"type\":\"collabAgentToolCall\",\"id\":\"i\",\"status\":\"completed\",\"tool\":\"spawnAgent\",\"prompt\":\"Check it\",\"senderThreadId\":\"root\",\"receiverThreadIds\":[\"child\"],\"agentsStates\":{\"child\":{\"status\":\"pendingInit\"}}}}}")
+    receive(mut a,"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"child\",\"turn\":{\"id\":\"c1\",\"status\":\"inProgress\",\"startedAt\":4}}}")
+    a
+}
+
+test "a child agent's live events update only that agent" {
+    let a = family()
+    assert a.entries.len() == 1 && a.entries[0].role == .Agents && a.entries[0].agents.len() == 1
+    let version = a.version
+    receive(mut a,"{\"method\":\"item/started\",\"params\":{\"threadId\":\"child\",\"turnId\":\"c1\",\"item\":{\"type\":\"commandExecution\",\"id\":\"x\",\"command\":\"cat src/retry.ts\",\"status\":\"inProgress\",\"commandActions\":[{\"type\":\"read\",\"command\":\"cat\",\"name\":\"retry.ts\",\"path\":\"/r/src/retry.ts\"}]}}}")
+    assert a.info.agents[0].action == "Reading retry.ts" && a.info.agents[0].state == .Running && a.info.agents[0].started == 4000
+    receive(mut a,"{\"method\":\"item/commandExecution/outputDelta\",\"params\":{\"threadId\":\"child\",\"turnId\":\"c1\",\"itemId\":\"x\",\"delta\":\"noise\"}}")
+    receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"child\",\"turnId\":\"c1\",\"item\":{\"type\":\"commandExecution\",\"id\":\"x\",\"command\":\"cat src/retry.ts\",\"status\":\"completed\",\"commandActions\":[{\"type\":\"read\",\"command\":\"cat\",\"name\":\"retry.ts\",\"path\":\"/r/src/retry.ts\"}]}}}")
+    assert a.info.agents[0].recent.len() == 1 && a.info.agents[0].recent[0] == "Read retry.ts" && a.info.agents[0].calls == 1
+    receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"child\",\"turnId\":\"c1\",\"item\":{\"type\":\"agentMessage\",\"id\":\"m\",\"text\":\"All good\"}}}")
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"child\",\"turn\":{\"id\":\"c1\",\"status\":\"completed\"}}}")
+    assert a.info.agents[0].state == .Completed && a.info.agents[0].result == "All good" && a.info.agents[0].ended == 5000
+    // The root conversation neither re-rendered nor ended.
+    assert a.version == version && a.busy && a.turn_id == "u" && a.entries.len() == 1
+}
+
+test "child approvals are answerable, labeled and survive the root turn" {
+    let a = family()
+    a.info.agents[0].name = "Vega"
+    let ask = "{\"id\":7,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"child\",\"turnId\":\"c1\",\"itemId\":\"x\",\"command\":\"pnpm test\",\"availableDecisions\":[\"accept\",{\"acceptWithExecpolicyAmendment\":{\"execpolicy_amendment\":[\"pnpm\",\"test\"]}},\"cancel\"]}}"
+    receive(mut a,ask)
+    receive(mut a,ask)
+    assert a.requests.len() == 1 && a.requests[0].agent == "Vega" && a.requests[0].thread == "child"
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"root\",\"turn\":{\"id\":\"u\",\"status\":\"completed\"}}}")
+    assert !a.busy && a.requests.len() == 1 && a.outbox.is_empty()
+    let n = session.count_agents(a)
+    assert n.waiting == 1 && n.working == 0
+    decide(mut a,"session")
+    assert a.requests.len() == 1 && a.outbox.is_empty()
+    decide(mut a,"prefix")
+    assert a.requests.is_empty() && a.outbox.len() == 1
+    assert a.outbox[0] == "{\"id\":7,\"result\":{\"decision\":{\"acceptWithExecpolicyAmendment\":{\"execpolicy_amendment\":[\"pnpm\",\"test\"]}}}}"
+}
+
+test "unknown threads and stale child turns are still refused" {
+    let a = family()
+    for thread in ["stranger","child"] {
+        receive(mut a,"{\"id\":9,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"old\",\"itemId\":\"x\",\"command\":\"rm\"}}")
+    }
+    assert a.requests.is_empty() && a.outbox.len() == 2
+    for reply in a.outbox { assert reply.contains("-32601") && !reply.contains("accept") }
+}
+
+test "two waiting agents queue in order and resolve independently" {
+    let a = family()
+    receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"root\",\"turnId\":\"u\",\"item\":{\"type\":\"subAgentActivity\",\"id\":\"j\",\"kind\":\"started\",\"agentThreadId\":\"two\",\"agentPath\":\"/root/scout\"}}}")
+    assert a.entries.len() == 1 && a.entries[0].agents.len() == 2
+    receive(mut a,"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"two\",\"turn\":{\"id\":\"c2\",\"status\":\"inProgress\"}}}")
+    receive(mut a,"{\"id\":1,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"child\",\"turnId\":\"c1\",\"itemId\":\"x\",\"command\":\"one\"}}")
+    receive(mut a,"{\"id\":2,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"two\",\"turnId\":\"c2\",\"itemId\":\"y\",\"command\":\"two\"}}")
+    assert a.requests.len() == 2 && a.requests[1].agent == "scout"
+    receive(mut a,"{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"child\",\"requestId\":1}}")
+    assert a.requests.len() == 1 && a.requests[0].id == "2"
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"two\",\"turn\":{\"id\":\"c2\",\"status\":\"interrupted\"}}}")
+    assert a.requests.is_empty() && a.info.agents[1].state == .Interrupted
+    session.disconnected(mut a)
+    assert a.info.agents[0].state == .Unknown
+}
+
+test "a child edit shows its own patch before approval" {
+    let a = family()
+    receive(mut a,"{\"method\":\"item/started\",\"params\":{\"threadId\":\"child\",\"turnId\":\"c1\",\"item\":{\"type\":\"fileChange\",\"id\":\"f\",\"status\":\"inProgress\",\"changes\":[{\"path\":\"a.ts\",\"diff\":\"+one\"}]}}}")
+    receive(mut a,"{\"id\":3,\"method\":\"item/fileChange/requestApproval\",\"params\":{\"threadId\":\"child\",\"turnId\":\"c1\",\"itemId\":\"f\"}}")
+    assert a.requests[0].details.contains("+one") && a.requests[0].choices.len() == 1
+    decide(mut a,"session")
+    assert a.outbox[0].contains("acceptForSession")
+}
+
+test "reasoning streams, restores its text and is omitted when empty" {
+    let a = session.App { ready:true,thread_id:"t",turn_id:"u",busy:true }
+    receive(mut a,"{\"method\":\"item/started\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[],\"content\":[]}}}")
+    assert a.entries.is_empty() && session.work_kind(a) == "think" && session.doing(a) == "Thinking"
+    receive(mut a,"{\"method\":\"item/reasoning/summaryTextDelta\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"r\",\"summaryIndex\":0,\"delta\":\"**Tracing** it\"}}")
+    assert a.entries.len() == 1 && a.entries[0].role == .Reasoning && a.entries[0].running && session.heading(a.entries[0].text) == "Tracing"
+    receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"completedAtMs\":9000,\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[\"**Tracing** it\",\"Second\"],\"content\":[]}}}")
+    assert !a.entries[0].running && a.entries[0].text.ends_with("Second")
+    assert session.work_kind(a).is_empty() && session.doing(a) == "Working"
+}
+
+test "live reasoning follows only the current turn and never publishes raw text" {
+    let a = session.App { ready:true,thread_id:"t",turn_id:"u",busy:true }
+    let raw = "{\"method\":\"item/reasoning/textDelta\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"r\",\"delta\":\"private\"}}"
+    receive(mut a,raw.replace("\"u\"","\"old\""))
+    receive(mut a,raw.replace("\"t\"","\"other\""))
+    assert session.work_kind(a).is_empty()
+    receive(mut a,raw)
+    assert a.entries.is_empty() && session.work_kind(a) == "think"
+    receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":{\"type\":\"reasoning\",\"id\":\"old\"}}}")
+    assert a.reasoning_id == "r"
+    receive(mut a,"{\"method\":\"item/started\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":{\"type\":\"webSearch\",\"id\":\"s\"}}}")
+    assert session.work_kind(a) == "explore"
+    receive(mut a,raw.replace("textDelta","summaryPartAdded"))
+    assert a.entries.len() == 1 && session.work_kind(a) == "think"
+    receive(mut a,raw.replace("textDelta","summaryTextDelta").replace("private","Public"))
+    receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[]}}}")
+    assert a.entries.len() == 2 && !a.entries[1].running && a.entries[1].text == "Public"
+    assert session.work_kind(a).is_empty()
+    receive(mut a,raw)
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\",\"status\":\"interrupted\"}}}")
+    assert !a.busy && a.reasoning_id.is_empty()
+}
+
+test "permission grants repeat exactly the requested access" {
+    let a = session.App { ready:true,thread_id:"t",turn_id:"u",busy:true }
+    receive(mut a,"{\"id\":\"g\",\"method\":\"item/permissions/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"p\",\"cwd\":\"/r\",\"reason\":\"Need net\",\"permissions\":{\"network\":{\"enabled\":true},\"fileSystem\":null}}}")
+    assert a.requests.len() == 1
+    decide(mut a,"accept")
+    assert a.outbox[0] == "{\"id\":\"g\",\"result\":{\"permissions\":{\"network\":{\"enabled\":true}},\"scope\":\"turn\"}}"
+    receive(mut a,"{\"id\":\"h\",\"method\":\"item/permissions/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"p\",\"permissions\":{}}}")
+    assert a.requests.is_empty() && a.outbox[1].contains("-32601")
+}
+
+test "simple MCP forms return typed fields and links can be declined" {
+    let a = session.App { ready:true,thread_id:"t",turn_id:"u",busy:true }
+    receive(mut a,"{\"id\":1,\"method\":\"mcpServer/elicitation/request\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"serverName\":\"tracker\",\"mode\":\"form\",\"message\":\"File it?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"urgent\":{\"type\":\"boolean\"},\"count\":{\"type\":\"integer\"}}}}}")
+    assert asking(a)
+    a.answer = "Yes"
+    answer_request(mut a,.Respond)
+    a.answer = "3"
+    answer_request(mut a,.Respond)
+    assert a.outbox[0].contains("\"content\":{\"urgent\":true,\"count\":3}")
+    receive(mut a,"{\"id\":2,\"method\":\"mcpServer/elicitation/request\",\"params\":{\"threadId\":\"t\",\"turnId\":null,\"serverName\":\"tracker\",\"mode\":\"form\",\"message\":\"Proceed?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}}}")
+    assert !asking(a) && a.requests.len() == 1
+    decide(mut a,"accept")
+    assert a.outbox[1].contains("\"action\":\"accept\"")
+    receive(mut a,"{\"id\":3,\"method\":\"mcpServer/elicitation/request\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"serverName\":\"tracker\",\"mode\":\"url\",\"message\":\"Visit\",\"url\":\"https://x\"}}")
+    // A link is the user's to refuse.
+    assert a.requests.len() == 1 && a.outbox.len() == 2 && a.requests[0].link == "https://x"
+    decide(mut a,"decline")
+    assert a.requests.is_empty() && a.outbox[2].contains("decline")
+}
+
+test "answers to an MCP server never reach the saved review and unusual fields are refused" {
+    let ask = "{\"id\":ID,\"method\":\"mcpServer/elicitation/request\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"serverName\":\"db\",\"mode\":\"MODE\",\"message\":\"Connect\",\"requestedSchema\":{\"type\":\"object\",\"required\":[\"key\"],\"properties\":{NAME:{\"type\":\"string\"MORE}}}}}"
+    let a = session.App { ready:true,thread_id:"t",turn_id:"u",busy:true }
+    receive(mut a,ask.replace("ID","1").replace("MODE","form").replace("NAME","\"key\"").replace("MORE",",\"format\":\"uri\",\"minLength\":1"))
+    assert asking(a)
+    a.answer = "hunter2"
+    answer_request(mut a,.Respond)
+    assert a.outbox.len() == 1 && a.outbox[0].contains("hunter2")
+    assert a.book.dialogues.len() == 1 && a.dirty && !std.json.encode(a.book).contains("hunter2")
+    assert a.book.dialogues[0].answers[0] == session.UNSAVED
+    // It is still on screen in this session.
+    assert a.entries[0].dialogue.answers[0] == "hunter2"
+    for (mode,name,more) in [("form","\"key\"",",\"format\":\"password\""),("form","\"key\"",",\"writeOnly\":true"),("form","\"key\"",",\"isSecret\":true"),
+        ("form","\"other\"",""),("openai/form","\"key\"",""),("openaiForm","\"key\"","")] {
+        a.outbox.clear()
+        receive(mut a,ask.replace("ID","2").replace("MODE",mode).replace("NAME",name).replace("MORE",more))
+        if mode == "form" {
+            // Nothing is asked for, and only the user turns it down.
+            assert a.outbox.is_empty() && !asking(a) && a.requests[0].accept.is_empty()
+            decide(mut a,"accept")
+            assert a.outbox.is_empty()
+            decide(mut a,"decline")
+        }
+        assert a.requests.is_empty() && a.outbox.len() == 1 && a.outbox[0].contains("decline")
+    }
+}
+
+test "an async message keeps its own words and gives its questions one record" {
+    let list: Vec<AsyncQuestion> = [AsyncQuestion { title:"Where would you put the sidebar?",options:.Some(["Left","Right"]) },
+        AsyncQuestion { title:"Which font size?",options:.Some(["14 pt","12 pt"]) }]
+    let text = "I looked at the layout.\n\nWhere would you put the sidebar?\n- Left\n- Right\n\n**Which font size?**\n1. 14 pt\n2. 12 pt\n\nLeft is easier to build."
+    assert without_questions(text,list) == "I looked at the layout.\n\nLeft is easier to build."
+    assert without_questions("Where would you put the sidebar?\n•  Left\n•  Right",list).is_empty()
+    assert without_questions("```\nLeft\n```",list) == "```\nLeft\n```"
+}
+
+test "an agent that only has a saved start is settled by its last turn" {
+    let started = "{\"type\":\"subAgentActivity\",\"id\":\"s\",\"kind\":\"started\",\"agentThreadId\":\"kid\",\"agentPath\":\"/root/animals\"}"
+    for (status,state) in [("interrupted","interrupted"),("completed","completed"),("failed","errored"),("inProgress","running"),("","interrupted")] {
+        let a = session.App {}
+        receive(mut a,"{\"id\":2,\"result\":{\"thread\":{\"id\":\"r\",\"turns\":[{\"id\":\"t\",\"items\":[$started]}]}}}")
+        assert a.info.agents.len() == 1 && a.info.agents[0].state == .Running
+        let _ = tick_panels(mut a,1,false)
+        let name = a.info.reads[0].id.clone()
+        receive(mut a,"{\"id\":$name,\"result\":{\"thread\":{\"id\":\"kid\",\"parentThreadId\":\"r\",\"agentNickname\":\"Boole\",\"status\":{\"type\":\"notLoaded\"}}}}")
+        let _ = tick_panels(mut a,2,false)
+        assert a.outbox[a.outbox.len()-1].contains("thread/turns/list")
+        let ending = a.info.reads[0].id.clone()
+        let turn = if status.is_empty() { "" } else { "{\"id\":\"k\",\"status\":\"$status\",\"startedAt\":10,\"completedAt\":136,\"items\":[{\"type\":\"agentMessage\",\"id\":\"m\",\"text\":\"Drew two\"}]}" }
+        receive(mut a,"{\"id\":$ending,\"result\":{\"data\":[$turn]}}")
+        assert a.info.agents[0].state == agent_state(state) && a.info.agents[0].name == "Boole"
+        if status == "interrupted" { assert a.info.agents[0].result == "Drew two" && a.info.agents[0].ended == 136000 && session.count_agents(a).working == 0 }
+        // Settled once. Nothing keeps asking.
+        let sent = a.outbox.len()
+        let _ = tick_panels(mut a,3,false)
+        assert a.outbox.len() == sent
+    }
+}
+
+test "a pause between an agent's turns is not mistaken for its end" {
+    let a = session.App { ready:true,busy:true,thread_id:"r",turn_id:"u" }
+    let i = agent(mut a,"kid","r")
+    a.info.agents[i].name = "Bee"
+    a.info.agents[i].state = .Running
+    a.info.unnamed.clear()
+    let idle = "{\"method\":\"thread/status/changed\",\"params\":{\"threadId\":\"kid\",\"status\":{\"type\":\"idle\"}}}"
+    let active = "{\"method\":\"thread/status/changed\",\"params\":{\"threadId\":\"kid\",\"status\":{\"type\":\"active\"}}}"
+    receive(mut a,idle)
+    receive(mut a,active)
+    let _ = tick_panels(mut a,1,false)
+    assert a.outbox.is_empty() && a.info.agents[i].state == .Running
+    // An answer that is older than the latest event is ignored.
+    receive(mut a,idle)
+    let _ = tick_panels(mut a,2,false)
+    let ending = a.info.reads[0].id.clone()
+    receive(mut a,active)
+    receive(mut a,"{\"id\":$ending,\"result\":{\"data\":[{\"status\":\"completed\"}]}}")
+    assert a.info.agents[i].state == .Running
+}
+
+test "an agent's whole history loads so its prompt is there to read" {
+    let a = session.App { ready:true,thread_id:"r" }
+    let _ = agent(mut a,"kid","r")
+    a.info.unnamed.clear()
+    inspect_agent(mut a,"kid")
+    receive(mut a,"{\"id\":3,\"result\":{\"nextCursor\":\"c\",\"data\":[{\"turnId\":\"t\",\"item\":{\"type\":\"commandExecution\",\"id\":\"x\",\"command\":\"/bin/zsh -lc 'make check'\",\"status\":\"inProgress\"}}]}}")
+    assert a.info.agents[0].activity == "make check"
+    assert a.outbox.len() == 2 && a.outbox[1].contains("\"cursor\":\"c\"")
+    receive(mut a,"{\"id\":4,\"result\":{\"data\":[{\"turnId\":\"t\",\"item\":{\"type\":\"userMessage\",\"id\":\"u\",\"content\":[{\"type\":\"text\",\"text\":\"Check it\"}]}}]}}")
+    assert a.info.transcript.len() == 2 && a.info.transcript[0].text == "Check it" && a.outbox.len() == 2
+}

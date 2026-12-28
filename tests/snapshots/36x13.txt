@@ -1,0 +1,13 @@
+  relay  Fix reconnect handling
+    sleep        duplicates
+    ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+    New session  Clean       Clean
+
+    The three reconnect tests
+    pass. I still need to run the
+    full integration suite.
+  ▪ Changed 2 files  +6  −2
+      src/client.ts     +4  −2    ▌
+      …/reconnect.ts    +2        ▌
+  › Ask Codex…
+  Code   ▷ Replay   gpt-5.4    10%

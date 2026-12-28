@@ -1,0 +1,259 @@
+namespace desk
+
+priv fn picker_hit(s: paint.Scene,index: u64,action: paint.Action = .Choose) -> paint.Hit {
+    for hit in s.hits {
+        if hit.action == action && hit.index == index { return hit.clone() }
+    }
+    paint.Hit {}
+}
+
+priv fn picker_surface(s: paint.Scene,hit: paint.Hit,ink: paint.Ink) -> bool {
+    for r in s.runs {
+        if r.x == hit.x && r.y == hit.y && r.w == hit.w && r.h == hit.h && r.bg == ink && r.text.is_empty() { return true }
+    }
+    false
+}
+
+test "menu choices take one row for selection, hover and clicking at every density" {
+    for density in ["Comfortable","Spacious","Compact"] {
+        let w = fixture()
+        w.prefs.set(.Density,density)
+        w.prefs.set(.Theme,"Monokai")
+        execute(mut w,"settings")
+        let s = frame(mut w,80,20)
+        let theme = picker_hit(s,0)
+        let next = picker_hit(s,1)
+        assert theme.h == 1 && next.y == theme.y+1 && picker_surface(s,theme,.Select)
+        mouse(mut w,s,terminal.MOUSE_MOVE,3,next.x,next.y)
+        let hot = frame(mut w,80,20)
+        assert picker_surface(hot,next,.Hover) && picker_surface(hot,theme,.Select)
+        assert w.selected == 0 && has(hot,paint.FOCUS)
+        mouse(mut w,hot,terminal.MOUSE_PRESS,0,theme.x,theme.y)
+        assert w.prefs.value(.Theme) == "Midnight"
+        let short = picker_hit(frame(mut w,80,19),0)
+        assert short.action == .Choose && short.h == 1
+    }
+}
+
+test "small pickers keep complete descriptions and the completion key" {
+    let w = fixture()
+    for setting in w.prefs.rows {
+        let lines = setting_lines(w,setting.key,26,1)
+        assert lines.len() == 1 && paint.row_text(lines[0]).ends_with(".")
+    }
+    press(mut w,'/')
+    let s = frame(mut w,36,13)
+    assert reads(s,"Tab Complete") && reads(s,"Esc")
+    let tab = false
+    for r in s.runs { if r.text == "Tab" && r.fg == .Text && r.bg == .Panel { tab = true } }
+    assert tab
+}
+
+test "page, wheel and resize keep the selected choice fully visible" {
+    let w = fixture()
+    palette(mut w)
+    let s = frame(mut w,108,26)
+    // The first group's heading takes a line of its own.
+    let count = w.picker.height-1
+    assert count > 1 && has(s,"Chat") && picker_hit(s,count-1).h == 1
+    press(mut w,terminal.KEY_PAGE_DOWN)
+    assert w.selected == count && w.picker.top == w.picker.positions[count]+1-w.picker.height
+    press(mut w,terminal.KEY_PAGE_UP)
+    assert w.picker.top <= w.picker.positions[w.selected]
+    w.selected = 0
+    reveal(mut w)
+    assert w.picker.top == 0
+    scroll_picker(mut w,2)
+    assert w.selected == 1 && w.picker.top == 2
+    scroll_picker(mut w,w.picker.lines)
+    for height in [26u64,13,20,32] {
+        let page = frame(mut w,80,height)
+        let hit = picker_hit(page,w.selected)
+        assert hit.action == .Choose && hit.h == 1
+        assert hit.y+hit.h < height-1
+    }
+}
+
+test "settings headings and inline suggestion hints stay outside choices" {
+    let w = fixture()
+    execute(mut w,"settings")
+    paste(mut w,"re")
+    let s = frame(mut w,80,24)
+    let first = picker_hit(s,0)
+    assert first.h == 1 && s.at(first.x,first.y-1).action == .Inside
+    press(mut w,terminal.KEY_DOWN)
+    assert !w.picker.editing && w.selected == 0
+    press(mut w,terminal.KEY_PAGE_DOWN)
+    assert w.selected > 0 && w.picker.top > 0
+    press(mut w,terminal.KEY_PAGE_UP)
+    assert w.selected == 0 && w.picker.top == 0
+    press(mut w,terminal.KEY_TAB)
+    assert w.picker.editing && w.query.text() == "re"
+    let inline = fixture()
+    press(mut inline,'/')
+    let suggestions = frame(mut inline,80,20)
+    let item = picker_hit(suggestions,0,.Complete)
+    assert item.h == 1 && item.y > suggestions.header_height
+    let bottom = 0u64
+    for hit in suggestions.hits {
+        if hit.action == .Complete { bottom = hit.y+hit.h }
+    }
+    assert suggestions.at(item.x,bottom).action == .Suggestions
+    mouse(mut inline,suggestions,terminal.MOUSE_PRESS,0,item.x,item.y)
+    assert inline.prompt.text() == "/plan "
+}
+
+test "inventory restores the first server after resizing in its tool list" {
+    let w = connected_dialog()
+    open(mut w,SERVERS_MENU,[])
+    for i in 0..12 {
+        let tool = session.Choice { label:"Tool $i",description:"Details" }
+        w.a.inventory.rows.push(session.Registration { name:"Server $i",status:"OAuth",tools:[move tool] })
+    }
+    inventory_ready(mut w)
+    let _ = frame(mut w,80,13)
+    w.selected = 2
+    detail(mut w)
+    let tools = frame(mut w,80,24)
+    assert picker_hit(tools,0).h == 1
+    back(mut w)
+    let servers = frame(mut w,80,24)
+    assert w.picker.top == 0 && w.selected == 2
+    assert picker_surface(servers,picker_hit(servers,2),.Select)
+}
+
+test "commands stand in groups until a search ranks them" {
+    let w = fixture()
+    palette(mut w)
+    let s = frame(mut w,108,40)
+    let y = 0u64
+    for name in ["Chat","Plan and review"] {
+        let at = for r in s.runs { if r.text == name { break r.y } } else { 0u64 }
+        assert at > y
+        y = at
+    }
+    // Every command is there once, apart from those that only a search finds.
+    let quiet = 0u64
+    for item in w.items { if commands.quiet(item.label) { quiet += 1 } }
+    assert quiet > 0 && w.order.len()+quiet == w.items.len()
+    paste(mut w,"model")
+    let found = frame(mut w,108,40)
+    assert w.items[w.order[0]].label == "model" && !has(found,"Model and permissions")
+}
+
+test "a dialog leaves the conversation visible and dimmed, or framed without colors" {
+    for theme in ["Midnight","Terminal"] {
+        let w = fixture()
+        w.prefs.set(.Theme,theme)
+        execute(mut w,"settings")
+        let s = frame(mut w,120,40)
+        let dimmed = for r in s.runs { if r.text.contains("Ask Codex") { break r.fg == .Edge } } else { false }
+        let masked = for r in s.runs { if r.text.is_empty() && r.x == 0 && r.w == 120 && r.h > 30 && r.y == 1 { break true } } else { false }
+        assert dimmed && masked == (theme == "Terminal") && has(s,"╭") == (theme == "Terminal")
+        assert hit_of(s,.Dismiss).action == .Dismiss && reads(s,"Esc Close")
+    }
+}
+
+// The row a text starts on, and its column.
+priv fn spot(s: paint.Scene,text: str) -> (u64,u64) {
+    for r in s.runs { if r.text == text { return (r.x,r.y) } }
+    assert false
+    (0,0)
+}
+
+test "groups of permissions have a gap between them and headings line up with choices" {
+    for (density,rows,gap) in [("Comfortable",34u64,1u64),("Comfortable",24,1),("Compact",34,0),("Comfortable",19,0)] {
+        let w = connected_dialog()
+        w.a.rows = rows
+        w.prefs.set(.Density,density)
+        open(mut w,engine.PERMISSIONS,[
+            session.Choice { label:"Ask for approval",description:"",value:"reviewer/user" },
+            session.Choice { label:"Nothing",description:"",value:"profile/:read-only" },
+            session.Choice { label:"This folder",description:"",value:"profile/:workspace" },
+            session.Choice { label:"Never",description:"",value:"policy/never" }])
+        let s = frame(mut w,100,rows)
+        let (left,first) = spot(s,"Ask for approval")
+        let (x,change) = spot(s,"Can change")
+        let (_,asks) = spot(s,"Asks first")
+        assert x == left && change == first+1+gap && spot(s,"Nothing").1 == change+1
+        assert asks == spot(s,"This folder").1+1+gap && spot(s,"Never").1 == asks+1
+        // The click goes to the choice and not to the rows between.
+        for hit in s.hits { if hit.action == .Choose { assert hit.y != change && hit.y != asks && (gap == 0 || hit.y != change-1) } }
+        press(mut w,terminal.KEY_PAGE_DOWN)
+        assert w.selected == 3
+    }
+}
+
+test "settings are set apart by subject and every tab has the same size" {
+    let w = fixture()
+    execute(mut w,"settings")
+    let s = frame(mut w,120,36)
+    assert picker_hit(s,4).y == picker_hit(s,3).y+2 && picker_hit(s,1).y == picker_hit(s,0).y+1
+    let frame_at = hit_of(s,.Inside)
+    for tab in 0..groups().len() {
+        category(mut w,tab)
+        let page = frame(mut w,120,36)
+        let now = hit_of(page,.Inside)
+        assert now.y == frame_at.y && now.h == frame_at.h
+        // Nothing sits between the tabs and the search.
+        assert !has(page,"Local") && picker_hit(page,0,.Search).y == picker_hit(page,0,.Category).y+2
+    }
+    w.prefs.set(.Density,"Compact")
+    category(mut w,0)
+    let tight = frame(mut w,120,36)
+    assert picker_hit(tight,4).y == picker_hit(tight,3).y+1
+}
+
+test "settings say Saving only while they save, and keep the description by the keys" {
+    let w = fixture()
+    execute(mut w,"settings")
+    for cols in [80u64,120] {
+        w.prefs.dirty = false
+        assert !has(frame(mut w,cols,30),"Saving…")
+        w.prefs.dirty = true
+        let s = frame(mut w,cols,30)
+        assert has(s,"Saving…") && !has(s,"Local")
+        assert has(s,"Colors for the whole window.")
+        if cols == 80 {
+            for r in s.runs { if r.text.starts_with("Colors for") { assert r.y > picker_hit(s,3).y } }
+        }
+    }
+    w.prefs.dirty = false
+    w.prefs_failed = true
+    w.prefs.file.issue = prefs.UNREADABLE
+    assert reads(frame(mut w,80,24),"The file stays as it is")
+}
+
+test "found settings have a gap between their groups" {
+    let w = fixture()
+    execute(mut w,"settings")
+    paste(mut w,"mo")
+    let s = frame(mut w,80,34)
+    let (_,next) = spot(s,"Sessions")
+    let above = false
+    for hit in s.hits { if hit.action == .Choose && hit.y == next-1 { above = true } }
+    assert !above
+}
+
+test "a note above the search leaves a gap below it" {
+    let w = connected_dialog()
+    w.a.branch = "main"
+    open(mut w,BRANCHES,[session.Choice { label:"main",description:"",value:"main" }])
+    let s = frame(mut w,100,30)
+    assert spot(s,"Type to filter…").1 == spot(s,"Current branch  main").1+2
+    open(mut w,FILES_MENU,[session.Choice { label:"a.txt",description:"",value:"a.txt" }])
+    w.files.truncated = true
+    let files = frame(mut w,100,30)
+    assert spot(files,"Type to filter…").1 == spot(files,"First 40,000 paths only").1+2
+    open(mut w,engine.TASK_APPROVALS,[session.Choice { label:"Ask for approval",description:"",value:"reviewer/user" }])
+    let task = frame(mut w,100,30)
+    assert spot(task,"Type to filter…").1 == spot(task,"Pending requests stay open").1+2
+}
+
+test "what is attached stands apart from what can be added" {
+    let w = connected_dialog()
+    w.a.attachments = ["/tmp/one.png","/tmp/two.png"]
+    attachments(mut w)
+    let s = frame(mut w,100,30)
+    assert picker_hit(s,1).y == picker_hit(s,0).y+1 && picker_hit(s,2).y == picker_hit(s,1).y+2 && picker_hit(s,3).y == picker_hit(s,2).y+1
+}

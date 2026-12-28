@@ -1,0 +1,33 @@
+namespace platform
+
+// A folder as Codex knows it, and the places its saved trust can be under.
+// The first is where a new decision belongs: the main checkout, if there is one.
+pub struct Folder { path: str = "", keys: Vec<str> = [] }
+
+priv fn first_line(text: str) -> str { if text.ends_with("\n") { text[..text.len()-1].clone() } else { text.clone() } }
+
+// Whether two paths lead to one folder. Their text does not tell, because of
+// links, such as /tmp on macOS. False when either of them is not there.
+pub fn same_folder(one: str,two: str) -> bool needs { std.sys.Fs } {
+    if !one.starts_with("/") || !two.starts_with("/") { return false }
+    let a = std.sys.Fs.lstat(std.sys.Fs.resolve(one) ?? { return false }) ?? { return false }
+    let b = std.sys.Fs.lstat(std.sys.Fs.resolve(two) ?? { return false }) ?? { return false }
+    a.kind == .Dir && b.kind == .Dir && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+// Empty when there is no such folder, or it cannot be entered.
+pub fn folder(path: str) -> Folder needs { std.sys.Process } {
+    if !path.starts_with("/") { return Folder {} }
+    let real = first_line(capture("pwd",["-P"],path))
+    // The search path can be of little use, and Forel has to start anyway.
+    if real.is_empty() { real = first_line(capture("/bin/pwd",["-P"],path)) }
+    if !real.starts_with("/") { return Folder {} }
+    let keys: Vec<str> = []
+    // A linked worktree shares the decision of the repository it came from.
+    let common = first_line(git_read(real,[],["rev-parse","--path-format=absolute","--git-common-dir"]) ?? "")
+    if common.ends_with("/.git") && common.len() > 5 { keys.push(common[..common.len()-5].clone()) }
+    let top = first_line(git_read(real,[],["rev-parse","--show-toplevel"]) ?? "")
+    if top.starts_with("/") && !keys.contains(top) { keys.push(top.clone()) }
+    if !keys.contains(real) { keys.push(real.clone()) }
+    Folder { path:real,keys }
+}

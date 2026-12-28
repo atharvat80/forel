@@ -1,0 +1,240 @@
+namespace desk
+
+priv fn hit_keys(mut w: Workspace,text: str) { for i in 0..text.len() { press(mut w,text.byte(i).to_u32()) } }
+// Many names that nearly match each other, with ties and capitals.
+priv fn many(n: u64) -> Vec<session.Choice> {
+    let dirs = ["src/client","src/Clients","lib/core/client","tests/unit","docs"]
+    let out: Vec<session.Choice> = []
+    for i in 0..n { out.push(session.Choice { label:"${dirs[i%5]}/module${i%97}/${if i%3 == 0 { "Index" } else { "handler" }}${i/7}.ts",description:"" }) }
+    out
+}
+
+test "a narrowed search gives the same files in the same order" {
+    let files = many(3000)
+    let index = commands.index(files)
+    // Typing, Backspace, an edit in the middle, capitals, spaces and nothing.
+    for q in ["s","sr","src","src/c","src/cl","src/c","src/ci","src/c","s","","I","in","ind","IND","index1","index","indx","x","module 1"," mod ","mod","zzz","zzzz","zz","é"] {
+        for limit in [200u64,201] { assert index.find(q,limit) == commands.filter(files,q,.Labels,limit) }
+    }
+}
+
+test "each key looks only at the files that still match" {
+    let index = commands.index(many(40000))
+    let _ = index.find("src/clients/module12/ha")
+    assert index.compared == 40000
+    let hits = index.find("src/clients/module12/han").len()
+    let first = index.compared-40000
+    assert hits > 0 && first < 4000
+    // Backspace has the earlier ones at hand.
+    let _ = index.find("src/clients/module12/ha")
+    assert index.compared == 40000+2*first
+}
+
+test "completion takes only the rows in the list, and new files replace old ones" {
+    let w = live_composer()
+    w.files.list = many(1000)
+    w.files.loaded = true
+    hit_keys(mut w,"@ind")
+    assert w.items.len() == 200 && w.order.len() == 200
+    let best = commands.filter(w.files.list,"ind",.Labels)
+    for i in 0..200 { assert w.items[w.order[i]].label == w.files.list[best[i]].label }
+    let name = w.items[w.order[1]].label.clone()
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_TAB)
+    assert w.prompt.text() == "@$name "
+    // Another list of the same length.
+    w.files.list = [session.Choice { label:"index.md",description:"" }]
+    files_ready(mut w)
+    w.files.list = [session.Choice { label:"other.md",description:"" }]
+    files_ready(mut w)
+    hit_keys(mut w,"@ot")
+    assert w.items.len() == 1 && w.items[0].label == "other.md"
+    // The picker searches the same way.
+    open_files(mut w)
+    w.files.list = many(500)
+    files_ready(mut w)
+    hit_keys(mut w,"han")
+    assert w.order == commands.filter(w.items,"han",.All,200) && w.picker.limited
+}
+
+// Answers the request that waits under this name, the way Codex would.
+priv fn answer_named(mut w: Workspace,context: str,result: str) {
+    let id = for call in w.a.rpc { if call.context == context { break call.id.clone() } } else { "" }
+    assert !id.is_empty()
+    engine.receive(mut w.a,"{\"id\":$id,\"result\":$result}")
+    sync(mut w)
+}
+priv fn plugin_json(name: str,installed: bool,enabled: bool,more: str = "") -> str {
+    "{\"id\":\"$name@official\",\"name\":\"$name\",\"installed\":$installed,\"enabled\":$enabled$more}"
+}
+priv fn named_files() -> Workspace {
+    let w = live_composer()
+    w.a.project = "/work"
+    for name in ["docs/guide.md","gather.md","src/app/main.ts","src/app/util.ts","src/lib/git.ts"] { w.files.list.push(session.Choice { label:name.clone(),description:"" }) }
+    w.files.loaded = true
+    w.a.skills = [session.Choice { label:"gitlog",description:"Read history",value:"/skills/gitlog/SKILL.md" }]
+    w
+}
+
+test "@ offers the plugins in use and a skill before the files, and sends a plugin by its address" {
+    let w = named_files()
+    hit_keys(mut w,"@g")
+    assert w.items[w.order[0]].label == "$$gitlog" && w.items[w.order[1]].label == "gather.md"
+    let asked = for line in w.a.outbox { if line.contains("plugin/installed") && line.contains("\"cwds\":[\"/work\"]") { break true } } else { false }
+    assert asked
+    answer_named(mut w,"mentions/plugins","{\"marketplaces\":[{\"name\":\"official\",\"path\":null,\"plugins\":[${plugin_json("github",true,true,",\"interface\":{\"displayName\":\"GitHub\",\"shortDescription\":\"Issues and pull requests\"}")},${plugin_json("gone",false,false)},${plugin_json("glab",true,false)},${plugin_json("gadmin",true,true,",\"availability\":\"DISABLED_BY_ADMIN\"")}]}]}")
+    // Only the one that is installed, on and allowed. The list is not asked for again.
+    assert w.a.plugins.len() == 1 && w.inline_menu == .Files
+    assert w.items[w.order[0]].label == "GitHub" && w.items[w.order[0]].description == "Plugin · Issues and pull requests"
+    assert w.items[w.order[1]].label == "$$gitlog" && w.items[w.order[2]].label == "gather.md"
+    let before = w.a.outbox.len()
+    hit_keys(mut w,"i")
+    assert w.a.outbox.len() == before && w.items[w.order[0]].label == "GitHub"
+    press(mut w,terminal.KEY_TAB)
+    assert w.prompt.text() == "@GitHub " && w.a.mentioned.len() == 1 && w.a.mentioned[0].value == "plugin://github@official"
+    hit_keys(mut w,"what is open")
+    submit(mut w)
+    let sent = w.a.outbox[w.a.outbox.len()-1].clone()
+    assert sent.contains("turn/start") && sent.contains("{\"type\":\"mention\",\"name\":\"GitHub\",\"path\":\"plugin://github@official\"}")
+}
+
+test "a plugin is found by the name people know it by, by its own name and by letters inside either" {
+    let w = named_files()
+    hit_keys(mut w,"@")
+    let face = ",\"interface\":{\"displayName\":\"Meetings (Beta)\"}"
+    let seven = ""
+    for name in ["aa","ab","ac","ad","ae","af","ag"] { seven.push("${plugin_json(name,true,true)},") }
+    answer_named(mut w,"mentions/plugins","{\"marketplaces\":[{\"name\":\"curated\",\"plugins\":[$seven${plugin_json("chatgpt-meetings",true,true,face)},${plugin_json("navan-browser",true,true,",\"interface\":{\"displayName\":\"Navan\"}")}]},{\"name\":\"created-by-me\",\"plugins\":[${plugin_json("dev-6ac513ef3e9081919bbbd719ae84e263",true,true,",\"interface\":{\"displayName\":\"Navan\"}")}]}]}")
+    // A bare @ shows five of the ten, and then the files.
+    assert w.a.plugins.len() == 10 && w.items[w.order[4]].label == "ae" && w.items[w.order[5]].label == "docs/guide.md"
+    hit_keys(mut w,"a")
+    assert w.items[w.order[6]].label == "ag"
+    w.prompt.clear()
+    hit_keys(mut w,"@mee")
+    assert w.items[w.order[0]].label == "Meetings-Beta" && w.items[w.order[0]].description == "Plugin · curated"
+    press(mut w,terminal.KEY_ENTER)
+    assert w.prompt.text() == "@Meetings-Beta " && w.a.mentioned[0].value == "plugin://chatgpt-meetings@official"
+    w.prompt.clear()
+    // Two of one name are told apart, and both are there.
+    hit_keys(mut w,"@navan")
+    assert w.items[w.order[0]].label == "Navan" && w.items[w.order[1]].label == "Navan-2" && w.items[w.order[1]].description == "Plugin · created-by-me"
+    w.prompt.clear()
+    hit_keys(mut w,"@chatgpt-m")
+    assert w.items[w.order[0]].label == "Meetings-Beta" && takes_mention(w)
+    w.prompt.clear()
+    // Letters further in find it, but Enter then sends what was written.
+    hit_keys(mut w,"@beta")
+    assert w.items[w.order[0]].label == "Meetings-Beta" && !takes_mention(w)
+    assert engine.plugin_word("  ¡Olé! ","x") == "Ol" && engine.plugin_word("()","own-name") == "own-name"
+}
+
+test "a plugin that is taken out of the message is not sent, and a skill among the files goes in with its own sign" {
+    let w = named_files()
+    w.a.plugins = [session.Choice { label:"GitHub",description:"Plugin · GitHub",value:"plugin://github@official" }]
+    w.a.plugins_known = true
+    // A bare @ leaves the files in view.
+    hit_keys(mut w,"@")
+    assert w.items[w.order[0]].label == "GitHub" && w.items[w.order[1]].label == "docs/guide.md"
+    hit_keys(mut w,"gith")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.prompt.text() == "@GitHub " && w.a.mentioned.len() == 1
+    press(mut w,terminal.KEY_BACKSPACE)
+    press(mut w,terminal.KEY_BACKSPACE)
+    hit_keys(mut w," @gitl")
+    assert w.items[w.order[0]].label == "$$gitlog"
+    press(mut w,terminal.KEY_TAB)
+    assert w.prompt.text() == "@GitHu $$gitlog "
+    submit(mut w)
+    let sent = w.a.outbox[w.a.outbox.len()-1].clone()
+    assert sent.contains("turn/start") && !sent.contains("plugin://") && sent.contains("{\"type\":\"skill\",\"name\":\"gitlog\",\"path\":\"/skills/gitlog/SKILL.md\"}")
+}
+
+test "@ offers the folders of the files" {
+    let w = named_files()
+    w.a.plugins_known = true
+    hit_keys(mut w,"@src")
+    assert w.items[w.order[0]].label == "src/" && w.items[w.order[1]].label == "src/app/" && w.items[w.order[2]].label == "src/lib/"
+    assert w.items[w.order[3]].label == "src/app/main.ts"
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_TAB)
+    assert w.prompt.text() == "@src/app/ "
+    // A part of the path counts, as it does for a file.
+    w.prompt.clear()
+    hit_keys(mut w,"@li")
+    assert w.items[w.order[0]].label == "src/lib/"
+}
+
+test "$ offers the apps that can be used, under the name Codex reads" {
+    let w = named_files()
+    hit_keys(mut w,"$$")
+    answer_named(mut w,"mentions/apps","{\"data\":[{\"id\":\"asdk_1\",\"name\":\"Google Drive\",\"description\":\"Your files\",\"isAccessible\":true,\"isEnabled\":true},{\"id\":\"asdk_2\",\"name\":\"Gone\",\"isAccessible\":false,\"isEnabled\":true}],\"nextCursor\":\"p2\"}")
+    assert w.a.outbox[w.a.outbox.len()-1].contains("\"cursor\":\"p2\"") && !w.a.apps_known
+    answer_named(mut w,"mentions/apps/more","{\"data\":[{\"id\":\"asdk_3\",\"name\":\"Linear\",\"isAccessible\":true,\"isEnabled\":true}],\"nextCursor\":null}")
+    assert w.a.apps.len() == 2 && w.a.apps_known && engine.app_slug(" Été & Co. ") == "t----co"
+    hit_keys(mut w,"goo")
+    assert w.items[w.order[0]].label == "google-drive" && w.items[w.order[0]].description == "App · Your files"
+    press(mut w,terminal.KEY_TAB)
+    assert w.prompt.text() == "$$google-drive "
+    submit(mut w)
+    assert w.a.outbox[w.a.outbox.len()-1].contains("{\"type\":\"mention\",\"name\":\"google-drive\",\"path\":\"app://asdk_1\"}")
+}
+
+test "a command offers the words it takes, and leaves other text alone" {
+    let w = live_composer()
+    hit_keys(mut w,"/statusline c")
+    assert w.inline_menu == .Arguments && w.order.len() == 1 && w.items[w.order[0]].label == "compact"
+    press(mut w,terminal.KEY_TAB)
+    assert w.prompt.text() == "/statusline compact " && w.inline_menu == .None
+    // Only the first word is one of them.
+    hit_keys(mut w,"f")
+    assert w.inline_menu == .None
+    w.prompt.clear()
+    hit_keys(mut w,"/statusline hid")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.prompt.is_empty() && std.text.lower(w.prefs.value(.Status)) == "hidden"
+    // A word that stands for free text is not offered, and neither is a second one.
+    assert commands.choices("[name|off]") == ["off"] && commands.choices("[verbose|login name]") == ["verbose","login"] && commands.choices("[task]").is_empty()
+    hit_keys(mut w,"/goal ship the fix")
+    assert w.inline_menu == .None
+    w.prompt.clear()
+    w.files.list = [session.Choice { label:"turn.md",description:"" }]
+    w.files.loaded = true
+    w.a.plugins_known = true
+    hit_keys(mut w,"/diff @tu")
+    assert w.inline_menu == .Files && w.items[w.order[0]].label == "turn.md"
+}
+
+test "what was used here comes first among the names begun alike" {
+    let w = live_composer()
+    w.a.apps_known = true
+    for name in ["alpha","alto","al"] { w.a.skills.push(session.Choice { label:name.clone(),description:"",value:"/skills/$name/SKILL.md" }) }
+    hit_keys(mut w,"$$al")
+    // The whole name stays above the ones it begins.
+    assert w.items[w.order[0]].label == "al" && w.items[w.order[1]].label == "alpha" && w.items[w.order[2]].label == "alto"
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_TAB)
+    assert w.prompt.text() == "$$alto "
+    hit_keys(mut w,"$$al")
+    assert w.items[w.order[0]].label == "al" && w.items[w.order[1]].label == "alto" && w.items[w.order[2]].label == "alpha"
+    w.prompt.clear()
+    w.a.mentioned.clear()
+    // A command counts once it has run, and the full list keeps its order.
+    hit_keys(mut w,"/st")
+    let first = w.items[w.order[0]].label.clone()
+    let second = w.items[w.order[1]].label.clone()
+    assert second.starts_with("st")
+    w.prompt.clear()
+    let whole = { hit_keys(mut w,"/"); w.order.clone() }
+    w.prompt.clear()
+    commands.note_use(mut w.used_commands,second)
+    hit_keys(mut w,"/st")
+    assert w.items[w.order[0]].label == second && w.items[w.order[1]].label == first
+    w.prompt.clear()
+    hit_keys(mut w,"/")
+    assert w.order == whole
+    // Only the latest two dozen are kept, each once.
+    let used: Vec<str> = []
+    for i in 0..30 { commands.note_use(mut used,"n${i%27}") }
+    assert used.len() == 24 && used[23] == "n2" && used[0] == "n6"
+}

@@ -1,0 +1,326 @@
+namespace desk
+
+priv fn row_texts(rows: Vec<paint.Row>) -> str {
+    let out = ""
+    for r in rows { out.push(paint.row_text(r)); out.push("\n") }
+    out
+}
+priv fn tap_usage(mut w: Workspace,c: u32) { key(mut w,tui.KeyEvent { code:c }) }
+
+priv fn usage_rows(w: Workspace,width: u64) -> Vec<paint.Row> { let sheet = usage_sheet(w,width); move sheet.rows }
+
+test "the usage page opens on this thread from the command, the key and the pane" {
+    let w = fixture()
+    let d = Sides {}
+    let s = windows(mut w,mut d,140,32)
+    for i in 0..d.panes.right.lines.len() {
+        if d.panes.right.lines[i].action == "usage" { d.panes.focus = "right"; let row = d.panes.right.lines[i].clone(); activate(mut w,mut d,row); break }
+    }
+    assert w.a.focus == .Usage && w.page.pin.is_empty() && d.panes.focus.is_empty()
+    s = windows(mut w,mut d,140,32)
+    assert has(s,"Tokens in this thread") && has(s,"14,726")
+    tap_usage(mut w,terminal.KEY_ESCAPE)
+    assert w.a.focus == .Chat && w.view.kind == .Chat
+    d.panes.focus = "right"
+    prefix_action(mut w,'u')
+    pane_actions(mut w,mut d)
+    let _ = windows(mut w,mut d,140,32)
+    assert w.a.focus == .Usage && d.panes.focus.is_empty()
+    // A view by name goes to the account's activity, and a plain open to the top.
+    execute(mut w,"usage","weekly")
+    let s = windows(mut w,mut d,140,32)
+    assert w.view.top == (place_of(w.page.places,"activity") ?? 0) && w.page.activity == "weekly" && has(s,"Weekly activity") && !has(s,"Tokens in this thread")
+    close_doc(mut w)
+    execute(mut w,"usage")
+    assert has(windows(mut w,mut d,140,32),"Tokens in this thread") && w.view.top == 0
+}
+
+// Moves to a section and draws it.
+priv fn visit_section(mut w: Workspace,mut d: Sides,key: str,cols: u64 = 108,rows: u64 = 40) -> paint.Scene {
+    let _ = windows(mut w,mut d,cols,rows)
+    tap_usage(mut w,terminal.KEY_HOME)
+    for _ in 0..12 { if w.page.pin == key { break }; tap_usage(mut w,terminal.KEY_RIGHT) }
+    assert w.page.pin == key
+    windows(mut w,mut d,cols,rows)
+}
+
+test "the page fits from the smallest window to a wide one" {
+    for (cols,rows) in [(36u64,13u64),(52,20),(80,24),(108,26),(160,48),(230,60)] {
+        let w = fixture()
+        let d = Sides {}
+        execute(mut w,"usage")
+        let _ = windows(mut w,mut d,cols,rows)
+        let seen: Vec<str> = []
+        for _ in 0..7u64 {
+            let s = windows(mut w,mut d,cols,rows)
+            for r in s.runs { assert r.x+paint.width(r.text) <= cols }
+            for r in w.view.doc.rows { assert paint.width(paint.row_text(r)) <= w.view.width && !paint.row_text(r).contains("·") }
+            assert has(s,"r Refresh") && w.page.places.len() == 6
+            tap_usage(mut w,terminal.KEY_RIGHT)
+            if !seen.contains(w.page.pin) { seen.push(w.page.pin.clone()) }
+        }
+        // The last ones share a screen, and each can still be reached.
+        assert std.text.join(seen,",") == "limits,activity,spend,tools,chats" && w.view.top == paint.min(place_of(w.page.places,"chats") ?? 0,doc_end(w))
+        for _ in 0..7u64 { tap_usage(mut w,terminal.KEY_LEFT) }
+        assert w.view.top == 0
+    }
+}
+
+test "everything is on one page, and keys and clicks change what it shows" {
+    let w = fixture()
+    let d = Sides {}
+    execute(mut w,"usage")
+    let text = row_texts(usage_rows(w,100))
+    for name in ["Context per turn","Tokens in this thread","Subagents","Estimated by OpenAI","Business plan","Lifetime tokens","Daily activity","How you use Codex","Tokens by model","Plugin calls","Skill runs","Recent chats"] { assert text.contains(name) }
+    let s = visit_section(mut w,mut d,"spend")
+    assert has(s,"in 30 days") && has(s,"d 30 days") && has(s,"g By model") && has(s,"1 day without a report.") && has(s,"credits")
+    tap_usage(mut w,'d')
+    s = windows(mut w,mut d,108,40)
+    // Changing what a chart shows does not move the page.
+    assert has(s,"in 7 days") && has(s,"Fri 12") && w.page.pin == "spend"
+    tap_usage(mut w,'g')
+    s = windows(mut w,mut d,108,40)
+    assert spend_way(w) == "type" && has(s,"Tokens by token type") && has(s,"Cached input")
+    // The heading is a control as well.
+    for h in s.hits { if h.action == .UsagePage(.Way) && h.y > 1 { click(mut w,h,h.x); break } }
+    s = windows(mut w,mut d,108,40)
+    assert spend_way(w) == "surface" && has(s,"Credits by product") && has(s,"Desktop app")
+    tap_usage(mut w,'g')
+    assert has(windows(mut w,mut d,108,40),"Not in this replay")
+    s = visit_section(mut w,mut d,"activity")
+    assert has(s,"a Daily") && has(s,"How you use Codex")
+    tap_usage(mut w,'a')
+    assert w.page.activity == "weekly" && has(windows(mut w,mut d,108,40),"Weekly activity")
+    s = visit_section(mut w,mut d,"chats")
+    assert has(s,"Draft the release notes") && has(s,"38.80") && has(s,"c Show all 12") && !has(s,"Check the license headers") && has(s,"1 more chat has no usage to show.") && !has(s,"Unknown")
+    for h in s.hits { if h.action == .UsagePage(.Chats) { click(mut w,h,h.x); break } }
+    assert row_texts(usage_rows(w,100)).contains("Check the license headers")
+    tap_usage(mut w,terminal.KEY_END)
+    assert w.view.top == doc_end(w) && w.page.pin == "end"
+    tap_usage(mut w,terminal.KEY_HOME)
+    assert w.view.top == 0
+}
+
+test "what is being read stays in place while a section above it fills in" {
+    let w = fixture()
+    let d = Sides {}
+    let whole = w.a.ledger.reports.clone()
+    w.a.ledger.reports.clear()
+    for r in whole { if r.kind == "chats" { w.a.ledger.reports.push(r.clone()) } }
+    execute(mut w,"usage","weekly")
+    let s = windows(mut w,mut d,100,30)
+    assert w.page.pin == "activity"
+    // Then the user scrolls to the plugins, which are not there yet.
+    s = visit_section(mut w,mut d,"tools",100,20)
+    for r in whole { if r.kind == "tokens" || r.kind == "plugins" { w.a.ledger.reports.push(r.clone()) } }
+    s = windows(mut w,mut d,100,20)
+    assert w.view.top == (place_of(w.page.places,"tools") ?? 0) && has(s,"Plugin calls")
+    // The same goes for a place inside a section, which no key jumped to.
+    tap_usage(mut w,terminal.KEY_DOWN)
+    tap_usage(mut w,terminal.KEY_DOWN)
+    let _ = windows(mut w,mut d,100,20)
+    let line = paint.row_text(w.view.doc.rows[w.view.top])
+    w.a.ledger.cost = .None
+    w.a.ledger.reports.push(session.Report { kind:"insights",state:.Ready,facts:[("One","1"),("Two","2"),("Three","3"),("Four","4"),("Five","5"),("Six","6"),("Seven","7"),("Eight","8"),("Nine","9"),("Ten","10"),("Eleven","11"),("Twelve","12")] })
+    let _ = windows(mut w,mut d,100,20)
+    assert w.page.pin.is_empty() && paint.row_text(w.view.doc.rows[w.view.top]) == line && !line.is_empty()
+}
+
+test "small values stay apart from smaller ones, and tiny ones share a row" {
+    let w = fixture()
+    w.prefs.set(.Theme,"Monokai")
+    let day = session.day_of(w.a.now_ms)
+    w.a.ledger.reports.clear()
+    let r = session.Report { kind:"tokens",span:30,by:"model",state:.Ready,unit:"tokens",end:day+40 }
+    for (name,n) in [("big",746_000_000.0f64),("mid",106_000_000.0),("low",9_000_000.0),("one",1_900_000.0),("two",93_000.0)] { r.tally(day+39,name,n) }
+    w.a.ledger.reports.push(move r)
+    let text = row_texts(usage_rows(w,100))
+    assert text.contains("2 others") && text.contains("2M") && !text.contains("93k") && text.contains("■ big")
+    let (long,short) = (paint.Row {},paint.Row {})
+    stretch(mut long,0.02,40,.Accent)
+    stretch(mut short,0.0001,40,.Accent)
+    assert paint.row_text(long).trim_end() == "▊" && paint.row_text(short).trim_end() == "▏" && paint.width(paint.row_text(long)) == 40
+    // Nothing used is a sentence and not an empty chart.
+    for row in mut w.a.ledger.reports[0].days { for n in mut row.values { n = 0.0 } }
+    text = row_texts(usage_rows(w,100))
+    assert text.contains("No tokens used in the last 30 days.") && !text.contains("■ big")
+    w.a.ledger.cost = .Some(session.Cost { credits:.Some(0.0),usd:.Some(0.0) })
+    assert !row_texts(usage_rows(w,100)).contains("Estimated by OpenAI")
+}
+
+test "a stack shows two series in one cell, and textures where there are no colors" {
+    // 12 eighths of the first series and 4 of the second, in two rows.
+    let edges: Vec<u64> = [12,16]
+    let (glyph,ink,on) = stack_cell(edges,1,2,false)
+    assert glyph == "▄" && ink == .Cached && on == .Accent
+    let (full,below,_) = stack_cell(edges,0,2,false)
+    assert full == "█" && below == .Cached
+    assert stack_cell([2,4],1,2,false).0 == " " && stack_cell([8,16],1,2,true).0 == "▓"
+    // A name keeps its color when a week ranks it differently from the month.
+    let w = fixture()
+    let month = leaders(w,w.a.ledger.reports[session.find_report(w.a.ledger,"tokens",30,"model") ?? 0])
+    let at = session.find_report(w.a.ledger,"tokens",7,"model") ?? 0
+    w.a.ledger.reports[at].tally(w.a.ledger.reports[at].end,"gpt-5.3-codex",900_000_000.0)
+    assert leaders(w,w.a.ledger.reports[at]) == month && month[0] == "gpt-5.4"
+    // Quarters of the active days, so one huge day does not hide the others.
+    let active: Vec<f64> = [1.0,2.0,3.0,1000.0]
+    assert quarter(active,0.0) == 0 && quarter(active,1.0) == 1 && quarter(active,2.0) == 2 && quarter(active,3.0) == 3 && quarter(active,1000.0) == 4
+    let days = trend([.Some(0.0),.None,.Some(1.0),.Some(8.0)],4)
+    assert paint.row_text(days) == "▁ ▂█"
+}
+
+test "a wide window keeps the conversation beside the page" {
+    let w = fixture()
+    let d = Sides {}
+    execute(mut w,"usage")
+    let s = windows(mut w,mut d,200,40)
+    assert beside(w) && has(s,"Tokens in this thread") && has(s,"z Expand") && has(s,"Tab to reply")
+    tap_usage(mut w,terminal.KEY_TAB)
+    assert w.a.focus == .Chat && w.view.kind == .Usage
+    execute(mut w,"usage")
+    assert w.a.focus == .Usage
+    tap_usage(mut w,'z')
+    assert !beside(w) && w.a.focus == .Usage
+}
+
+test "missing values stay unknown and each state has its own words" {
+    let w = live_composer()
+    w.a.ledger = session.Ledger {}
+    execute(mut w,"usage")
+    let text = row_texts(usage_rows(w,80))
+    assert text.contains("No usage yet") && !text.contains("Estimated")
+    assert money(3.5) == "$$3.50" && money(-3.5) == "−$$3.50"
+    w.a.usage = session.Usage { total:.Some(500),input:.Some(400) }
+    text = row_texts(usage_rows(w,80))
+    assert text.contains("Reasoning") && text.contains("—") && !text.contains(" 0")
+    assert w.a.ledger.who == .Loading && w.a.ledger.cost_state == .Loading
+    assert row_texts(usage_rows(w,80)).contains("Loading…")
+    w.a.ledger.who = .Ready
+    assert row_texts(usage_rows(w,80)).contains("/login")
+    w.a.ledger.signin = "apiKey"
+    assert row_texts(usage_rows(w,80)).contains("has no account usage")
+    w.a.ledger.signin = "chatgpt"
+    w.a.ledger.totals_state = .Failed
+    w.a.ledger.limits_state = .Ready
+    text = row_texts(usage_rows(w,80))
+    assert text.contains("Could not load this.  r Retry") && text.contains("reports no limits")
+    w.a.offline = true
+    assert row_texts(usage_rows(w,80)).contains("Not connected to Codex")
+}
+
+test "reports load in the order of the page, are kept for a while and stop with the page" {
+    let w = live_composer()
+    w.a.now_ms = 20443*session.DAY_MS
+    execute(mut w,"usage")
+    w.a.ledger.who = .Ready
+    w.a.ledger.signin = "chatgpt"
+    w.a.ledger.plan = "plus"
+    keep_usage(mut w)
+    let order = ""
+    for e in w.a.ledger.errands { order.push("${e.kind} ") }
+    // Chats take many more requests, so they wait for the others.
+    assert order == "insights usage plan messages plugins skills "
+    let asked = 0u64
+    for line in w.a.outbox { if line.contains("getAuthStatus") { asked += 1 } }
+    assert asked == 1
+    keep_usage(mut w)
+    assert w.a.ledger.errands.len() == 6
+    // One reason for all of them is given once.
+    for r in mut w.a.ledger.reports { r.state = .Failed; r.issue = "Sign in again to see this" }
+    w.a.ledger.errands.clear()
+    let text = row_texts(usage_rows(w,80))
+    assert text.contains("Reports by OpenAI") && text.contains("Sign in again to see this.  r Retry") && !text.contains("Plugin calls")
+    w.a.ledger.reports[1].state = .Ready
+    w.a.ledger.reports[1].read = w.a.now_ms
+    assert row_texts(usage_rows(w,80)).contains("Plugin calls")
+    // Retry leaves alone what is there, and r reads everything again.
+    retry_usage(mut w)
+    assert w.a.ledger.reports[1].state == .Ready && w.a.ledger.errands.len() == 5
+    refresh_usage(mut w)
+    assert w.a.ledger.who == .Loading && w.a.ledger.reports[1].state == .Loading && w.a.ledger.errands.len() == 6
+    // The chats wait for their turn then too, and the old ones stay until it comes.
+    for r in mut w.a.ledger.reports { r.state = .Ready }
+    w.a.ledger.errands.clear()
+    w.a.ledger.reports.push(session.Report { kind:"chats",state:.Ready,chats:[session.ChatUse { id:"one",title:"Old chat",known:true,weekly:.Some(2.0) }] })
+    refresh_usage(mut w)
+    let last = w.a.ledger.reports.len()-1
+    assert w.a.ledger.reports[last].state == .Idle && row_texts(usage_rows(w,80)).contains("Old chat")
+    for r in mut w.a.ledger.reports { if r.kind != "chats" { r.state = .Failed } }
+    w.a.ledger.reports[1].state = .Ready
+    w.a.ledger.errands.clear()
+    keep_usage(mut w)
+    assert w.a.ledger.reports[last].state == .Loading && w.a.ledger.reports[last].chats.is_empty()
+    w.a.ledger.reports[1].read = w.a.now_ms
+    close_doc(mut w)
+    keep_usage(mut w)
+    engine.renew_reports(mut w.a)
+    assert w.a.ledger.errands.is_empty() && w.a.ledger.reports.len() == 1
+    w.a.now_ms += 299_000
+    execute(mut w,"usage")
+    assert w.a.ledger.reports.len() == 1
+    close_doc(mut w)
+    w.a.now_ms += 2_000
+    execute(mut w,"usage")
+    assert w.a.ledger.reports.is_empty()
+}
+
+test "an edit or a comment keeps its place when the page is asked for" {
+    let w = fixture()
+    w.view.kind = .Plan
+    w.a.focus = .Editing
+    execute(mut w,"usage")
+    assert w.a.focus == .Editing && w.a.hint.contains("edit first")
+}
+
+test "a side chat has a usage page of its own" {
+    let w = fixture()
+    let d = Sides { visible:true,focused:true }
+    let side = fixture()
+    side.a.side.serial = 1
+    side.a.usage = session.Usage { total:.Some(777) }
+    d.chats.push(move side)
+    let s = windows(mut w,mut d,144,40)
+    dispatch_key(mut w,mut d,s,'x',terminal.MOD_CTRL)
+    dispatch_key(mut w,mut d,s,'u')
+    s = windows(mut w,mut d,144,40)
+    assert d.chats[0].a.focus == .Usage && w.a.focus == .Chat && has(s,"Tokens in this thread") && has(s,"777")
+    dispatch_key(mut w,mut d,s,terminal.KEY_ESCAPE)
+    assert d.chats[0].a.focus == .Chat && d.focused
+}
+
+// The last cell of a row that shows anything.
+priv fn row_end(r: paint.Row) -> u64 { paint.width(paint.row_text(r).trim_end()) }
+
+test "blocks keep to their own width, with room around them" {
+    let w = fixture()
+    let d = Sides {}
+    execute(mut w,"usage")
+    let s = windows(mut w,mut d,140,60)
+    let rows = w.view.doc.rows.clone()
+    for i in 0..rows.len() {
+        let text = paint.row_text(rows[i])
+        for name in ["Reasoning  ","Credits  ","Estimated by","Tokens by model"] { if text.starts_with(name) { assert row_end(rows[i]) <= FACTS+14 } }
+        for name in ["gpt-5.4  High","Draft the release","1 more chat"] { if text.starts_with(name) { assert row_end(rows[i]) <= BLOCK } }
+        // A name and its total are one phrase.
+        if text.starts_with("Tokens in this thread") { assert text.starts_with("Tokens in this thread   14,726   ") }
+    }
+    // Every section starts two rows below the last and one above its content.
+    for (key,row) in w.page.places {
+        assert !rows[row].spacer && rows[row+1].spacer && !rows[row+2].spacer
+        if key != "thread" { assert rows[row-1].spacer && rows[row-2].spacer && !rows[row-3].spacer }
+    }
+    // Four cells stay free before the scrollbar, and one in a narrow window.
+    for (cols,pad) in [(140u64,4u64),(108,4),(80,4),(50,1),(36,1)] {
+        s = windows(mut w,mut d,cols,40)
+        let edge = 4+w.view.margin+w.view.width
+        let bar = for h in s.hits { if h.action.name() == "document" || h.action.name().starts_with("scroll") { break h.x } } else { edge+pad }
+        assert bar == edge+pad && bar < cols
+        for r in s.runs { if r.y >= 2 && r.y < 2+w.view.height && !r.text.trim().is_empty() && r.x < bar { assert r.x+paint.width(r.text.trim_end()) <= edge } }
+    }
+    // A short window keeps one row above a heading and none below it.
+    let _ = windows(mut w,mut d,108,24)
+    for (key,row) in w.page.places {
+        assert !w.view.doc.rows[row].spacer && !w.view.doc.rows[row+1].spacer
+        if key != "thread" { assert w.view.doc.rows[row-1].spacer && !w.view.doc.rows[row-2].spacer }
+    }
+}

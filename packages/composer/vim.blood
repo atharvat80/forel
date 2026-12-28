@@ -1,0 +1,88 @@
+namespace composer
+
+// Blank, word and punctuation characters, as Vim tells words apart.
+priv fn kind(text: str,at: u64) -> u64 {
+    let c = text.byte(at)
+    if text[at..std.text.next_grapheme(text,at)].trim().is_empty() { 0 }
+    else if c >= 128 || c == '_' || std.text.is_ascii_alnum(c) { 1 }
+    else { 2 }
+}
+priv fn line_start(text: str,at: u64) -> u64 {
+    let i = at
+    while i > 0 && text.byte(i-1) != '\n' { i -= 1 }
+    i
+}
+priv fn first_letter(text: str,at: u64) -> u64 {
+    let i = line_start(text,at)
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    i
+}
+
+// The keys of Vim's Normal mode that move by more than one character.
+pub fn motion(c: u32) -> bool { c == 'w' || c == 'b' || c == 'e' || c == '0' || c == '^' || c == '$' || c == 'g' || c == 'G' }
+
+pub fn Editor.travel_to(mut e: Editor,c: u32) {
+    let text = e.text()
+    if text.is_empty() { return }
+    let at = e.caret()
+    if c == 'w' { at = next_word(text,at) }
+    else if c == 'e' { at = word_end(text,at) }
+    else if c == 'b' { at = word_before(text,at) }
+    else if c == '0' { at = line_start(text,at) }
+    else if c == '^' { at = first_letter(text,at) }
+    else if c == '$' {
+        let end = std.bytes.find_byte(text,at,text.len(),'\n')
+        at = if end > line_start(text,at) { std.text.prev_grapheme(text,end) } else { end }
+    } else if c == 'g' { at = first_letter(text,0) }
+    else if c == 'G' { at = first_letter(text,text.len()) }
+    place(mut e,outside(e,at,at < e.caret()))
+}
+priv fn next_word(text: str,from: u64) -> u64 {
+    let at = from
+    if at >= text.len() { return at }
+    let was = kind(text,at)
+    while was != 0 && at < text.len() && kind(text,at) == was { at = std.text.next_grapheme(text,at) }
+    while at < text.len() && kind(text,at) == 0 { at = std.text.next_grapheme(text,at) }
+    paint.min(at,std.text.prev_grapheme(text,text.len()))
+}
+priv fn word_end(text: str,from: u64) -> u64 {
+    let at = from
+    let last = std.text.prev_grapheme(text,text.len())
+    if at >= last { return at }
+    at = std.text.next_grapheme(text,at)
+    while at < last && kind(text,at) == 0 { at = std.text.next_grapheme(text,at) }
+    while at < last {
+        let next = std.text.next_grapheme(text,at)
+        if kind(text,next) != kind(text,at) { break }
+        at = next
+    }
+    at
+}
+priv fn word_before(text: str,from: u64) -> u64 {
+    let at = from
+    if at == 0 { return at }
+    at = std.text.prev_grapheme(text,at)
+    while at > 0 && kind(text,at) == 0 { at = std.text.prev_grapheme(text,at) }
+    while at > 0 {
+        let prev = std.text.prev_grapheme(text,at)
+        if kind(text,prev) != kind(text,at) { break }
+        at = prev
+    }
+    at
+}
+
+// Where the keys that start typing put the caret.
+pub fn Editor.start_typing(mut e: Editor,c: u32) {
+    let text = e.text()
+    let at = e.caret()
+    let end = std.bytes.find_byte(text,at,text.len(),'\n')
+    if c == 'a' && at < end { place(mut e,std.text.next_grapheme(text,at)) }
+    else if c == 'A' { place(mut e,end) }
+    else if c == 'I' { place(mut e,first_letter(text,at)) }
+    else if c == 'o' { let _ = e.replace_range(end,end,"\n") }
+    else if c == 'O' {
+        let start = line_start(text,at)
+        let _ = e.replace_range(start,start,"\n")
+        place(mut e,start)
+    }
+}

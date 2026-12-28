@@ -1,0 +1,22 @@
+namespace critters
+
+// What a pet is doing. A sprite sheet has a row of frames for most of these.
+@derive(Copy,std.Eq)
+pub enum Mood { Idle, Work, Waiting, Happy, Sad, Sleep, Love, Think, Read, Explore, Listen, Talk }
+
+// The local sheets in picker and picture ID order.
+pub fn names() -> Vec<str> {
+    ["Codex","Dewey","Fireball","Rocky","Seedy","Stacky","BSOD","Null Signal","Boba","Luma","Poppy"]
+}
+
+// The largest size with the same proportions that fits in a box.
+pub fn extent(w: u64,h: u64,source_w: u64,source_h: u64) -> (u64,u64) {
+    if w == 0 || h == 0 || source_w == 0 || source_h == 0 { return (0,0) }
+    if w*source_h < h*source_w {
+        let height = (w*source_h+source_w/2)/source_w
+        (w,if height == 0 { 1 } else { height })
+    } else {
+        let width = (h*source_w+source_h/2)/source_h
+        (if width == 0 { 1 } else { width },h)
+    }
+}

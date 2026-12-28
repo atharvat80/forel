@@ -1,0 +1,188 @@
+namespace desk
+
+pub fn plain(w: Workspace) -> bool { theme(w).plain() }
+priv fn viewing(w: Workspace) -> bool { w.diagrams.expanded > 0 || w.diagrams.images.expanded > 0 }
+
+priv fn open_image(mut w: Workspace,i: u64) {
+    if i >= w.diagrams.images.shots.len() { return }
+    if !w.diagrams.images.shots[i].issue.is_empty() { w.a.hint = w.diagrams.images.shots[i].issue.clone(); return }
+    if !w.diagrams.images.shown { open_original(mut w,i); return }
+    w.diagrams.images.expanded = i+1
+    w.inline_menu = .None
+}
+priv fn open_original(mut w: Workspace,i: u64) {
+    if i >= w.diagrams.images.shots.len() { return }
+    let source = w.diagrams.images.shots[i].source.clone()
+    if source.starts_with("blob:") { w.a.hint = "This image has no file" } else { w.ask(.Open { link:paint.file_link(source),editor:false }) }
+}
+
+// Step through pictures, skipping ones that failed to load.
+priv fn step_image(mut w: Workspace,back: bool) {
+    let n = w.diagrams.images.shots.len()
+    let i = w.diagrams.images.expanded-1
+    for _ in 0..n {
+        i = if back { (i+n-1)%n } else { (i+1)%n }
+        if w.diagrams.images.shots[i].id > 0 { w.diagrams.images.expanded = i+1; return }
+    }
+}
+priv fn image_key(mut w: Workspace,c: u32) {
+    if c == terminal.KEY_ESCAPE || c == 'q' { w.diagrams.images.expanded = 0 }
+    else if c == terminal.KEY_LEFT || c == terminal.KEY_UP { step_image(mut w,true) }
+    else if c == terminal.KEY_RIGHT || c == terminal.KEY_DOWN { step_image(mut w,false) }
+    else if c == 'o' { let i = w.diagrams.images.expanded-1; open_original(mut w,i) }
+}
+
+priv fn image_view(mut s: paint.Scene,mut w: Workspace) {
+    let i = w.diagrams.images.expanded-1
+    if i >= w.diagrams.images.shots.len() { w.diagrams.images.expanded = 0; return }
+    let shot = w.diagrams.images.shots[i]
+    let width = s.cols-2
+    modal(mut s,width,s.rows-2,"Image",true,animated(w))
+    let room = width-4
+    paint.row(mut s,transcript.caption(shot,room),3,2,room,.Panel)
+    let h = s.rows-7
+    let (cols,rows) = paint.fit_cells(shot.w,shot.h,w.diagrams.images.cell_w,w.diagrams.images.cell_h,room,h)
+    let x = 3+(room-cols)/2
+    let y = 4+(h-rows)/2
+    if shot.id > 0 {
+        for line in 0..rows { s.tile(x,y+line,paint.Tile { id:shot.id,line,cols,rows },.Panel) }
+    }
+    s.button(3,s.rows-3," o Open ",.ImageOpen,.Text,.Panel,i)
+    if w.diagrams.images.shots.len() > 1 { key_row(mut s,13,s.rows-3,room-10,"←→ Next image    Esc Close") }
+    else { key_row(mut s,13,s.rows-3,room-10,"Esc Close") }
+}
+
+// Splits at spaces that are neither quoted nor escaped. Nothing if a quote stays open.
+priv fn shell_words(raw: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    let quote = 0u8
+    let i = 0u64
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if quote == 0 && c == ' ' {
+            if !word.is_empty() { words.push(word.clone()); word = "" }
+        } else if quote == 0 && (c == '\'' || c == '"') { quote = c }
+        else if quote != 0 && c == quote { quote = 0 }
+        else {
+            if quote != '\'' && c == '\\' && i+1 < raw.len() { i += 1 }
+            let end = std.text.next_grapheme(raw,i)
+            word.push(raw[i..end])
+            i = end
+            continue
+        }
+        i += 1
+    }
+    if quote != 0 { words.clear() } else if !word.is_empty() { words.push(move word) }
+    words
+}
+// Dragging a file onto the terminal pastes its path, escaped for a shell.
+priv fn dropped(text: str) -> Vec<str> {
+    let none: Vec<str> = []
+    let raw = text.trim()
+    if raw.is_empty() || raw.len() > 8192 || raw.contains("\n") { return none }
+    let paths: Vec<str> = []
+    for word in shell_words(raw) {
+        let path = if word.starts_with("file://") { paint.target(paint.destination(word)).path } else { word.clone() }
+        if !(path.starts_with("/") || path.starts_with("~/")) || !image_name(path) { return none }
+        paths.push(move path)
+    }
+    paths
+}
+
+pub fn image_name(path: str) -> bool {
+    let low = std.text.lower(path)
+    for end in [".png",".jpg",".jpeg",".gif",".webp"] { if low.ends_with(end) { return true } }
+    false
+}
+
+// Where commands of a running turn may write, as far as Codex says.
+pub fn open_folders(w: Workspace,temp: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if session.access_profile(w.a.guard) == ":read-only" || session.access_profile(w.a.guard) == ":danger-full-access" { return out }
+    let sandbox = std.json.Value.parse(w.a.guard.sandbox) ?? .Null
+    let more = sandbox.get("writableRoots") ?? .Null
+    for i in 0..more.len() { out.push(((more.at(i) ?? .Null).as_str() ?? "").clone()) }
+    let roots = std.json.Value.parse(w.a.guard.roots) ?? .Null
+    for i in 0..roots.len() { out.push(((roots.at(i) ?? .Null).as_str() ?? "").clone()) }
+    out.push(w.a.project.clone())
+    let kind = sandbox.get("type") ?? .Null
+    if (kind.as_str() ?? "") != "workspaceWrite" { return out }
+    if !((sandbox.get("excludeSlashTmp") ?? .Null).as_bool() ?? false) { out.push("/tmp") }
+    if !((sandbox.get("excludeTmpdirEnvVar") ?? .Null).as_bool() ?? false) { out.push(temp.clone()) }
+    out
+}
+
+// The files turned out not to be images, so the paste is ordinary text.
+pub fn drop_result(mut w: Workspace,text: str,paths: Vec<str>) {
+    if paths.is_empty() { insert_paste(mut w,text); return }
+    for path in paths { if !w.a.attachments.contains(path) { w.a.attachments.push(path.clone()) } }
+    w.a.hint = if paths.len() == 1 { "Image attached" } else { "${paths.len()} images attached" }
+}
+
+// Small pictures of what is about to be sent, side by side.
+priv fn thumbnails(mut s: paint.Scene,mut w: Workspace,y: u64,cols: u64) {
+    let x = 4u64
+    for path in w.a.attachments {
+        let i = transcript.shot(mut w.diagrams.images,path,"composer","") ?? { continue }
+        let shot = w.diagrams.images.shots[i]
+        if shot.id == 0 { continue }
+        let (wide,tall) = paint.fit_cells(shot.w,shot.h,w.diagrams.images.cell_w,w.diagrams.images.cell_h,20,THUMB)
+        if x+wide+2 > cols { return }
+        for line in 0..tall { s.tile(x,y+THUMB-tall+line,paint.Tile { id:shot.id,line,cols:wide,rows:tall },.Base) }
+        s.hit(x,y,wide,.Image,i,THUMB)
+        x += wide+2
+    }
+}
+priv const THUMB: u64 = 4
+// Asks for every picture, and says how many of the free rows they get.
+priv fn thumbnail_rows(mut w: Workspace,rows: u64,free: u64) -> u64 {
+    if w.a.attachments.is_empty() || !w.diagrams.images.shown { return 0 }
+    for path in w.a.attachments { let _ = transcript.shot(mut w.diagrams.images,path,"composer","") }
+    if rows < 24 || free < THUMB { return 0 }
+    for shot in w.diagrams.images.shots {
+        if shot.owner == "composer" && shot.id > 0 && w.a.attachments.contains(shot.source) { return THUMB }
+    }
+    0
+}
+
+pub fn composing(w: Workspace) -> bool {
+    w.a.focus == .Chat && w.menu.is_empty() && w.feedback.writing.is_empty() && !w.feedback.open && !viewing(w) && !w.find.open && w.a.requests.is_empty()
+}
+pub fn reflow_agent(mut d: Sides) { d.panes.agent.cache.width = 0 }
+
+// What goes along with the next message. Each image has its own ×.
+priv fn attachment_line(mut s: paint.Scene,w: Workspace,y: u64,cols: u64) {
+    s.button(1,y," ${paint.ADD} ",.Files,.Muted,.Base)
+    let at = 4u64
+    let edge = paint.sub(cols,2)
+    // Plugins and apps go along too, so only skills alone are called skills.
+    let other = for one in w.a.mentioned { if session.names_plugin(one) || session.names_app(one) { break true } } else { false }
+    let what = if other { "mention" } else { "skill" }
+    let skills = if w.a.mentioned.is_empty() { "" } else if w.a.mentioned.len() == 1 { " 1 $what " } else { " ${w.a.mentioned.len()} ${what}s " }
+    let n = w.a.attachments.len()
+    for i in 0..n {
+        let path = w.a.attachments[i]
+        let slash = if path.contains("/") { (path.rfind("/") ?? 0)+1 } else { 0u64 }
+        let name = ui.tokens.fit(path[slash..].clone(),24,.Middle)
+        let more = if i+1 < n { 10u64 } else { 0u64 }
+        if i > 0 && at+paint.width(name)+5+more+paint.width(skills) > edge {
+            let rest = " ${n-i} more "
+            s.button(at,y,rest,.Files,.Accent,.Base)
+            at += paint.width(rest)+1
+            break
+        }
+        s.button(at,y," $name ",.Files,.Text,.Base,i)
+        at += paint.width(name)+2
+        s.button(at,y," ${paint.CLEAR} ",.RemoveImage,.Muted,.Base,i)
+        at += 4
+    }
+    if !skills.is_empty() { s.button(at,y,skills,.Files,.Accent,.Base,n); at += paint.width(skills)+1 }
+    let tip = "ctrl-x + to change"
+    if at+paint.width(tip)+2 <= edge { s.put(at+1,y,paint.width(tip),tip,.Muted) }
+}
+priv fn remove_image(mut w: Workspace,i: u64) {
+    if i >= w.a.attachments.len() { return }
+    let _ = w.a.attachments.remove(i) ?? { return }
+    w.a.hint = "Image removed"
+}

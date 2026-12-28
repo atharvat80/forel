@@ -1,0 +1,14 @@
+Package {
+    caps: [.Env]
+    name: "transcript"
+    deps: [
+        Dep { name: "session" }
+        Dep { name: "paint", caps: [.Env] }
+        Dep { name: "ui.tokens" }
+        Dep { name: "md" }
+        Dep { name: "ansi" }
+        Dep { name: "diagrams", caps: [.Env] }
+        Dep { name: "syntax" }
+        Dep { name: "diff" }
+    ]
+}

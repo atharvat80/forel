@@ -1,0 +1,351 @@
+namespace desk
+
+// Show the actual command and diff as literal text. Escape terminal controls
+// before wrapping so a hidden sequence cannot obscure part of the action.
+priv fn literal_line(text: str) -> str {
+    if terminal.has_term_hazard(text) { terminal.sanitize_visible(text) } else { text.clone() }
+}
+
+priv fn approval_code(mut rows: Vec<paint.Row>,pending: session.Pending,width: u64) {
+    if pending.details.is_empty() {
+        rows.push(paint.line("No command provided",.Gold))
+        return
+    }
+    if !pending.patch && pending.title != "Run command?" {
+        // A reason or a destination is words, not something to run.
+        for line in pending.details.split("\n") { paint.block(mut rows,literal_line(line),width,.Bright) }
+        return
+    }
+    if !pending.patch {
+        // Escaped first, then colored, so highlighting cannot hide anything.
+        let lines: Vec<str> = []
+        for line in pending.details.split("\n") { lines.push(literal_line(line)) }
+        transcript.source(mut rows,std.text.join(lines,"\n"),"sh",width-3,.Base)
+        for r in mut rows { r.indent = 2 }
+        rows[0].mark = "$$"
+        rows[0].mark_ink = .Muted
+        return
+    }
+    for line in pending.details.split("\n") {
+        let (fg,bg): (paint.Ink,paint.Ink) = if line.starts_with("+") { (.Green,.Added) } else if line.starts_with("-") { (.Error,.Removed) }
+            else if line.starts_with("diff --git ") { (.Bright,.Panel) } else { (.Text,.Panel) }
+        let start = rows.len()
+        paint.block(mut rows,literal_line(line),width-3,fg,bg)
+        for i in start..rows.len() { rows[i].indent = 2 }
+    }
+}
+
+// The folder shares the command's row when both fit there whole.
+priv fn folder_beside(rows: Vec<paint.Row>,pending: session.Pending,width: u64) -> str {
+    if pending.patch || rows.is_empty() { return "" }
+    for field in pending.fields {
+        if field.label != "Directory" || field.access { continue }
+        let text = "in ${literal_line(field.value)}"
+        return if paint.width(paint.row_text(rows[0]))+paint.width(text)+6 <= width { text } else { "" }
+    }
+    ""
+}
+
+// A short label stands beside its value, any other above it.
+priv fn field_rows(mut rows: Vec<paint.Row>,field: session.ApprovalField,width: u64) {
+    let label = literal_line(field.label)
+    let name = paint.width(label)
+    let ink = if field.access { paint.Ink.Gold } else { paint.Ink.Muted }
+    let value = literal_line(field.value)
+    let offset = if name <= 11 && (width >= 36 || paint.width(value)+13 <= width) { 13u64 } else { 0u64 }
+    if offset == 0 { paint.block(mut rows,label,width,ink) }
+    let at = 0u64
+    let scan = paint.Scan {}
+    while at <= value.len() {
+        let row = paint.Row {}
+        if at == 0 && offset > 0 {
+            row.add(label,ink,true)
+            row.add(paint.repeat(" ",offset-name))
+        } else { row.indent = offset }
+        let line = paint.wrapped_line(value,width-offset,mut at,mut scan)
+        row.add(value[line.start..line.end].clone())
+        rows.push(move row)
+    }
+}
+
+priv fn approval_rows(pending: session.Pending,width: u64,raw: bool) -> Vec<paint.Row> {
+    let rows: Vec<paint.Row> = []
+    if raw {
+        for line in pending.raw.split("\n") { paint.block(mut rows,literal_line(line),width,.Text) }
+        return rows
+    }
+    approval_code(mut rows,pending,width)
+    let folder = folder_beside(rows,pending,width)
+    let access = false
+    let first = true
+    for field in pending.fields {
+        if !folder.is_empty() && field.label == "Directory" && !field.access { continue }
+        if first && width >= 36 || field.access && !access { rows.push(paint.line("")) }
+        first = false
+        if field.access && !access {
+            rows.push(paint.line("Requested access",.Gold))
+            access = true
+        }
+        field_rows(mut rows,field,width)
+    }
+    if !folder.is_empty() { rows[0].trailing = folder }
+    rows
+}
+
+
+// Questions and approvals share one card: what is asked, the details, then
+// every key that answers it.
+priv struct Offer { key: str, label: str, action: paint.Action, ink: paint.Ink, off: bool = false, x: u64 = 0, line: u64 = 0 }
+priv struct RequestView {
+    title: str = ""
+    rows: Vec<paint.Row> = []
+    offers: Vec<Offer> = []
+    status: str = ""
+    height: u64 = 0
+    body: u64 = 0
+    head: u64 = 0
+    space: u64 = 0
+    // Only for a question: the chosen rows, and where its editor starts.
+    question: bool = false
+    asked: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+    pad: u64 = 0
+    editor: u64 = 0
+    picked: bool = false
+    away: bool = false
+}
+
+// A choice of this request, by its name. "cancel" is also what the Cancel button
+// of the plan editor is called, and as text the two were one target.
+priv fn offered(name: str) -> paint.Action { if name == "cancel" { .Cancel } else { .Choice(name.clone()) } }
+priv fn choice_offer(w: Workspace,choice: session.Decision) -> Offer {
+    let again = wider_waits(w,choice.name)
+    Offer { key:choice.key.clone(),label:if again { "again to confirm" } else { literal_line(choice.label) },
+        action:offered(choice.name),ink:if again { .Gold } else if choice.refuses { .Error } else { .Accent } }
+}
+priv fn approval_offers(w: Workspace,unread: bool) -> Vec<Offer> {
+    let pending = w.a.requests[0]
+    let list: Vec<Offer> = []
+    let stop = Offer { key:"n",label:if engine.stops(pending) { "Decline and stop" } else { "Decline" },action:.Decline,ink:.Error }
+    if w.raw_approval { list.push(Offer { key:"r",label:"Back",action:.ApprovalRaw,ink:.Accent }); list.push(move stop); return list }
+    if w.more_offers {
+        list.push(Offer { key:"r",label:"Raw request",action:.ApprovalRaw,ink:.Accent })
+        if can_delegate(w) { list.push(Offer { key:"v",label:"${engine.TASK_APPROVALS}…",action:.Reviewer,ink:.Accent }) }
+        list.push(Offer { key:"m",label:"Back",action:.MoreOffers,ink:.Accent })
+        return list
+    }
+    if unread { list.push(Offer { key:"PgDn",label:"Read more",action:.More,ink:.Gold }) }
+    else {
+        if !pending.accept.is_empty() { list.push(Offer { key:"y",label:pending.allows.clone(),action:.Allow,ink:.Green }) }
+        for choice in pending.choices { if !choice.once || !choice.refuses { list.push(choice_offer(w,choice)) } }
+    }
+    list.push(move stop)
+    for choice in pending.choices { if choice.once && choice.refuses { list.push(Offer { key:choice.key.clone(),label:choice.label.clone(),action:offered(choice.name),ink:.Error }) } }
+    list.push(Offer { key:"m",label:"More",action:.MoreOffers,ink:.Accent })
+    list
+}
+
+priv fn place_offers(mut list: Vec<Offer>,width: u64) -> u64 {
+    let at = 0u64
+    let line = 0u64
+    for offer in mut list {
+        offer.label = ui.tokens.fit(offer.label,paint.sub(width,paint.width(offer.key)+1),.Right)
+        let n = paint.width(offer.key)+1+paint.width(offer.label)
+        if at > 0 && at+n > width { line += 1; at = 0 }
+        offer.x = at
+        offer.line = line
+        at += n+3
+    }
+    line+1
+}
+
+// Why this request is here although Codex reviews the rest.
+priv fn review_note(a: session.App) -> str {
+    let now = a.reviewers.turn_reviewer.clone()
+    if !a.requests[0].thread.is_empty() {
+        let i = session.agent_index(a,a.requests[0].thread)
+        if i >= a.info.agents.len() { return "" }
+        if a.info.agents[i].refused == "auto_review" { return "Codex can’t switch this agent, so it still asks you" }
+        now = a.info.agents[i].reviewer.clone()
+    }
+    if now == "auto_review" { "Codex reviews new steps. This one still needs you" }
+    else if now == "user" { "You review new steps" }
+    else { "" }
+}
+
+// Who asks, before what is asked.
+priv fn request_title(w: Workspace,title: str) -> str {
+    let who: Vec<str> = []
+    if !w.peer.is_empty() { who.push(if w.a.side.serial > 0 { "Side ${w.a.side.serial}" } else { "Main" }) }
+    if !w.a.requests[0].agent.is_empty() { who.push(w.a.requests[0].agent.clone()) }
+    if !title.is_empty() { who.push(title.clone()) }
+    std.text.join(who,"   ")
+}
+// Shares out the rows around the parts of a fixed size.
+priv fn RequestView.fit(mut v: RequestView,fixed: u64,limit: u64) {
+    // Blank rows go first when there is little room.
+    let wanted = v.rows.len()+fixed
+    v.space = if wanted+4 <= limit { 4 } else if wanted+2 <= limit || limit >= 14 { 2 } else if limit >= 9 { 1 } else { 0 }
+    // Options stand clear of the question instead of their own editor.
+    if v.pad > 0 && v.space >= 4 {
+        let _ = v.rows.insert(v.asked,paint.Row { spacer:true }) ?? {}
+        if v.last > 0 { v.first += 1; v.last += 1 }
+        v.space = 3
+        wanted += 1
+    } else if v.pad > 0 && v.space == 2 { v.space = 1 }
+    v.height = paint.min(paint.max(limit,fixed+v.space+1),wanted+v.space)
+    v.body = v.height-fixed-v.space
+}
+priv fn reach_offer(w: Workspace) -> Offer {
+    let editing = !w.passive && w.a.focus == .Editing
+    Offer { key:if editing { "Save or cancel" } else if w.passive { w.reach.clone() } else { "Tab" },
+        label:if editing { "your edit to answer" } else { "to answer" },action:.Reach,ink:.Accent }
+}
+
+// Measures the request before drawing it, so a docked card can take its rows
+// from the conversation. Choices that allow something appear only once the
+// end has been read, but their rows are always reserved.
+priv fn request_view(w: Workspace,width: u64,limit: u64) -> RequestView {
+    let inner = width-4
+    let pending = w.a.requests[0]
+    let v = if engine.asking(w.a) { question_view(w,inner) } else {
+        RequestView { title:if w.raw_approval { "Raw request" } else { pending.title.clone() },rows:approval_rows(pending,inner,w.raw_approval),offers:approval_offers(w,false),
+            status:if !w.a.hint.is_empty() && w.a.hint != engine.REVIEW_ON { w.a.hint.clone() }
+                else if w.a.reviewers.updating { "Updating approvals…" }
+                else { review_note(w.a) } }
+    }
+    v.title = request_title(w,v.title)
+    v.head = if v.title.is_empty() { 0 } else { 1 }
+    v.editor = if v.question { paint.min(3,composer.wrap(w.answer,paint.max(1,inner-paint.max(2,v.pad)-1)).rows.len()) } else { 0 }
+    if v.picked { v.editor = 1 }
+    let lines = place_offers(mut v.offers,inner)
+    v.fit(v.head+v.editor+lines+(if v.status.is_empty() { 0u64 } else { 1u64 }),limit)
+    if !v.question && !w.guard.read && w.a.request_scroll < paint.sub(v.rows.len(),v.body) {
+        v.offers = approval_offers(w,true)
+        let _ = place_offers(mut v.offers,inner)
+    }
+    // Keys that would go somewhere else are not offered here.
+    v.away = w.passive || !reachable(w)
+    if v.away {
+        v.offers = [reach_offer(w)]
+        let _ = place_offers(mut v.offers,inner)
+    } else if !ready(w) { for offer in mut v.offers { if offer.action != .More { offer.off = true } } }
+    v
+}
+
+// Where you are in a set of questions, or how many requests are waiting.
+priv fn request_progress(mut s: paint.Scene,w: Workspace,right: u64,y: u64,wait: bool) -> u64 {
+    if wait {
+        let text = if s.cols < 70 { "Stop typing" } else { "Ready when you stop typing" }
+        s.put(right-paint.width(text),y,paint.width(text),text,.Gold,.Panel)
+        return paint.width(text)
+    }
+    if !engine.asking(w.a) {
+        let n = w.a.requests.len()
+        if n < 2 { return 0 }
+        let text = "1 of $n"
+        s.put(right-paint.width(text),y,paint.width(text),text,.Muted,.Panel)
+        return paint.width(text)
+    }
+    let n = w.a.requests[0].questions.len()
+    let at = w.a.answers.len()
+    if n < 2 { return 0 }
+    if n > 8 {
+        let text = "${at+1} of $n"
+        s.put(right-paint.width(text),y,paint.width(text),text,.Muted,.Panel)
+        return paint.width(text)
+    }
+    let x = right-(2*n-1)
+    for i in 0..n {
+        let (dot,ink): (str,paint.Ink) = if i < at { ("●",.Green) } else if i == at { ("◉",.Gold) } else { (paint.PENDING,.Muted) }
+        s.put(x+2*i,y,1,dot,ink,.Panel)
+    }
+    2*n-1
+}
+
+priv fn draw_offer(mut s: paint.Scene,offer: Offer,left: u64,top: u64) {
+    let n = paint.width(offer.key)
+    let over = !offer.off && s.hover.action == offer.action
+    let bg = paint.surface(over,.Panel)
+    let x = left+offer.x
+    let y = top+offer.line
+    if offer.off { s.put(x,y,n,offer.key,.Muted,bg) }
+    else if offer.key == "Save or cancel" { s.put(x,y,n,offer.key,offer.ink,bg,true) }
+    else { s.keycap(x,y,n,offer.key,offer.ink,bg) }
+    s.put(x+n,y,1," ",.Text,bg)
+    s.put(x+n+1,y,paint.width(offer.label),offer.label,if offer.off { .Muted } else if offer.ink == .Accent { .Text } else { .Bright },bg)
+    s.hit(x,y,n+1+paint.width(offer.label),offer.action)
+}
+priv fn draw_request(mut s: paint.Scene,mut w: Workspace,v: RequestView,x: u64,y: u64,width: u64) {
+    begin_guard(mut w)
+    w.guard.drawn = true
+    w.guard.shown = ready(w)
+    s.fill(x,y,width,v.height,.Panel)
+    s.hit(x,y,width,.Inside,0,v.height)
+    for i in 0..v.height { s.put(x,y+i,1,"▌",if v.away { .Edge } else { .Gold },.Panel) }
+    let inner = width-4
+    let left = x+2
+    let at = y+(if v.space >= 3 { 1u64 } else { 0u64 })
+    if v.head > 0 {
+        let used = request_progress(mut s,w,x+width-2,at,!v.away && !w.guard.shown)
+        s.put(left,at,paint.sub(inner,used+2),v.title,if v.away { .Muted } else { .Gold },.Panel,!v.away)
+        at += 1
+    }
+    // A question belongs to its title. An approval's command stands apart.
+    if v.space >= 2 && !v.question { at += 1 }
+    w.question_height = v.body
+    w.a.request_end = paint.sub(v.rows.len(),v.body)
+    if w.reveal_option && v.last > v.first {
+        let start = paint.sub(v.last,v.body)
+        w.a.request_scroll = paint.min(v.first,paint.max(start,w.a.request_scroll))
+    }
+    w.reveal_option = false
+    w.a.request_scroll = paint.min(w.a.request_scroll,w.a.request_end)
+    if !v.question && !w.raw_approval && !w.more_offers && w.a.request_scroll >= w.a.request_end { w.guard.read = true }
+    paint.list(mut s,v.rows,w.a.request_scroll,left,at,inner,v.body,.Panel,"request")
+    at += v.body
+    if v.question {
+        if v.space >= 2 && v.pad == 0 { at += 1 }
+        answer_editor(mut s,mut w,v,left,at,inner)
+        at += v.editor
+    }
+    let bottom = y+v.height-(if v.space >= 3 { 1u64 } else { 0u64 })
+    at = bottom-(v.offers[v.offers.len()-1].line+1)
+    if !v.status.is_empty() { s.put(left,at-1,inner,v.status,.Gold,.Panel) }
+    for offer in v.offers { draw_offer(mut s,offer,left,at) }
+}
+
+priv fn request_dialog(mut s: paint.Scene,mut w: Workspace) {
+    let width = if w.request_full { paint.min(paint.COLUMN,s.cols-4) } else { dialog_width(s.cols,84,104) }
+    let v = request_view(w,width-2,s.rows-4)
+    let h = v.height+2
+    modal(mut s,width,h,if engine.asking(w.a) { "Question" } else { "Approval" },false,animated(w))
+    draw_request(mut s,mut w,v,(s.cols-width)/2+1,(s.rows-h)/2+1,width-2)
+}
+
+priv fn denials_menu(mut w: Workspace) {
+    let rows: Vec<session.Choice> = []
+    for d in w.a.denials {
+        if d.sent { continue }
+        let label = d.label.replace("\n"," ")
+        rows.push(session.Choice { label:if d.agent.is_empty() { label.clone() } else { "${d.agent}: $label" },
+            description:if d.why.is_empty() { "Codex gave no reason" } else { d.why.replace("\n"," ") },value:d.id.clone() })
+    }
+    if rows.is_empty() { w.a.hint = "Nothing was refused by automatic review in this conversation"; return }
+    open(mut w,DENIALS,move rows)
+}
+// The list cuts long commands short. This shows all of what would be allowed.
+priv fn confirm_retry(mut w: Workspace,id: str) {
+    for d in w.a.denials {
+        if d.id != id { continue }
+        let text = d.label.clone()
+        if !d.details.is_empty() { text.push("\n\n${d.details}") }
+        if !d.why.is_empty() { text.push("\n\nWhy it was refused: ${d.why}") }
+        w.confirm_thread = w.a.thread_id.clone()
+        open(mut w,RETRY,[
+            session.Choice { label:"Cancel",description:move text },
+            session.Choice { label:"Approve one retry",description:"",value:id.clone() }])
+        return
+    }
+}

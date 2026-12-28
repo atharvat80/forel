@@ -1,0 +1,59 @@
+namespace desk
+
+priv fn expand(mut w: Workspace,i: u64) {
+    if i >= w.diagrams.views.len() { return }
+    w.diagrams.expanded = i+1
+    w.diagrams.viewer_raw = w.diagrams.views[i].raw
+    w.diagrams.scroll = 0
+    w.diagrams.pan = 0
+    w.inline_menu = .None
+}
+priv fn toggle_chart(mut w: Workspace,i: u64) {
+    if i >= w.diagrams.views.len() { return }
+    if w.diagrams.expanded > 0 { w.diagrams.viewer_raw = !w.diagrams.viewer_raw }
+    else {
+        w.diagrams.views[i].raw = !w.diagrams.views[i].raw
+        w.history.width = 0
+        w.view.doc.width = 0
+    }
+    w.diagrams.pan = 0
+    w.diagrams.scroll = 0
+}
+priv fn current_diagram(mut w: Workspace) {
+    let list: Vec<session.Choice> = []
+    {
+        let rows = if w.a.focus == .Chat { w.history.rows } else { w.view.doc.rows }
+        for row in rows {
+            if row.action == .Diagram && row.index < w.diagrams.views.len() {
+                let text = w.diagrams.charts[w.diagrams.views[row.index].chart].source.replace("\n"," ")
+                list.push(session.Choice { label: text.trim(), description: "", value: "${row.index}" })
+            }
+        }
+    }
+    if list.is_empty() { w.a.hint = "No diagrams in this conversation" }
+    else if list.len() == 1 { expand(mut w,std.num.parse_u64(list[0].value) ?? 0) }
+    else { open(mut w,DIAGRAMS_MENU,move list) }
+}
+
+priv fn diagram_view(mut s: paint.Scene,mut w: Workspace) {
+    let i = w.diagrams.expanded-1
+    let width = s.cols-2
+    let h = s.rows-2
+    modal(mut s,width,h,"Mermaid",true,animated(w))
+    let raw = w.diagrams.viewer_raw
+    s.button(s.cols-19,1,if raw { " s Preview " } else { " s Source " },.SourceView,.Text,.Panel,i)
+    let rows = transcript.expanded(mut w.diagrams,width-5,h-5)
+    paint.list(mut s,rows,w.diagrams.scroll,3,3,width-5,h-5,.Panel,"chart")
+    key_row(mut s,3,s.rows-3,width-5,if width < 55 { "↑↓←→ Pan    Esc Close" } else { "↑↓←→ Pan    PgUp/PgDn Scroll    Esc Close" })
+}
+
+priv fn diagram_key(mut w: Workspace,c: u32) {
+    if c == terminal.KEY_ESCAPE || c == 'q' { w.diagrams.expanded = 0 }
+    else if c == 's' { let i = w.diagrams.expanded-1; toggle_chart(mut w,i) }
+    else if c == terminal.KEY_LEFT { w.diagrams.pan = paint.sub(w.diagrams.pan,4) }
+    else if c == terminal.KEY_RIGHT { w.diagrams.pan += 4 }
+    else if c == terminal.KEY_DOWN { w.diagrams.scroll += 1 }
+    else if c == terminal.KEY_UP { w.diagrams.scroll = paint.sub(w.diagrams.scroll,1) }
+    else if c == terminal.KEY_PAGE_UP { w.diagrams.scroll = paint.sub(w.diagrams.scroll,paint.sub(w.diagrams.height,1)) }
+    else if c == terminal.KEY_PAGE_DOWN { w.diagrams.scroll += paint.sub(w.diagrams.height,1) }
+}

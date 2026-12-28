@@ -1,0 +1,153 @@
+namespace desk
+
+// Keys do what the screen says, for the part of the screen that has them.
+priv fn plan_bench(cols: u64) -> Bench {
+    let b = idle_bench(cols)
+    b.w.a.entries.push(session.Entry { role:.Plan,status:.Completed,key:"plan/u",text:"# Plan\n\nDo it",turn:"u" })
+    b.w.a.version += 1
+    open_plan(mut b.w,1)
+    let _ = b.draw()
+    b
+}
+
+test "typing beside an open plan never implements it" {
+    let b = plan_bench(160)
+    assert beside(b.w) && b.w.a.focus == .Plan
+    let s = b.draw()
+    assert !reads(s," a Implement") && has(s,"Ctrl-X ↵ Implement") && !has(s,"Or type what to change in the plan…") && has(s,"Tab to reply…")
+    b.tap('a')
+    assert b.w.a.outbox.is_empty() && reads(b.draw(),"Ctrl-X ↵")
+    b.tap('x',CTRL)
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("Implement the following plan")
+    // The button, and a plan with the whole screen, work as before.
+    let c = plan_bench(180)
+    c.click(.Apply)
+    assert c.w.a.outbox.len() == 1
+    let f = plan_bench(100)
+    assert !beside(f.w) && has(f.draw()," a Implement ")
+    f.tap('a')
+    assert f.w.a.outbox.len() == 1
+}
+
+test "Enter in a settings search moves to the closest name before it changes anything" {
+    let cases: Vec<(str,prefs.Key)> = [("pet",.Pet),("status",.Status),("mouse",.Mouse),("theme",.Theme),("diff",.Diff)]
+    for (q,key) in cases {
+        let b = idle_bench()
+        execute(mut b.w,"settings")
+        b.write(q)
+        let was = b.w.prefs.value(key)
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.menu == SETTINGS_MENU && !b.w.picker.editing && b.w.prefs.value(key) == was && !b.w.prefs.dirty
+        assert b.w.prefs.rows[b.w.order[b.w.selected]].key == key
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.prefs.value(key) != was
+    }
+}
+
+test "Permissions and Model open on what is in use" {
+    let b = idle_bench()
+    open(mut b.w,engine.PERMISSIONS,[])
+    b.w.a.listing.name = engine.PERMISSIONS
+    b.w.a.listing.results = [session.Choice { label:"Approve for me",description:"",value:"reviewer/auto_review" },session.Choice { label:"Ask for approval",description:"",value:"reviewer/user" },
+        session.Choice { label:"This folder",description:"",value:"profile/:workspace" },session.Choice { label:"Nothing",description:"",value:"profile/:read-only",current:true }]
+    b.w.a.picker = engine.PERMISSIONS
+    let _ = b.draw()
+    assert b.w.items[b.w.order[b.w.selected]].value == "profile/:read-only"
+    b.w.a.model = "two"
+    open(mut b.w,engine.MODEL_MENU,[])
+    b.w.a.listing.name = "Model"
+    b.w.a.listing.results = [session.Choice { label:"one",description:"",value:"one" },session.Choice { label:"two",description:"",value:"two" }]
+    b.w.a.picker = "Model"
+    let _ = b.draw()
+    assert b.w.items[b.w.order[b.w.selected]].value == "two"
+}
+
+test "an approval preset says when it also widens access" {
+    let b = idle_bench()
+    b.w.a.guard.profile = ":read-only"
+    engine.set_reviewer(mut b.w.a,"auto_review")
+    let id = rpc_id(b.w.a.outbox[0])
+    engine.receive(mut b.w.a,"{\"id\":$id,\"result\":{}}")
+    assert b.w.a.hint.contains("Approve for me") && b.w.a.hint.contains("can now change this folder")
+    engine.set_reviewer(mut b.w.a,"user")
+    let next = rpc_id(b.w.a.outbox[1])
+    engine.receive(mut b.w.a,"{\"id\":$next,\"result\":{}}")
+    assert !b.w.a.hint.contains("folder")
+}
+
+test "Ctrl-X works in Comments and never types into an editor" {
+    let b = plan_bench(100)
+    start_comment(mut b.w)
+    b.write("note")
+    b.tap('x',CTRL)
+    b.tap('b')
+    assert b.w.note.text() == "note" && b.w.a.hint.contains("edit")
+    b.tap(terminal.KEY_ENTER)
+    b.tap('f')
+    assert b.w.feedback.open
+    b.tap('x',CTRL)
+    b.tap('r')
+    assert !b.w.a.book.comments[0].resolved && b.w.menu == VIEW_SOURCE_MENU
+    let c = plan_bench(100)
+    edit(mut c.w)
+    let text = c.w.draft.text()
+    c.tap('x',CTRL)
+    c.tap('b')
+    assert c.w.draft.text() == text && c.w.a.focus == .Editing
+}
+
+test "typing after a click in a pane goes to the composer" {
+    let b = idle_bench(160,40)
+    b.w.prefs.set(.Panes,"Both")
+    let s = b.draw()
+    assert b.d.panes.dock_left > 0
+    let y = 2u64
+    for i in 0..b.d.panes.left.lines.len() { if b.d.panes.left.lines[i].heading { y = 2+i-b.d.panes.left.top; break } }
+    let ev = terminal.Event.Mouse { kind:terminal.MOUSE_PRESS,button:0,col:3,row:y.to_u32(),mods:0 }
+    dispatch(mut b.w,mut b.d,s,ev,std.bytes.Bytes.new(),b.now)
+    assert b.d.panes.focus == "left"
+    b.w.prompt.set_text("Draft")
+    b.write(" more")
+    assert b.w.prompt.text() == "Draft more" && b.d.panes.focus.is_empty()
+    b.w.prompt.set_text("")
+    dispatch(mut b.w,mut b.d,s,ev,std.bytes.Bytes.new(),b.now)
+    assert b.d.panes.focus == "left"
+    b.write("Thanks, theme? /x")
+    assert b.w.menu.is_empty() && b.w.prompt.text() == "Thanks, theme? /x" && b.d.panes.focus.is_empty()
+    // A pane chosen with the keyboard keeps its own keys.
+    let k = idle_bench(160,40)
+    k.w.prefs.set(.Panes,"Both")
+    let _ = k.draw()
+    k.tap('x',CTRL)
+    k.tap('b')
+    k.tap(',')
+    assert k.w.menu == SETTINGS_MENU
+}
+
+test "the footer and Stop name only keys that work here" {
+    let b = idle_bench(160,40)
+    b.w.prefs.set(.Panes,"Both")
+    assert has(b.draw(),"Ctrl-P commands")
+    b.tap('x',CTRL)
+    b.tap('b')
+    assert !has(b.draw(),"Ctrl-P commands")
+    b.w.a.busy = true
+    b.w.a.turn_id = "u"
+    assert has(b.draw(),"Ctrl-C Stop") && !has(b.draw(),"Esc Stop")
+    b.tap(terminal.KEY_ESCAPE)
+    assert has(b.draw(),"Esc Stop")
+    let p = plan_bench(100)
+    assert !has(p.draw(),"Ctrl-P commands")
+    edit(mut p.w)
+    assert !has(p.draw(),"Ctrl-P commands")
+    feedback(mut p.w)
+    assert !has(p.draw(),"Ctrl-P commands")
+}
+
+test "editors name Ctrl keys unless the terminal passes Cmd" {
+    let b = plan_bench(100)
+    b.w.term.mac = true
+    edit(mut b.w)
+    assert has(b.draw()," Ctrl-S Save ") && !has(b.draw(),"Cmd-")
+}

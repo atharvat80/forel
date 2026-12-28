@@ -1,0 +1,199 @@
+namespace desk
+
+priv fn drag_text(mut w: Workspace,s: paint.Scene,x: u64,y: u64,to: u64,row: u64) {
+    mouse(mut w,s,terminal.MOUSE_PRESS,0,x,y)
+    mouse(mut w,s,terminal.MOUSE_DRAG,0,to,row)
+    mouse(mut w,s,terminal.MOUSE_RELEASE,0,to,row)
+}
+
+// What the host does with a copy: it takes the text and says how it went.
+priv fn answer_copy(mut w: Workspace,ok: bool,why: str = "") {
+    let text = w.copying()
+    w.ask(.Copy(""))
+    clipboard_result(mut w,text,ok,why)
+}
+
+test "composer drag copies on release and replaces as a single undoable edit" {
+    let w = fixture()
+    w.prompt.set_text("One two three")
+    let s = frame(mut w,90,25)
+    let y = w.prompt.y
+    let x = w.prompt.x+4
+    mouse(mut w,s,terminal.MOUSE_PRESS,0,x,y)
+    mouse(mut w,s,terminal.MOUSE_DRAG,0,x+2,y)
+    assert w.prompt.selected() == "two" && w.copying().is_empty()
+    let marked = frame(mut w,90,25)
+    let visible = for r in marked.runs { if r.text == "two" && r.bg == .Select && r.x == x { break true } } else { false }
+    assert visible
+    mouse(mut w,marked,terminal.MOUSE_RELEASE,0,x+2,y)
+    assert w.copying() == "two" && !w.select.selection
+    answer_copy(mut w,true)
+    assert w.prompt.selected() == "two"
+    press(mut w,'Q')
+    assert w.prompt.text() == "One Q three" && !w.prompt.marked()
+    press(mut w,'z',terminal.MOD_CTRL)
+    assert w.prompt.text() == "One two three"
+    w.prefs.set(.Select,"Off")
+    drag_text(mut w,s,x+2,y,x,y)
+    assert w.prompt.selected() == "two" && w.copying().is_empty()
+    press(mut w,'c',terminal.MOD_SUPER)
+    assert w.copying() == "two"
+    answer_copy(mut w,false)
+    assert w.prompt.selected() == "two"
+    press(mut w,'c',terminal.MOD_SUPER)
+    answer_copy(mut w,true)
+    assert !w.prompt.marked() && w.prompt.text() == "One two three"
+}
+
+test "keyboard selection keeps graphemes intact and cut waits for the same selection" {
+    let w = fixture()
+    let text = "Café 東京 e\u{301}🌍"
+    w.prompt.set_text(text.clone())
+    for _ in 0..2 { press(mut w,terminal.KEY_LEFT,terminal.MOD_SHIFT) }
+    assert w.prompt.selected() == "e\u{301}🌍"
+    w.prefs.set(.Deselect,"Off")
+    press(mut w,'c',terminal.MOD_SUPER)
+    answer_copy(mut w,true)
+    assert w.prompt.selected() == "e\u{301}🌍"
+    press(mut w,'x',terminal.MOD_SUPER)
+    answer_copy(mut w,false,"No clipboard program found")
+    assert w.prompt.selected() == "e\u{301}🌍" && w.prompt.text() == text && w.a.hint == "No clipboard program found"
+    press(mut w,'x',terminal.MOD_SUPER)
+    answer_copy(mut w,false)
+    assert w.prompt.text() == text && w.a.hint == "Clipboard unavailable"
+    press(mut w,'c',terminal.MOD_SUPER)
+    answer_copy(mut w,true,"via the terminal")
+    assert w.a.hint == "Copied via the terminal"
+    press(mut w,'x',terminal.MOD_SUPER)
+    press(mut w,'a',terminal.MOD_SUPER)
+    answer_copy(mut w,true)
+    assert w.prompt.selected() == text
+    press(mut w,'x',terminal.MOD_SUPER)
+    assert w.prompt.selected() == text && w.copying() == text
+    answer_copy(mut w,true)
+    assert w.prompt.is_empty()
+    press(mut w,'z',terminal.MOD_SUPER)
+    assert w.prompt.text() == text
+    press(mut w,'a',terminal.MOD_SUPER)
+    paste(mut w,"new\r\nline")
+    assert w.prompt.text() == "new\nline"
+    press(mut w,'z',terminal.MOD_CTRL)
+    assert w.prompt.text() == text
+    press(mut w,'a',terminal.MOD_SUPER)
+    press(mut w,terminal.KEY_DELETE)
+    assert w.prompt.is_empty()
+}
+
+test "selection crosses wraps without inserting line breaks and stays on the visible row" {
+    let w = fixture()
+    w.prompt.set_text("first row here second one here\n東京 end")
+    let s = frame(mut w,36,25)
+    let lines = composer.wrap(w.prompt,w.prompt.width)
+    assert lines.rows.len() >= 3
+    let x = w.prompt.x
+    let y = w.prompt.y
+    drag_text(mut w,s,x,y,x+3,y+lines.rows.len()-1)
+    assert w.prompt.selected() == "first row here second one here\n東京"
+    let _ = frame(mut w,120,24)
+    assert w.prompt.selected() == "first row here second one here\n東京"
+    press(mut w,terminal.KEY_BACKSPACE)
+    assert w.prompt.text() == " end"
+    press(mut w,'z',terminal.MOD_CTRL)
+    let narrow = frame(mut w,36,25)
+    mouse(mut w,narrow,terminal.MOUSE_PRESS,0,x+w.prompt.width-1,y)
+    assert w.prompt.caret() == lines.rows[0].end
+    mouse(mut w,narrow,terminal.MOUSE_RELEASE,0,x+w.prompt.width-1,y)
+    press(mut w,terminal.KEY_HOME)
+    press(mut w,terminal.KEY_DOWN,terminal.MOD_SHIFT)
+    assert w.prompt.caret() == lines.rows[1].start
+}
+
+test "double and triple clicks select a word and its logical line even across wraps" {
+    let w = fixture()
+    w.prompt.set_text("ABC\nChoose a word from a long sentence\nDEF")
+    let s = frame(mut w,36,30)
+    let x = w.prompt.x+2
+    let y = w.prompt.y+1
+    for i in 0..3 {
+        w.pointer_time += 100_000_000
+        mouse(mut w,s,terminal.MOUSE_PRESS,0,x,y)
+        mouse(mut w,s,terminal.MOUSE_RELEASE,0,x,y)
+        if i == 0 { assert !w.prompt.marked() }
+        if i == 1 { assert w.prompt.selected() == "Choose" }
+    }
+    assert w.prompt.selected() == "Choose a word from a long sentence"
+    w.a.busy = true
+    w.a.turn_id = "active"
+    press(mut w,terminal.KEY_ESCAPE)
+    assert !w.prompt.marked() && !w.a.stopping && w.a.outbox.is_empty()
+    press(mut w,terminal.KEY_LEFT,terminal.MOD_SHIFT | terminal.MOD_ALT)
+    assert w.prompt.selected() == "sentence"
+    press(mut w,'x',terminal.MOD_CTRL)
+    assert w.a.prefix && w.prompt.marked()
+}
+
+test "dragging outside the prompt scrolls until release and focus loss cancels capture" {
+    let w = fixture()
+    w.prompt.set_text("a\nb\nc\nd\ne\nf\ng\nh\ni")
+    let s = frame(mut w,60,15)
+    let x = w.prompt.x
+    let y = w.prompt.y
+    assert w.prompt.top == 6
+    mouse(mut w,s,terminal.MOUSE_PRESS,0,x+1,y+2)
+    mouse(mut w,s,terminal.MOUSE_DRAG,0,x,y-1)
+    for _ in 0..6 {
+        let _ = frame(mut w,60,15)
+        if w.gesture.due > 0 {
+            let due = w.gesture.due
+            assert tick_editor(mut w,due)
+        }
+    }
+    assert w.prompt.selected() == w.prompt.text() && w.copying().is_empty()
+    mouse(mut w,s,terminal.MOUSE_RELEASE,0,x,y-1)
+    assert w.copying() == w.prompt.text() && !w.gesture.down && w.gesture.due == 0
+    mouse(mut w,s,terminal.MOUSE_PRESS,0,x,y)
+    event(mut w,s,.Focus { gained:false },std.bytes.Bytes.with_capacity(0))
+    assert !w.gesture.down
+}
+
+test "question, plan and comment selections are isolated from the chat draft" {
+    let w = fixture()
+    w.prompt.set_text("keep this")
+    press(mut w,'a',terminal.MOD_SUPER)
+    let q = session.Question { id:"q",question:"What next?",isSecret:.None,options:.None }
+    w.a.requests.push(session.Pending { id:"1",title:"Question",details:"",questions:[move q] })
+    sync(mut w)
+    paste(mut w,"Answer now")
+    let s = frame(mut w,80,26)
+    let x = w.answer.x
+    let y = w.answer.y
+    drag_text(mut w,s,x,y,x+5,y)
+    assert w.answer.selected() == "Answer" && w.copying() == "Answer"
+    press(mut w,terminal.KEY_ESCAPE)
+    assert !w.answer.marked() && !w.a.requests.is_empty()
+    press(mut w,'a',terminal.MOD_SUPER)
+    press(mut w,'v',terminal.MOD_SUPER)
+    assert w.asks(.Paste)
+    paste(mut w,"Tomorrow")
+    assert w.a.answer == "Tomorrow" && w.prompt.selected() == "keep this"
+    press(mut w,terminal.KEY_ENTER)
+    current_plan(mut w)
+    press(mut w,'c')
+    paste(mut w,"comment text")
+    let modal = frame(mut w,80,26)
+    let cx = w.note.x
+    let cy = w.note.y
+    drag_text(mut w,modal,cx,cy,cx+6,cy)
+    press(mut w,'c',terminal.MOD_SUPER)
+    assert w.copying() == "comment"
+    press(mut w,terminal.KEY_ESCAPE)
+    assert !w.note.marked() && !w.feedback.writing.is_empty()
+    press(mut w,terminal.KEY_ENTER)
+    edit(mut w)
+    w.draft.set_text("test plan")
+    let page = frame(mut w,80,26)
+    drag_text(mut w,page,4,2,7,2)
+    assert w.draft.selected() == "test" && w.copying() == "test"
+    paste(mut w,"new")
+    assert w.draft.text() == "new plan" && w.prompt.selected() == "keep this"
+}

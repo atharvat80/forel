@@ -1,0 +1,58 @@
+namespace engine
+
+// The keys changed with /keymap are in Codex's own settings, under
+// [tui.keymap], so they hold in stock Codex as well.
+
+pub fn load_keys(mut a: session.App) {
+    if a.demo || !a.ready || a.offline || a.keys_asked { return }
+    read_keys(mut a)
+}
+pub fn read_keys(mut a: session.App) {
+    a.keys_asked = true
+    ask(mut a,"config/read","{\"includeLayers\":true}","keys")
+}
+// Without keys, the action is off. The version keeps a change from another
+// window from being mixed with this one.
+pub fn write_keys(mut a: session.App,id: str,keys: Option<Vec<str>>,done: str) {
+    let value = if keys is .Some(list) { std.json.encode(list) } else { "null" }
+    let version = if a.keys_version.is_empty() { "" } else { ",\"expectedVersion\":${std.json.encode(a.keys_version)}" }
+    ask(mut a,"config/batchWrite","{\"edits\":[{\"keyPath\":${std.json.encode("tui.keymap.$id")},\"value\":$value,\"mergeStrategy\":\"replace\"}],\"reloadUserConfig\":true$version}","keys/$done")
+    a.hint = "Saving…"
+}
+priv fn keys_reply(mut a: session.App,context: str,result: std.json.Value,err: std.json.Value) {
+    if context != "keys" {
+        if err.is_null() {
+            a.hint = if field(result,"status") == "okOverridden" { "Saved, but another Codex config layer takes precedence" } else { context[5..].clone() }
+            if !a.config_version.is_empty() { load_summary(mut a) }
+        } else {
+            a.hint = "The key was not changed"
+            session.notice(mut a,"${a.hint}. ${field(err,"message")}")
+        }
+        read_keys(mut a)
+        return
+    }
+    let config = result.get("config") ?? .Null
+    // Nobody asked for this read. Without an answer the usual keys stay.
+    a.keys_changed = true
+    if !err.is_null() || config.is_null() { return }
+    a.keys_version = ""
+    let layers = result.get("layers") ?? .Null
+    for i in 0..layers.len() {
+        let layer = layers.at(i) ?? .Null
+        if field(layer.get("name") ?? .Null,"type") == "user" { a.keys_version = field(layer,"version") }
+    }
+    a.keymap.clear()
+    let map = (config.get("tui") ?? .Null).get("keymap") ?? .Null
+    if map is .Object { keys,values } { for i in 0..keys.len() { read_group(mut a.keymap,keys[i],values[i]) } }
+}
+priv fn read_group(mut out: Vec<session.Remap>,group: str,actions: std.json.Value) {
+    let .Object { keys,values } = actions else { return }
+    for i in 0..keys.len() {
+        let value = values[i]
+        if value.is_null() { continue }
+        let one = session.Remap { id:"$group.${keys[i]}" }
+        if value.is_array() { for n in 0..value.len() { let key = value.at(n) ?? .Null; one.keys.push((key.as_str() ?? "").clone()) } }
+        else { one.keys.push((value.as_str() ?? "").clone()) }
+        out.push(move one)
+    }
+}

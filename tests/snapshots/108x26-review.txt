@@ -1,0 +1,26 @@
+
+  relay                    Fix reconnect handling
+
+
+
+
+
+                 ╭─ What should Codex review?    1 / 4 ─────────────────────────────── ✕ ─╮
+                 │                                                                        │
+                 │   Type to filter…                                                      │
+                 │                                                                        │
+                 │ › Against a base branch           Like a pull request                  │
+                 │   Uncommitted changes             Staged, unstaged and new files       │
+                 │   A commit                                                             │
+                 │   Your own instructions                                                │
+                 │                                                                        │
+                 │                                                                        │
+                 │ ↑↓ Choose    ↵ Select    Esc Close                                     │
+                 ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+  Settings   Shortcuts     Code   ▷ Replay   OpenAI gpt-5.4 high   10% context             Ctrl-P commands
+

@@ -1,0 +1,142 @@
+namespace desk
+
+// Frames that change nothing in the source, or only where it is cut.
+priv fn wide_patch() -> str {
+    let out = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -8,40 +8,41 @@ fn 日本\n"
+    for i in 0..12 {
+        out.push(" keep\t$i ${paint.repeat("context ",20)}\n")
+        out.push("-let old_$i = 日本語(\t\"first ${paint.repeat("abc ",30)}e\u{301}nd\")\n")
+        out.push("+let new_$i = 日本語(\t\"second ${paint.repeat("abc ",30)}e\u{301}nd\", 👩‍🚀)\n")
+    }
+    out.push("+added only\n\\ No newline at end of file\n")
+    out
+}
+priv fn same_rows(a: Vec<paint.Row>,b: Vec<paint.Row>,top: u64,height: u64) -> bool {
+    if a.len() != b.len() { return false }
+    for i in top..paint.min(a.len(),top+height) {
+        if a[i].surface != b[i].surface || a[i].parts.len() != b[i].parts.len() { return false }
+        for j in 0..a[i].parts.len() {
+            let x = a[i].parts[j]
+            let y = b[i].parts[j]
+            if x.text != y.text || x.fg != y.fg || x.on != y.on || x.bold != y.bold || x.decoration != y.decoration { return false }
+        }
+    }
+    true
+}
+
+test "panning a diff recuts only visible rows and scrolling reveals the correct slices" {
+    for layout in ["Unified","Split"] {
+        let b = diff_bench(100,layout,wide_patch(),"Scroll")
+        let before = b.w.view.doc.parses
+        let pans = 0u64
+        for i in 0..50 {
+            let cuts = b.w.view.doc.recuts
+            b.tap(if i < 30 { terminal.KEY_RIGHT } else { terminal.KEY_LEFT })
+            let _ = b.draw()
+            assert b.w.view.doc.recuts-cuts <= b.w.view.height
+            pans += 1
+            let fresh = review.Document {}
+            let charts = transcript.Diagrams {}
+            review.refresh(mut fresh,b.w.view.key,b.w.view.doc.text,b.w.view.doc.width,layout,b.w.view.doc.density,b.w.view.pan,mut charts)
+            assert same_rows(b.w.view.doc.rows,fresh.rows,b.w.view.top,b.w.view.height) && b.w.view.doc.max_pan == fresh.max_pan
+            b.tap(if i%2 == 0 { terminal.KEY_END } else { terminal.KEY_HOME })
+            let _ = b.draw()
+            assert same_rows(b.w.view.doc.rows,fresh.rows,b.w.view.top,b.w.view.height)
+        }
+        assert pans == 50 && b.w.view.doc.parses == before
+    }
+}
+
+test "panning keeps a diff selection and comment target even after the selected row scrolls away" {
+    for layout in ["Unified","Split"] {
+        let b = diff_bench(100,layout,wide_patch(),"Scroll")
+        let at = row_of(b,"old_0")
+        b.w.view.cursor = at
+        b.w.view.left = true
+        b.tap(terminal.KEY_RIGHT)
+        let _ = b.draw()
+        let side = review.side(b.w.view.doc,at,true) ?? review.Side {}
+        b.w.doc_select.start_row = at
+        b.w.doc_select.start_col = side.x
+        extend_reader(mut b.w,terminal.KEY_RIGHT)
+        let anchor = review.target(b.w.view.doc,at,true)
+        let part = doc_part(b.w,at) ?? ""
+        assert part == "ld"
+        b.tap(terminal.KEY_LEFT)
+        let _ = b.draw()
+        let (shown,x) = selected(b.w,at,true)
+        assert shown == part && x == side.x+5
+        assert b.w.doc_select.selected && b.w.view.cursor == at && b.w.view.left
+        assert review.matches(anchor,b.w.view.doc,at)
+        b.tap(terminal.KEY_END)
+        b.tap(terminal.KEY_RIGHT)
+        b.tap(terminal.KEY_RIGHT)
+        let _ = b.draw()
+        copy(mut b.w)
+        assert b.w.copying() == part
+    }
+}
+
+test "review validation uses source lines without painting and keeps interleaved notes in order" {
+    let b = diff_bench(100,"Split")
+    let at = row_of(b,"old line")
+    let old = review.target(b.w.view.doc,at,true)
+    let newer = review.target(b.w.view.doc,at,false)
+    let source = review.patch_source(old.key,TWO_FILES)
+    assert source.rows.is_empty() && review.locate(old,source) is .Some(_)
+    assert review.locate(newer,source) is .Some(_)
+    let missing = old.clone()
+    missing.key = "diff/missing"
+    b.w.a.book.comments.push(old.clone())
+    b.w.a.book.comments.push(move missing)
+    b.w.a.book.comments.push(newer.clone())
+    b.w.history.width = 77
+    revalidate(mut b.w)
+    assert b.w.history.width == 77
+    assert b.w.a.book.comments[0].side == "old" && !b.w.a.book.comments[0].outdated
+    assert b.w.a.book.comments[1].outdated
+    assert b.w.a.book.comments[2].side == "new" && !b.w.a.book.comments[2].outdated
+}
+
+test "a new source, width or layout is read again and the pan stays within it" {
+    let b = diff_bench(100,"Unified",wide_patch(),"Scroll")
+    for _ in 0..40 { b.tap(terminal.KEY_RIGHT) }
+    let _ = b.draw()
+    assert b.w.view.pan == b.w.view.doc.max_pan && b.w.view.pan > 60
+    let at = row_of(b,"No newline")
+    b.w.view.cursor = at-1
+    let line = b.w.view.doc.lines[at-1].new_line
+    let parses = b.w.view.doc.parses
+    // One reading serves both the new width and the shorter pan.
+    b.cols = 180
+    let _ = b.draw()
+    assert b.w.view.doc.parses == parses+1 && b.w.view.pan == b.w.view.doc.max_pan
+    assert b.w.view.doc.lines[b.w.view.cursor].new_line == line
+    b.w.prefs.set(.Diff,"Split")
+    let _ = b.draw()
+    assert b.w.view.doc.parses == parses+2 && b.w.view.doc.split && b.w.view.doc.lines[b.w.view.cursor].new_line == line
+    b.w.a.entries[b.w.view.entry].text = TWO_FILES
+    b.w.a.version += 1
+    let _ = b.draw()
+    assert b.w.view.doc.parses == parses+3 && b.w.view.doc.max_pan == 0 && b.w.view.pan == 0
+}
+
+test "an unchanged frame does not compare plans again" {
+    let b = doc_bench(100,"${paint.repeat("- one step\n",40)}- the end")
+    b.w.a.planning = true
+    let _ = b.draw()
+    assert !plan_seen(b.w,session.latest(b.w.a,.Plan))
+    let more = "${b.w.a.entries[session.latest(b.w.a,.Plan)].text}\n- and more"
+    amend(mut b.w,more,"v")
+    let i = session.latest(b.w.a,.Plan)
+    let s = b.draw()
+    // The amended card is short, but nobody has read the plan it amends.
+    assert reads(s,"Read full plan") && !plan_seen(b.w,i)
+    // Nothing announced this text, so only a new comparison could notice it.
+    b.w.a.entries[i].text = "Something else entirely"
+    for _ in 0..100 { assert !plan_seen(b.w,i) }
+    assert reads(b.draw(),"Read full plan")
+    b.w.a.version += 1
+    let _ = b.draw()
+    assert plan_seen(b.w,i)
+}

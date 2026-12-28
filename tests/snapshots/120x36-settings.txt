@@ -1,0 +1,36 @@
+
+  relay                       Fix reconnect handling
+
+
+  ╭─ Settings ─────────────────────────────────────────────────────────────────────────────────────────────────── ✕ ─╮
+  │                                                                                                                  │
+  │  Appearance   Input   Sessions   Notifications   Workspace                                                       │
+  │                                                                                                                  │
+  │   Search all settings…                              Theme                                                        │
+  │                                                     Colors for the whole window. Auto follows the terminal's     │
+  │ › Theme                                   Auto      background.                                                  │
+  │   Reading density                  Comfortable                                                                   │
+  │   Effects                                   On                                                                   │
+  │   Tips                                      On                                                                   │
+  │                                                       › Resume the stream where it stopped               9:41    │
+  │   Status line colors                        On                                                                   │
+  │   Status line display                     Full                                                                   │
+  │   Terminal title display               Project          ▸ Ran 1 command                                          │
+  │                                                         ▸ Edited src/client.ts  +1  −1                           │
+  │   Tool activity                        Summary                                                                   │
+  │   Timestamps                                On          The retry now continues after the last event, and        │
+  │   Diff layout                             Auto          client.ts keeps its API.                                 │
+  │   Long diff lines                         Wrap                                                                   │
+  │   Inline images                             On                                                                   │
+  │                                                                                                                  │
+  │   Terminal pet                           Codex                                                                   │
+  │   Pet messages                              On        › Ask Codex                                                │
+  │                                                                                                                  │
+  │                                                       Code  gpt-5.4 high  10% context                            │
+  │                                                                                                                  │
+  │ ← → or ↵ Change    Tab Group    Esc Close                                                                        │
+  ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+  Settings   Shortcuts        Code   ▷ Replay   gpt-5.4 high   10% context            Shift-Tab mode   Ctrl-P commands
+

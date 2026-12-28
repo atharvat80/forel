@@ -1,0 +1,274 @@
+namespace forel
+
+priv const SMALL: u64 = 1000
+priv fn tab(serial: u64) -> desk.Workspace {
+    let w = desk.create(prefs.defaults(),false)
+    w.a.blobs.store = serial
+    w.a.thread_id = "t$serial"
+    w.diagrams.images.shown = true
+    w
+}
+// Adds an image to a conversation and decodes it at once.
+priv fn show(mut a: Album,mut w: desk.Workspace,source: str,size: u64) -> u64 {
+    let e = session.Entry { role:.User,images:[source.clone()] }
+    session.stash(mut w.a.blobs,mut e)
+    let name = e.images[0].clone()
+    w.a.entries.push(move e)
+    let i = transcript.shot(mut w.diagrams.images,name,"entry/${w.a.entries.len()}","") ?? { return 999 }
+    let _ = session.take_blob(mut w.a.blobs,name)
+    decoded(mut a,mut w,i,size)
+    i
+}
+priv fn decoded(mut a: Album,mut w: desk.Workspace,i: u64,size: u64) {
+    a.key = w.diagrams.images.shots[i].source.clone()
+    a.started = 1
+    let raw: Vec<u8> = []
+    for _ in 0..16 { raw.push(200) }
+    finish_picture(mut a,Decoded { w:80,h:40,png:paint.repeat("A",size),pw:2,ph:2,preview:std.enc.base64_str(raw,.Standard) })
+    let last = a.loaded[a.loaded.len()-1]
+    w.diagrams.images.shots[i].id = last.id
+    w.diagrams.images.shots[i].issue = last.issue.clone()
+}
+priv fn data(n: u64) -> str { "data:image/png;base64,${paint.repeat("A",n)}" }
+
+test "closing conversations gives their pictures back" {
+    let a = Album {}
+    let w = tab(1)
+    let sides = desk.Sides {}
+    let own = show(mut a,mut w,"/tmp/own.png",SMALL)
+    let _ = show(mut a,mut w,data(40),SMALL)
+    a.gallery.pixels = true
+    for p in mut a.gallery.pictures { p.sent = true }
+    let _ = reclaim(mut w,mut sides,mut a,false)
+    let base = held(a)
+    assert base == (2*SMALL,32u64)
+    for round in 0..5 {
+        let other = tab(round+2)
+        for k in 0..4 { let _ = show(mut a,mut other,if k < 2 { data(40) } else { "/tmp/$round$k.png" },SMALL) }
+        for p in mut a.gallery.pictures { p.sent = true }
+        sides.mains.push(move other)
+        let _ = reclaim(mut w,mut sides,mut a,false)
+        assert held(a) == (6*SMALL,96u64) && a.loaded.len() == 6
+        let _ = sides.mains.remove(0)?
+        let _ = reclaim(mut w,mut sides,mut a,false)
+        assert held(a) == base && a.loaded.len() == 2
+        // The terminal drops its copies too.
+        let out = paint.upload(mut a.gallery,paint.Scene { cols:10,rows:4 })
+        let sent = out.to_str_range(0,out.len()) ?? ""
+        assert sent.split("a=d,d=I,i=").len() == 5
+    }
+    assert a.gallery.find(w.diagrams.images.shots[own].id) is .Some(_)
+}
+
+test "a picture decoded for a conversation that closed does not stay" {
+    let a = Album {}
+    let w = tab(1)
+    let sides = desk.Sides {}
+    sides.mains.push(tab(2))
+    let _ = reclaim(mut w,mut sides,mut a,false)
+    a.key = "blob:2/1"
+    a.started = 1
+    let _ = sides.mains.remove(0)?
+    let _ = reclaim(mut w,mut sides,mut a,false)
+    finish_picture(mut a,Decoded { w:80,h:40,png:"AAAA" })
+    let _ = reclaim(mut w,mut sides,mut a,true)
+    assert a.loaded.is_empty() && held(a) == (0u64,0u64)
+}
+
+test "a file that found no room loads once there is some" {
+    let a = Album { room:3*SMALL }
+    let w = tab(1)
+    let sides = desk.Sides {}
+    let other = tab(2)
+    for k in 0..3 { let _ = show(mut a,mut other,"/tmp/$k.png",SMALL) }
+    sides.mains.push(move other)
+    let late = show(mut a,mut w,"/tmp/late.png",SMALL)
+    assert w.diagrams.images.shots[late].id == 0 && w.diagrams.images.shots[late].issue == NO_ROOM
+    let _ = reclaim(mut w,mut sides,mut a,true)
+    assert w.diagrams.images.shots[late].issue == NO_ROOM
+    let _ = sides.mains.remove(0)?
+    assert reclaim(mut w,mut sides,mut a,false)
+    // The runtime asks for it again, and nothing remembers the failure.
+    assert w.diagrams.images.shots[late].issue.is_empty() && !w.diagrams.images.shots[late].asked && a.loaded.is_empty()
+    decoded(mut a,mut w,late,SMALL)
+    assert w.diagrams.images.shots[late].id != 0
+}
+
+test "preview pixels have a limit of their own" {
+    let a = Album { preview_room:40 }
+    let w = tab(1)
+    assert w.diagrams.images.shots.is_empty()
+    for k in 0..3 { let _ = show(mut a,mut w,"/tmp/$k.png",4) }
+    assert w.diagrams.images.shots[1].id != 0 && w.diagrams.images.shots[2].issue == NO_ROOM && held(a) == (8u64,32u64)
+}
+
+test "inline images nobody decodes have a limit across conversations" {
+    let a = Album {}
+    let w = tab(1)
+    w.diagrams.images.shown = false
+    let sides = desk.Sides {}
+    for k in 0..3 {
+        let other = tab(k+2)
+        let e = session.Entry { role:.User,images:[data(30_000_000)] }
+        session.stash(mut other.a.blobs,mut e)
+        sides.mains.push(move other)
+    }
+    let mine = session.Entry { role:.User,images:[data(40)] }
+    session.stash(mut w.a.blobs,mut mine)
+    let _ = reclaim(mut w,mut sides,mut a,false)
+    let total = w.a.blobs.bytes
+    for other in sides.mains { total += other.a.blobs.bytes }
+    assert total <= session.PENDING && w.a.blobs.list.len() == 1
+    assert sides.mains[0].a.blobs.list.is_empty() && sides.mains[2].a.blobs.list.len() == 1
+    // One conversation has the same limit, and keeps the newest.
+    let e = session.Entry { role:.User,images:[data(30_000_000),data(30_000_000),data(30_000_000)] }
+    session.stash(mut w.a.blobs,mut e)
+    assert w.a.blobs.bytes == 60_000_000 && w.a.blobs.list.len() == 2 && w.a.blobs.list[1].name == e.images[2]
+}
+
+// A GIF of solid frames, four pixels each way. Codes of eight bits with a
+// clear code first need no dictionary.
+priv fn tiny_gif(delays: Vec<u64>,loops: Option<u64>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("GIF89a")
+    for b in [4u8,0,4,0,0xf6,0,0] { out.push_byte(b) }
+    for i in 0..128 { for c in 0..3 { out.push_byte((i*2+c*40).to_u8()) } }
+    if loops is .Some(n) {
+        for b in [0x21u8,0xff,0x0b] { out.push_byte(b) }
+        out.push_str("NETSCAPE2.0")
+        for b in [3u8,1,(n%256).to_u8(),(n/256).to_u8(),0] { out.push_byte(b) }
+    }
+    for i in 0..delays.len() {
+        for b in [0x21u8,0xf9,4,4,(delays[i]%256).to_u8(),(delays[i]/256).to_u8(),0,0] { out.push_byte(b) }
+        for b in [0x2cu8,0,0,0,0,4,0,4,0,0,7,18,0x80] { out.push_byte(b) }
+        for _ in 0..16 { out.push_byte((i%100).to_u8()+1) }
+        for b in [0x81u8,0] { out.push_byte(b) }
+    }
+    out.push_byte(0x3b)
+    out
+}
+// What the worker would answer for a picture with these frames.
+priv fn reel(n: u64,size: u64 = 8) -> Decoded {
+    let d = Decoded { w:80,h:40,png:paint.repeat("A",SMALL),plays:0 }
+    for i in 0..n { d.frames.push(Cel { png:if i == 0 { "" } else { paint.repeat("B",size) },ms:if i == 1 { 5u64 } else { 70u64 } }) }
+    d
+}
+priv fn gif_scene(id: u32) -> paint.Scene {
+    let s = paint.Scene { cols:40,rows:10 }
+    for line in 0..2 { s.tile(4,3+line,paint.Tile { id,line,cols:10,rows:2 },.Base) }
+    s
+}
+priv fn arrive(mut a: Album,key: str,move d: Decoded) -> Loaded {
+    a.key = key.clone()
+    a.started = 1
+    finish_picture(mut a,move d)
+    a.loaded[a.loaded.len()-1].clone()
+}
+
+test "the worker returns every frame of a GIF with its time and how often it plays" {
+    let file = tiny_gif([7,1,30],.Some(0))
+    let all = clip_frames(file.view_of(),4,4,ClipLimits {})
+    // The first frame is the picture that was already made.
+    assert all.frames.len() == 3 && all.frames[0].png.is_empty() && all.frames[1].png.starts_with("iVBOR") && all.note.is_empty()
+    assert all.frames[0].ms == 70 && all.frames[1].ms == 10 && all.frames[2].ms == 300 && all.plays == 0
+    // A picture of another size gets a first frame of its own.
+    assert clip_frames(file.view_of(),2,2,ClipLimits {}).frames[0].png.starts_with("iVBOR")
+    // Without a loop count once, and with one that many times more.
+    assert clip_frames(tiny_gif([7,7],.None).view_of(),4,4,ClipLimits {}).plays == 1
+    assert clip_frames(tiny_gif([7,7],.Some(2)).view_of(),4,4,ClipLimits {}).plays == 3
+    // One frame is a picture, and so is something that is not a GIF.
+    let one = clip_frames(tiny_gif([7],.Some(0)).view_of(),4,4,ClipLimits {})
+    assert one.frames.is_empty() && one.note.is_empty()
+    assert clip_frames(b"GIF89a nothing",4,4,ClipLimits {}).frames.is_empty()
+}
+
+test "a GIF past a limit comes back as its first frame with the reason" {
+    let file = tiny_gif([7,7,7,7],.Some(0))
+    for (limits,note) in [(ClipLimits { frames:3 },TOO_LONG),(ClipLimits { pixels:63 },TOO_LONG),(ClipLimits { time:0 },TOO_LONG),(ClipLimits { bytes:200 },TOO_LARGE)] {
+        let got = clip_frames(file.view_of(),4,4,limits)
+        assert got.frames.is_empty() && got.note == note
+    }
+    assert clip_frames(file.view_of(),4,4,ClipLimits { frames:4,pixels:64 }).frames.len() == 4
+}
+
+test "the frames of a GIF follow it into the gallery and leave with it" {
+    let a = Album {}
+    a.gallery.pixels = true
+    let w = tab(1)
+    let sides = desk.Sides {}
+    let i = transcript.shot(mut w.diagrams.images,"/tmp/moving.gif","entry/1","") ?? 999
+    let got = arrive(mut a,"main\nfalse\ntrue\n/tmp/moving.gif",reel(3))
+    w.diagrams.images.shots[i].id = got.id
+    assert got.note.is_empty() && a.gallery.pictures.len() == 3 && a.gallery.clips.len() == 1
+    let clip = a.gallery.clips[0].clone()
+    assert clip.id == got.id && clip.frames == [got.id,got.id+1,got.id+2] && clip.ms == [70u64,100,70]
+    // An 80 by 40 picture stays that size, three times over.
+    assert clip.pixels == 9600 && held(a) == (SMALL+16,0u64)
+    let _ = reclaim(mut w,mut sides,mut a,false)
+    assert a.gallery.pictures.len() == 3
+    // The conversation lets go of it, and so the terminal does of every frame it got.
+    for p in mut a.gallery.pictures { p.sent = true }
+    w.diagrams.images = transcript.Images { shown:true }
+    a.tidy = true
+    let _ = reclaim(mut w,mut sides,mut a,false)
+    assert a.gallery.pictures.is_empty() && a.gallery.clips.is_empty() && a.gallery.gone.len() == 3 && held(a) == (0u64,0u64)
+}
+
+test "a GIF that is too much for the terminal shows its first frame" {
+    let a = Album {}
+    a.gallery.pixels = true
+    // More frames than allowed, whatever the worker said.
+    let long = arrive(mut a,"long",reel(CLIP_FRAMES+1))
+    assert long.id != 0 && long.issue.is_empty() && long.note == TOO_LONG && a.gallery.clips.is_empty() && a.gallery.pictures.len() == 1
+    let heavy = arrive(mut a,"heavy",reel(3,CLIP_BYTES))
+    assert heavy.note == TOO_LARGE && a.gallery.pictures.len() == 2
+    // The worker's own reason is passed on.
+    let told = Decoded { w:80,h:40,png:"AAAA",note:TOO_LONG }
+    assert arrive(mut a,"told",move told).note == TOO_LONG
+    // Every GIF fits alone, but not all of them together.
+    let big = reel(60)
+    big.w = 640
+    big.h = 480
+    assert arrive(mut a,"first",big.clone()).note.is_empty() && arrive(mut a,"second",big.clone()).note.is_empty()
+    let third = arrive(mut a,"third",big.clone())
+    assert third.note == NO_CLIP_ROOM && third.id != 0 && a.gallery.clips.len() == 2 && a.gallery.moving_pixels() == 2*60*640*480
+    // Colored blocks keep one frame and no more.
+    let blocks = Album {}
+    let flat = arrive(mut blocks,"flat",reel(3))
+    assert flat.id != 0 && flat.note.is_empty() && blocks.gallery.clips.is_empty() && blocks.gallery.pictures.len() == 1
+    // No room for the frames leaves room for the picture.
+    let tight = Album { room:SMALL+10 }
+    tight.gallery.pixels = true
+    let kept = arrive(mut tight,"tight",reel(3))
+    assert kept.id != 0 && kept.issue.is_empty() && kept.note == NO_CLIP_ROOM && held(tight) == (SMALL,0u64)
+}
+
+test "the loop wakes for a GIF only while it is in view, in front and allowed to move" {
+    let a = Album {}
+    a.gallery.pixels = true
+    let w = tab(1)
+    w.focused = true
+    let got = arrive(mut a,"gif",reel(3))
+    let ms = 1_000_000u64
+    let s = gif_scene(got.id)
+    play_clips(mut a,mut s,w,1000*ms)
+    assert a.due == 1070*ms && s.runs[0].tile.id == got.id
+    s = gif_scene(got.id)
+    play_clips(mut a,mut s,w,1070*ms)
+    assert a.due == 1170*ms && s.runs[0].tile.id == got.id+1 && s.runs[1].tile.id == got.id+1
+    // Each of these alone stops it on the first frame.
+    for case in 0..4 {
+        let other = w.clone()
+        if case == 0 { other.focused = false }
+        if case == 1 { other.term.still = true }
+        if case == 2 { other.prefs.set(.Effects,"Off") }
+        s = if case == 3 { paint.Scene { cols:40,rows:10 } } else { gif_scene(got.id) }
+        play_clips(mut a,mut s,other,1070*ms)
+        assert a.due == 0
+        for r in s.runs { assert r.tile.id == got.id }
+    }
+    s = gif_scene(got.id)
+    a.gallery.pixels = false
+    play_clips(mut a,mut s,w,1070*ms)
+    assert a.due == 0 && s.runs[0].tile.id == got.id
+}

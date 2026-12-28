@@ -1,0 +1,51 @@
+namespace forel
+
+// The terminal clock is monotonic. Transcript labels use local wall time,
+// including the historical daylight saving offset at the time of each item.
+priv fn clock(mut a: session.App) needs { std.sys.Clock } {
+    a.now_ms = (std.time.wall_ns()/1000000).to_u64()
+}
+priv fn labels(mut w: desk.Workspace) needs { std.sys.Clock } {
+    if w.a.demo || w.a.now_ms == 0 { return }
+    let now = std.time.Timestamp { ns: w.a.now_ms.to_i64()*1000000 }
+    let local = std.time.local(now) ?? std.time.utc(now)
+    let date = std.time.format_date(local.date)
+    let into = 0u64
+    for (unit,size) in [("%H",3600u64),("%M",60),("%S",1)] { into += size*(std.num.parse_u64(std.time.format_civil(local,unit).trim()) ?? 0) }
+    w.a.midnight = paint.sub(w.a.now_ms-w.a.now_ms%1000,into*1000)
+    let new_day = date != w.a.today
+    if new_day {
+        w.history.width = 0
+        w.a.version += 1
+        w.a.today = move date
+        if !w.a.info.transcript.is_empty() { w.a.info.transcript_version += 1 }
+    }
+    // The selected agent can refresh while the root remains unchanged.
+    if w.a.info.label_version != w.a.info.transcript_version {
+        stamp_times(mut w.a.info.transcript,0,local.date,new_day)
+        w.a.info.label_version = w.a.info.transcript_version
+    }
+    let full = w.history.width == 0 || w.history.tail > w.a.entries.len()
+    if !full && w.history.version == w.a.version { return }
+    let prepared = !w.preparing.batch.is_empty() && w.preparing.batch == w.a.recovered_batch && w.preparing.day == w.a.today
+    stamp_times(mut w.a.entries,if full { 0 } else { w.a.turn_start },local.date,full && !prepared)
+}
+
+priv fn label_recovery(mut w: desk.Workspace) needs { std.sys.Clock } {
+    let from = if w.preparing.batch == w.a.pages.staged.batch { w.preparing.count } else { 0u64 }
+    if w.preparing.stopped && w.preparing.batch == w.a.pages.staged.batch || from == w.a.pages.staged.entries.len() { return }
+    let now = std.time.Timestamp { ns:w.a.now_ms.to_i64()*1000000 }
+    stamp_times(mut w.a.pages.staged.entries,from,(std.time.local(now) ?? std.time.utc(now)).date,false)
+}
+
+priv fn stamp_times(mut entries: Vec<session.Entry>,from: u64,today: std.time.Date,reset: bool) needs { std.sys.Clock } {
+    for i in from..entries.len() {
+        let entry = entries[i]
+        if entry.role != .User && entry.role != .Assistant && entry.role != .Plan && entry.kind != .Recap { continue }
+        if entry.started == 0 || entry.started > 9223372036854 || !reset && !entry.time.is_empty() { continue }
+        let timestamp = std.time.Timestamp { ns: entry.started.to_i64()*1000000 }
+        let t = std.time.local(timestamp) ?? std.time.utc(timestamp)
+        let stamp = std.time.format_civil(t,if t.date == today { "%H:%M" } else { "%e %b %H:%M" })
+        entries[i].time = stamp.trim()
+    }
+}

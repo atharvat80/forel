@@ -1,0 +1,105 @@
+namespace desk
+
+// A call as the screen sees it, with keys that take the whole way from the
+// terminal: remaps first, then the voice keys.
+priv fn in_call(muted: bool) -> Workspace {
+    let w = on_call()
+    w.a.voice.muted = muted
+    w.talk.releases = true
+    w
+}
+priv fn finger(mut w: Workspace,code: u32,mods: u8,kind: u8,ms: u64,key: u32 = 0) {
+    let d = Sides {}
+    if translate(mut w,terminal.Event.Key { code,mods,kind,key:if key == 0 { code } else { key },us_key:.None },true) is .Some(ev) {
+        let _ = voice_key(mut w,mut d,ev,ms*1_000_000)
+    }
+}
+priv fn leave_window(mut w: Workspace) {
+    let d = Sides {}
+    assert !voice_key(mut w,mut d,terminal.Event.Focus { gained:false },1)
+}
+
+test "losing the window while F9 is down never opens the microphone" {
+    for muted in [false,true] { for held in [50u64,2000] {
+        let w = in_call(muted)
+        finger(mut w,TALK_KEY,0,terminal.KEY_PRESS,1000)
+        if held > 500 { finger(mut w,TALK_KEY,0,terminal.KEY_REPEAT,1500) }
+        assert w.a.voice.muted != muted
+        leave_window(mut w)
+        assert w.a.voice.muted && !w.talk.held
+        // The release may still arrive once the window is back.
+        finger(mut w,TALK_KEY,0,terminal.KEY_RELEASE,1000+held+500)
+        let _ = tick_voice(mut w,60_000_000_000)
+        assert w.a.voice.muted
+    } }
+}
+
+test "releasing F9 ends the hold whatever modifiers came in between" {
+    for mods in [0u8,terminal.MOD_SHIFT,terminal.MOD_CTRL,terminal.MOD_ALT | terminal.MOD_SUPER] {
+        let w = in_call(true)
+        finger(mut w,TALK_KEY,0,terminal.KEY_PRESS,1000)
+        finger(mut w,TALK_KEY,mods,terminal.KEY_REPEAT,1500)
+        assert !w.a.voice.muted && w.talk.held
+        finger(mut w,TALK_KEY,mods,terminal.KEY_RELEASE,3000)
+        assert !w.talk.held && tick_voice(mut w,3_300_000_000) && w.a.voice.muted
+        // A pause ends the same way.
+        let p = in_call(false)
+        finger(mut p,TALK_KEY,0,terminal.KEY_PRESS,1000)
+        assert p.a.voice.muted
+        finger(mut p,TALK_KEY,mods,terminal.KEY_RELEASE,3000)
+        assert !p.a.voice.muted
+    }
+}
+
+test "a remapped key is followed by the key itself, not by what it types" {
+    let w = in_call(true)
+    set_keys(mut w,[session.Remap { id:"chat.toggle_voice_mute",keys:["ctrl-g","f6"] }])
+    finger(mut w,'g',terminal.MOD_CTRL,terminal.KEY_PRESS,1000)
+    assert !w.a.voice.muted && w.talk.held
+    // Ctrl comes up first, and then the repeats would be plain letters.
+    let plain = terminal.Event.Key { code:'g',mods:0,kind:terminal.KEY_REPEAT,key:'g',us_key:.None }
+    assert translate(mut w,plain,true) is .Some(ev) && ev is .Key { code,.. } && code == TALK_KEY
+    // The other key for it does not take over or end the hold.
+    finger(mut w,terminal.KEY_F1+5,0,terminal.KEY_PRESS,1600)
+    finger(mut w,terminal.KEY_F1+5,0,terminal.KEY_RELEASE,1700)
+    assert !w.a.voice.muted && w.talk.held
+    // With Shift down the letter is a capital, but it is the same key.
+    finger(mut w,'G',terminal.MOD_SHIFT,terminal.KEY_RELEASE,3000,'g')
+    assert tick_voice(mut w,3_300_000_000) && w.a.voice.muted
+    finger(mut w,'g',0,terminal.KEY_RELEASE,3400)
+    assert w.a.voice.muted
+}
+
+test "a release only undoes its own press" {
+    // The button closes the microphone while the key is still down.
+    let w = in_call(true)
+    finger(mut w,TALK_KEY,0,terminal.KEY_PRESS,1000)
+    switch_mute(mut w)
+    finger(mut w,TALK_KEY,0,terminal.KEY_RELEASE,3000)
+    assert w.a.voice.muted && !tick_voice(mut w,4_000_000_000)
+    // Holding again before the last word is out is one more turn to talk.
+    finger(mut w,TALK_KEY,0,terminal.KEY_PRESS,5000)
+    finger(mut w,TALK_KEY,0,terminal.KEY_RELEASE,6000)
+    finger(mut w,TALK_KEY,0,terminal.KEY_PRESS,6100)
+    assert !w.a.voice.muted && !tick_voice(mut w,6_900_000_000)
+    finger(mut w,TALK_KEY,0,terminal.KEY_RELEASE,7000)
+    assert tick_voice(mut w,7_300_000_000) && w.a.voice.muted
+    // A pause that outlives its call leaves the next one closed.
+    let p = in_call(false)
+    finger(mut p,TALK_KEY,0,terminal.KEY_PRESS,1000)
+    p.a.voice.serial += 1
+    finger(mut p,TALK_KEY,0,terminal.KEY_RELEASE,3000)
+    assert p.a.voice.muted
+}
+
+test "without releases a press switches and the window does not matter" {
+    let w = in_call(true)
+    w.talk.releases = false
+    finger(mut w,TALK_KEY,0,terminal.KEY_PRESS,1000)
+    leave_window(mut w)
+    assert !w.a.voice.muted
+    // The terminal can say that it reports them before any key was released.
+    let d = Sides {}
+    let _ = voice_key(mut w,mut d,terminal.Event.KittyFlags { flags:31 },1)
+    assert w.talk.releases
+}

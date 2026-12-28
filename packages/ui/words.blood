@@ -1,0 +1,89 @@
+namespace paint
+
+@derive(Copy)
+pub struct Span { start: u64, end: u64 }
+
+// Words, runs of spaces and single marks, as byte ranges.
+priv fn pieces(text: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let at = 0u64
+    while at < text.len() {
+        let c = text.byte(at)
+        let word = std.text.is_ascii_alnum(c) || c == '_' || c >= 128
+        let end = at+1
+        if word { while end < text.len() && (std.text.is_ascii_alnum(text.byte(end)) || text.byte(end) == '_' || text.byte(end) >= 128) { end += 1 } }
+        else if c == ' ' { while end < text.len() && text.byte(end) == ' ' { end += 1 } }
+        out.push(Span { start:at,end })
+        at = end
+    }
+    out
+}
+priv fn mark(mut out: Vec<Span>,text: str,piece: Span) {
+    // Changes a space apart read as one change.
+    if !out.is_empty() && text[out[out.len()-1].end..piece.start].trim().is_empty() { out[out.len()-1].end = piece.end }
+    else if !text[piece.start..piece.end].trim().is_empty() { out.push(piece) }
+}
+
+// Marks the longest common run of the given pieces in both lists.
+priv fn keep_common(old: str,after: str,a: Vec<Span>,b: Vec<Span>,head: u64,mut keep_a: Vec<bool>,mut keep_b: Vec<bool>) {
+    let n = keep_a.len()
+    let m = keep_b.len()
+    let best: Vec<u64> = []
+    for _ in 0..(n+1)*(m+1) { best.push(0) }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            let x = a[head+i]
+            let y = b[head+j]
+            best[i*(m+1)+j] = if old[x.start..x.end] == after[y.start..y.end] { best[(i+1)*(m+1)+j+1]+1 }
+                else if best[(i+1)*(m+1)+j] > best[i*(m+1)+j+1] { best[(i+1)*(m+1)+j] } else { best[i*(m+1)+j+1] }
+        }
+    }
+    let j = 0u64
+    i = 0
+    while i < n && j < m {
+        let x = a[head+i]
+        let y = b[head+j]
+        if old[x.start..x.end] == after[y.start..y.end] { keep_a[i] = true; keep_b[j] = true; i += 1; j += 1 }
+        else if best[(i+1)*(m+1)+j] >= best[i*(m+1)+j+1] { i += 1 } else { j += 1 }
+    }
+}
+
+// The parts of a line that differ from the line it replaced. Both lists are
+// empty when the two have too little in common for the comparison to help.
+pub fn changed_words(old: str,after: str) -> (Vec<Span>,Vec<Span>) {
+    let none: Vec<Span> = []
+    if old == after || old.len() > 1000 || after.len() > 1000 { return (none.clone(),none) }
+    let a = pieces(old)
+    let b = pieces(after)
+    let head = 0u64
+    while head < a.len() && head < b.len() && old[a[head].start..a[head].end] == after[b[head].start..b[head].end] { head += 1 }
+    let tail = 0u64
+    while head+tail < a.len() && head+tail < b.len() {
+        let x = a[a.len()-1-tail]
+        let y = b[b.len()-1-tail]
+        if old[x.start..x.end] != after[y.start..y.end] { break }
+        tail += 1
+    }
+    let n = a.len()-head-tail
+    let m = b.len()-head-tail
+    let keep_a: Vec<bool> = []
+    let keep_b: Vec<bool> = []
+    for _ in 0..n { keep_a.push(false) }
+    for _ in 0..m { keep_b.push(false) }
+    // Longest common run of pieces between the shared ends.
+    if n > 0 && m > 0 && n*m <= 3600 { keep_common(old,after,a,b,head,mut keep_a,mut keep_b) }
+    let left: Vec<Span> = []
+    let right: Vec<Span> = []
+    let differs = 0u64
+    for i in 0..n { if !keep_a[i] { mark(mut left,old,a[head+i]) } }
+    for i in 0..m { if !keep_b[i] { mark(mut right,after,b[head+i]) } }
+    for part in left { differs += part.end-part.start }
+    for part in right { differs += part.end-part.start }
+    let total = old.trim().len()+after.trim().len()
+    if differs*10 > total*7 { return (none.clone(),none) }
+    (left,right)
+}

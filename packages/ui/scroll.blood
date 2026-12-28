@@ -1,0 +1,39 @@
+namespace paint
+
+// Track geometry is kept with the frame that received the pointer event.
+pub struct Track {
+    owner: str = ""
+    y: u64 = 0
+    height: u64 = 0
+    thumb: u64 = 0
+    top: u64 = 0
+    first: u64 = 0
+    end: u64 = 0
+}
+
+// All scrollable surfaces use the same proportions and end positions.
+pub fn thumb(h: u64,total: u64,first: u64) -> (u64,u64) {
+    if total <= h || h < 2 { return (0,0) }
+    let size = min(h-1,max(if h > 4 { 2 } else { 1 },h*h/total))
+    (min(first,total-h)*(h-size)/(total-h),size)
+}
+
+pub fn scrollbar(mut s: Scene, owner: str, x: u64, y: u64, h: u64, total: u64, first: u64, bg: Ink) {
+    if total <= h || h < 2 || x >= s.cols { return }
+    let (offset,size) = thumb(h,total,first)
+    let top = y+offset
+    let hot = s.dragging == owner || s.hover.action == .Scroll(owner.clone())
+    let index = s.tracks.len()
+    s.tracks.push(Track { owner: owner.clone(), y, height: h, thumb: size, top, first, end: total-h })
+    s.hit(x,y,2,.Scroll(owner.clone()),index,h)
+    for i in 0..size {
+        s.put(x,top+i,1,if hot { "█" } else { "▌" },if hot { .Accent } else { .Edge },bg)
+    }
+}
+
+pub fn Track.position(t: Track,y: u64,grab: u64) -> u64 {
+    let travel = t.height-t.thumb
+    if travel == 0 { return 0 }
+    let row = min(travel,sub(y,t.y+grab))
+    (row*t.end+travel/2)/travel
+}

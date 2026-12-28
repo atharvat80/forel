@@ -1,0 +1,229 @@
+namespace forel
+
+// Pets use the picture gallery. A worker decodes sheets off the UI thread.
+
+priv fn track_of(v: std.json.Value,name: str,limit: u64) -> desk.Track {
+    let out = desk.Track {}
+    let spec = (v.get("animations") ?? std.json.Value.from_u64(0)).get(name) ?? std.json.Value.from_u64(0)
+    let list = spec.get("frames") ?? std.json.Value.from_u64(0)
+    if list.is_array() && list.len() > 0 {
+        let fps = (spec.get("fps") ?? std.json.Value.from_u64(8)).as_f64() ?? 8.0
+        if !(fps > 0.0 && fps <= 60.0) { fps = 8.0 }
+        let each = paint.max(16,(1000.0/fps).to_u64())
+        for i in 0..paint.min(list.len(),256) {
+            let at = (list.at(i) ?? std.json.Value.from_u64(9999)).as_u64() ?? 9999
+            if at < limit { out.frames.push(at); out.ms.push(each) }
+        }
+        out.loops = (spec.get("loop") ?? std.json.Value.from_u64(0)).as_bool() ?? true
+        if !out.frames.is_empty() { return out }
+    }
+    desk.sheet_track(name,limit)
+}
+
+priv fn text_of(v: std.json.Value,key: str) -> str {
+    let raw = (v.get(key) ?? std.json.Value.from_u64(0)).as_str() ?? ""
+    terminal.sanitize(raw).trim()
+}
+
+priv fn read_pet(dir: str,id: str,file: str) -> Option<desk.CustomPet> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded("$dir/$file",262_144) ?? { return .None }
+    let v = std.json.Value.parse_bytes(bytes.view_of()) ?? { return .None }
+    let pet = desk.CustomPet { id:id.clone(),name:text_of(v,"displayName"),about:text_of(v,"description") }
+    if pet.name.is_empty() { pet.name = id.clone() }
+    let sheet = text_of(v,"spritesheetPath")
+    if sheet.is_empty() { sheet = "spritesheet.webp" }
+    // A manifest may only name files inside its own folder.
+    if sheet.starts_with("/") || sheet.contains("\\") { return .None }
+    for part in sheet.split("/") { if part == ".." { return .None } }
+    pet.sheet = "$dir/$sheet"
+    let frame = v.get("frame") ?? std.json.Value.from_u64(0)
+    if frame.is_object() {
+        pet.w = (frame.get("width") ?? std.json.Value.from_u64(0)).as_u64() ?? 0
+        pet.h = (frame.get("height") ?? std.json.Value.from_u64(0)).as_u64() ?? 0
+        pet.columns = (frame.get("columns") ?? std.json.Value.from_u64(0)).as_u64() ?? 0
+        pet.rows = (frame.get("rows") ?? std.json.Value.from_u64(0)).as_u64() ?? 0
+    }
+    let sane = pet.w > 0 && pet.h > 0 && pet.w <= 1536 && pet.h <= 1872 && pet.columns > 0 && pet.rows > 0 && pet.columns <= 256 && pet.rows <= 256
+    if !sane || pet.w*pet.columns != 1536 || pet.h*pet.rows != 1872 || pet.columns*pet.rows > 256 {
+        pet.issue = "Its frames must fill a 1536×1872 sheet"
+        return .Some(pet)
+    }
+    let n = pet.columns*pet.rows
+    let idle = track_of(v,"idle",n)
+    let still = desk.Track { frames:[idle.frames[0]],ms:[1000] }
+    pet.tracks = [idle,track_of(v,"running",n),track_of(v,"waiting",n),
+        track_of(v,"jumping",n),track_of(v,"failed",n),still,track_of(v,"waving",n)]
+    .Some(pet)
+}
+
+priv fn codex_home() -> str needs { std.sys.Env } {
+    let path = std.os.env("CODEX_HOME") ?? ""
+    if !path.is_empty() { return path }
+    let home = std.os.env("HOME") ?? ""
+    if home.is_empty() { "" } else { "$home/.codex" }
+}
+
+// Pets from the Codex home folder, by folder name. Older ones are avatars.
+priv fn find_pets() -> Vec<desk.CustomPet> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let out: Vec<desk.CustomPet> = []
+    let home = codex_home()
+    for (folder,file) in [("pets","pet.json"),("avatars","avatar.json")] {
+        if home.is_empty() { break }
+        for name in pet_names("$home/$folder") {
+            if out.len() >= 100 { break }
+            let known = for pet in out { if pet.id == name { break true } } else { false }
+            if known { continue }
+            if read_pet("$home/$folder/$name",name,file) is .Some(pet) { out.push(pet) }
+        }
+    }
+    out
+}
+priv fn pet_names(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for item in std.sys.Fs.list(folder) ?? { return names } {
+        let odd = item.name.starts_with(".") || item.name.len() > 64 || item.name.contains("=") || item.name != terminal.sanitize(item.name)
+        if !odd { names.push(item.name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+@derive(std.Json)
+priv struct Sprite { at: u64, png: str, preview: str }
+@derive(std.Json)
+priv struct Sheet { sprites: Vec<Sprite> = [], issue: str = "" }
+
+priv const PREVIEW_COLS: u64 = 24
+priv const PREVIEW_LINES: u64 = 20
+
+priv fn sprite_at(source: image.Image,at: u64,columns: u64,w: u64,h: u64) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity(w*h*4)
+    for y in 0..h {
+        let from = ((at/columns*h+y)*source.w.to_u64()+at%columns*w)*4
+        for i in from..from+w*4 { pixels.push(source.pixels[i]) }
+    }
+    image.Image { w:w.to_u32(),h:h.to_u32(),pixels }
+}
+
+priv fn cut_sheet(path: str,columns: u64,rows: u64,w: u64,h: u64,list: str) -> Sheet needs { std.sys.Fs } {
+    let bad = "Cannot read its sprite sheet"
+    let bytes = std.sys.Fs.read_regular_bounded(path,FILE_LIMIT) ?? { return Sheet { issue:"Its sprite sheet is missing" } }
+    let source = image.decode(bytes.view_of(),image.Caps.default()) ?? { return Sheet { issue:bad } }
+    if source.w.to_u64() != w*columns || source.h.to_u64() != h*rows { return Sheet { issue:"Its sprite sheet must be 1536×1872" } }
+    let out = Sheet {}
+    for part in list.split(",") {
+        let at = std.num.parse_u64(part) ?? { continue }
+        if at >= columns*rows { continue }
+        let frame = sprite_at(source,at,columns,w,h)
+        let png = image.png_encode(frame) ?? { return Sheet { issue:bad } }
+        let pw = paint.min(PREVIEW_COLS,paint.max(1,w*PREVIEW_LINES/h))
+        let shrunk = image.resample(frame,pw.to_u32(),PREVIEW_LINES.to_u32(),.Lanczos) ?? { return Sheet { issue:bad } }
+        let boxed: Vec<u8> = []
+        let left = (PREVIEW_COLS-pw)/2
+        for y in 0..PREVIEW_LINES {
+            for x in 0..PREVIEW_COLS {
+                for c in 0..4 { boxed.push(if x < left || x >= left+pw { 0 } else { shrunk.pixels[(y*pw+x-left)*4+c] }) }
+            }
+        }
+        out.sprites.push(Sprite { at,png:std.enc.base64_str(png,.Standard),preview:std.enc.base64_str(boxed,.Standard) })
+    }
+    out
+}
+priv fn pet_worker(args: Vec<str>) -> u8 needs { std.sys.Fs, std.os.Libc } {
+    if args.len() != 7 { return 2 }
+    let n: Vec<u64> = []
+    for i in 2..6 { n.push(std.num.parse_u64(args[i]) ?? { return 2 }) }
+    if n[0] == 0 || n[1] == 0 || n[2] == 0 || n[3] == 0 { return 2 }
+    std.os.print(std.json.encode(cut_sheet(args[1],n[0],n[1],n[2],n[3],args[6]))) ?? { return 1 }
+    0
+}
+
+priv fn finish_pet(mut a: Album,raw: str) {
+    let i = std.num.parse_u64(a.key[4..]) ?? 0
+    a.key = ""
+    a.started = 0
+    if i >= a.pets.custom.len() { return }
+    let sheet = std.json.decode<Sheet>(raw) ?? Sheet { issue:"Cannot read its sprite sheet" }
+    if sheet.issue.is_empty() && sheet.sprites.is_empty() { sheet.issue = "Cannot read its sprite sheet" }
+    a.pets.serial += 1
+    if !sheet.issue.is_empty() { a.pets.custom[i].issue = sheet.issue.clone(); return }
+    let w = a.pets.custom[i].w
+    let h = a.pets.custom[i].h
+    for s in sheet.sprites {
+        let preview = preview_pixels(s.preview)
+        if preview.len() != PREVIEW_COLS*PREVIEW_LINES { preview.clear() }
+        a.gallery.add(paint.Picture { id:desk.custom_pet_id(i,s.at),w,h,png:s.png.clone(),pw:PREVIEW_COLS,ph:PREVIEW_LINES,preview })
+    }
+    a.pets.custom[i].ready = true
+}
+
+// Shares what this terminal can draw, and loads custom sprites on demand.
+priv fn pets(mut w: desk.Workspace,mut a: Album,mut painter: Job,color: bool,now: u64) -> bool needs { std.sys.Process, std.os.Libc } {
+    let drawn = color && !desk.plain(w)
+    if a.pets.color != drawn || a.pets.pixels != (drawn && a.gallery.pixels) {
+        a.pets.color = drawn
+        a.pets.pixels = drawn && a.gallery.pixels
+        a.pets.serial += 1
+    }
+    load_pets(w,mut a,mut painter,now)
+    if w.pets.serial == a.pets.serial { return false }
+    w.pets = a.pets.clone()
+    true
+}
+// Called again after each frame, which is where a pet gets its place.
+priv fn load_pets(w: desk.Workspace,mut a: Album,mut painter: Job,now: u64) needs { std.sys.Process, std.os.Libc } {
+    if a.started != 0 { return }
+    for i in desk.wanted_pets(w) {
+        let pet = a.pets.custom[i]
+        if pet.ready || !pet.issue.is_empty() { continue }
+        a.key = "pet:$i"
+        start_worker(mut a,mut painter,["--pet-worker",pet.sheet.clone(),"${pet.columns}","${pet.rows}","${pet.w}","${pet.h}",sprite_list(pet)],.None,now)
+        break
+    }
+    let name = desk.wanted_bundled(w)
+    if !name.is_empty() { request_bundled(mut a,mut painter,name,now) }
+}
+// Each sprite that a pet uses once, with commas between them.
+priv fn sprite_list(pet: desk.CustomPet) -> str {
+    let seen: Vec<u64> = []
+    let list = ""
+    for t in pet.tracks {
+        for at in t.frames {
+            if seen.contains(at) { continue }
+            seen.push(at)
+            list.push(if list.is_empty() { "$at" } else { ",$at" })
+        }
+    }
+    list
+}
+
+// Draws built-in frames the scene uses. The pixels match their cells exactly,
+// so the terminal never scales them.
+priv fn draw_pets(mut a: Album,s: paint.Scene) {
+    let names = critters.names()
+    for r in s.runs {
+        if r.tile.id < desk.PET_IDS || r.tile.line != 0 { continue }
+        let n = (r.tile.id-desk.PET_IDS).to_u64()
+        if n/4096 >= names.len() { continue }
+        let name = names[n/4096]
+        let w = r.tile.cols*a.gallery.cell_w
+        let h = r.tile.rows*a.gallery.cell_h
+        if w == 0 || h == 0 || w*h > 4_194_304 { continue }
+        let known = a.gallery.find(r.tile.id)
+        if known is .Some(i) { if a.gallery.pictures[i].w == w && a.gallery.pictures[i].h == h { continue } }
+        let next = paint.Picture { id:r.tile.id,w,h }
+        if a.gallery.pixels {
+            let frame = image.Image { w:w.to_u32(),h:h.to_u32(),pixels:bundled_pixels(a,name,n%128,w,h) }
+            let png = image.png_encode(frame) ?? { continue }
+            next.png = std.enc.base64_str(png,.Standard)
+        } else {
+            next.pw = r.tile.cols
+            next.ph = 2*r.tile.rows
+            next.preview = argb_pixels(bundled_pixels(a,name,n%128,next.pw,next.ph))
+        }
+        match known {
+            .Some(i) => { a.gallery.pictures[i] = move next }
+            .None => a.gallery.add(move next)
+        }
+    }
+}

@@ -1,0 +1,168 @@
+namespace desk
+
+priv fn clear_prompt(mut w: Workspace) {
+    w.prompt.clear()
+    w.a.mentioned.clear()
+    w.removed_skills.clear()
+    w.inline_menu = .None
+}
+
+// Ctrl-C empties the composer as one edit, so Ctrl-Z brings all of it back.
+priv fn set_aside(mut w: Workspace) {
+    w.prompt.set_aside(mut w.a.attachments)
+    reconcile_skills(mut w)
+    w.inline_menu = .None
+    w.a.hint = "Draft cleared    ${with_key(key_for(w,"composer.undo"),"Restore")}"
+}
+
+priv fn skill_boundary(text: str,i: u64) -> bool {
+    let c = text.byte(i)
+    c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == ',' || c == '.' ||
+        c == ':' || c == '!' || c == '?' || c == '(' || c == ')' || c == '[' || c == ']'
+}
+
+// Where a message names a skill or an app with $, or a plugin with @.
+priv fn skill_position(text: str,label: str,sign: str = "$$") -> Option<u64> {
+    let token = "$sign$label"
+    let from = 0u64
+    while from < text.len() {
+        let at = std.bytes.find_byte(text,from,text.len(),sign.byte(0))
+        if at == text.len() { break }
+        let end = at+token.len()
+        if (at == 0 || skill_boundary(text,at-1)) && text[at..].starts_with(token) &&
+            (end == text.len() || skill_boundary(text,end)) { return .Some(at) }
+        from = at+1
+    }
+    .None
+}
+
+// Structured skills are selected explicitly. A typed or pasted $name never
+// resolves to an arbitrary path. Only editor undo/redo can revive a selection.
+// Undo and redo of a clear also return and remove its images.
+priv fn reconcile_skills(mut w: Workspace) {
+    w.prompt.settle(mut w.a.attachments)
+    if w.a.side.phase == .Forking || w.a.side.phase == .Injecting || w.side_launch { return }
+    let replay = w.prompt.replayed
+    w.prompt.replayed = false
+    if w.prompt.buffer.rev() == 0 { w.removed_skills.clear(); w.swapped.clear() }
+    if replay {
+        let now = w.prompt.text()
+        let i = w.swapped.len()
+        while i > 0 { i -= 1; if w.swapped[i].0 == now { w.a.mentioned = w.swapped[i].1.clone(); return } }
+    }
+    if w.a.mentioned.is_empty() && (!replay || w.removed_skills.is_empty()) { return }
+    let text = w.prompt.text()
+    let i = w.a.mentioned.len()
+    while i > 0 {
+        i -= 1
+        if skill_position(text,w.a.mentioned[i].label,session.mention_sign(w.a.mentioned[i])) is .Some(_) { continue }
+        let removed = w.a.mentioned.remove(i) ?? { continue }
+        if w.prompt.buffer.rev() > 0 { w.removed_skills.push(move removed) }
+    }
+    if !replay { return }
+    i = w.removed_skills.len()
+    while i > 0 {
+        i -= 1
+        if skill_position(text,w.removed_skills[i].label,session.mention_sign(w.removed_skills[i])) is .None { continue }
+        let restored = w.removed_skills.remove(i) ?? { continue }
+        w.a.mentioned.push(move restored)
+    }
+}
+
+priv fn insert_skill(mut w: Workspace,item: session.Choice,at: u64,end: u64) {
+    let space = if at > 0 && !skill_boundary(w.prompt.text(),at-1) { " " } else { "" }
+    let sign = session.mention_sign(item)
+    if !w.prompt.replace_range(at,end,"$space$sign${item.label}${space_after(w,end)}") { return }
+    // Same-named skills can come from different paths. Keep a single explicit choice.
+    let i = w.removed_skills.len()
+    while i > 0 {
+        i -= 1
+        if w.removed_skills[i].label == item.label && session.mention_sign(w.removed_skills[i]) == sign { let _ = w.removed_skills.remove(i) ?? { continue } }
+    }
+    for selected in mut w.a.mentioned {
+        if selected.label == item.label && session.mention_sign(selected) == sign { selected = item.clone(); return }
+    }
+    w.a.mentioned.push(item.clone())
+    reconcile_skills(mut w)
+}
+
+priv fn attachments(mut w: Workspace) {
+    reconcile_skills(mut w)
+    let list: Vec<session.Choice> = [
+        session.Choice { label:"Mention file",description:"",value:"mention" },
+        session.Choice { label:"Attach image",description:"",value:"attach" }
+    ]
+    for i in 0..w.a.attachments.len() {
+        let path = w.a.attachments[i]
+        let slash = if path.contains("/") { (path.rfind("/") ?? 0)+1 } else { 0u64 }
+        list.push(session.Choice { label:"${paint.CLEAR} ${path[slash..]}",description:path.clone(),value:"image/$i" })
+    }
+    for i in 0..w.a.mentioned.len() {
+        let skill = w.a.mentioned[i]
+        list.push(session.Choice { label:"${paint.CLEAR} ${session.mention_sign(skill)}${skill.label}",description:skill.value.clone(),value:"skill/$i" })
+    }
+    open(mut w,ATTACHMENTS_MENU,move list)
+}
+
+priv fn attachment_action(mut w: Workspace,item: session.Choice) {
+    if item.value == "mention" { execute(mut w,"mention"); return }
+    if item.value == "attach" {
+        open(mut w,ATTACH_MENU,[])
+        return
+    }
+    let i = std.num.parse_u64(item.value[6..].clone()) ?? { return }
+    if item.value.starts_with("image/") {
+        if i < w.a.attachments.len() && w.a.attachments[i] == item.description {
+            let _ = w.a.attachments.remove(i) ?? { return }
+        }
+    } else if i < w.a.mentioned.len() && w.a.mentioned[i].value == item.description {
+        let label = w.a.mentioned[i].label.clone()
+        let sign = session.mention_sign(w.a.mentioned[i])
+        let text = w.prompt.text()
+        // Repeated mentions share one structured identity. Make removing the
+        // chip one undoable edit, even if the token occurs more than once.
+        let spans: Vec<(u64,u64)> = []
+        let from = 0u64
+        while skill_position(text[from..].clone(),label,sign) is .Some(next) {
+            spans.push((from+next,from+next+1+label.len()))
+            from += next+1+label.len()
+        }
+        w.prompt.cut(spans)
+        reconcile_skills(mut w)
+    }
+}
+
+// Dialogs that ask for one line of text instead of showing a list.
+priv fn asks_text(menu: str) -> bool { menu == ATTACH_MENU || menu == RENAME_MENU || menu == SAVE_AS || menu == EDITOR_MENU }
+priv fn use_suggestion(mut w: Workspace) {
+    if w.a.naming.suggestion.is_empty() { return }
+    w.query.set_text(w.a.naming.suggestion.clone())
+    w.a.hint = ""
+}
+priv fn text_dialog(mut s: paint.Scene,w: Workspace) {
+    let width = paint.min(s.cols-4,74)
+    let x = (s.cols-width)/2
+    let h = 7+paint.spacing(w.prefs.value(.Density),s.rows)
+    let y = (s.rows-h)/2
+    modal(mut s,width,h,w.menu,true,animated(w))
+    query_box(mut s,w,x,y+2,width)
+    if !w.a.hint.is_empty() { s.put(x+2,y+3,width-4,w.a.hint,.Gold,.Panel) }
+    else if w.menu == RENAME_MENU {
+        let name = w.a.naming.suggestion.clone()
+        if engine.suggesting(w.a) { s.put(x+4,y+3,width-6,"Thinking of a name…",.Muted,.Panel) }
+        else if !name.is_empty() && name != w.query.text() { s.button(x+4,y+3,ui.tokens.fit("Tab  $name",width-6,.Right),.UseName,.Accent,.Panel) }
+    }
+    else if w.menu == EDITOR_MENU { s.put(x+4,y+3,width-6,EDITOR_TIP,.Muted,.Panel) }
+    s.button(x+2,y+h-2,if w.menu == ATTACH_MENU { " ↵ Attach " } else if w.menu == SAVE_AS || w.menu == EDITOR_MENU { " ↵ Save " } else { " ↵ Rename " },.AskText,.Bright,.Panel)
+    s.button(x+14,y+h-2," Esc ${if nested(w) { "Back" } else { "Cancel" }} ",.Dismiss,.Muted,.Panel)
+}
+
+// The terminal host validates filesystem access before the next input event,
+// including when a pasted command and its follow-up arrive in the same batch.
+pub fn image_result(mut w: Workspace,path: str,issue: str) {
+    if !issue.is_empty() { w.a.hint = issue.clone(); return }
+    if w.menu == ATTACH_MENU { dismiss(mut w) }
+    else { clear_prompt(mut w) }
+    if !w.a.attachments.contains(path) { w.a.attachments.push(path.clone()) }
+    w.a.hint = "Attached $path"
+}

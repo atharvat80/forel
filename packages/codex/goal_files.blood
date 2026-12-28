@@ -1,0 +1,133 @@
+namespace engine
+
+// Codex takes 4,000 characters for a goal. A longer one, and its pictures, go
+// into files beside the ones stock Codex keeps, and the goal names those. All
+// of that is in place before anything happens to the goal there is.
+const GOAL_LIMIT: u64 = 4000
+const GOAL_BEFORE: str = "Read the Codex goal objective file at "
+const GOAL_AFTER: str = " before continuing."
+const GOAL_FILE: str = "/goal-objective.md"
+
+// Stock Codex opens only files in a folder that is named like this.
+priv fn goal_folder(a: session.App) -> str {
+    let mix = 0xcbf29ce484222325u64
+    let seed = "${a.thread_id}/${a.client}/${a.sequence}"
+    for i in 0..seed.len() { mix = (mix ^ seed.byte(i).to_u64()).wrapping_mul(0x100000001b3) }
+    let id = std.Uuid.v7_from(a.now_ms & 0xffffffffffff,mix >> 52,mix & std.uuid.LOW_BITS)
+    "${a.codex_home}/attachments/${id.text()}"
+}
+priv fn goal_reference(path: str) -> str { "$GOAL_BEFORE$path$GOAL_AFTER" }
+
+// The file that a goal stands for, if it is one of those.
+priv fn goal_path(a: session.App,objective: str) -> str {
+    let root = "${a.codex_home}/attachments/"
+    if a.codex_home.is_empty() || !objective.starts_with("$GOAL_BEFORE$root") || !objective.ends_with("$GOAL_FILE$GOAL_AFTER") { return "" }
+    let path = objective[GOAL_BEFORE.len()..objective.len()-GOAL_AFTER.len()].clone()
+    let end = path.len()-GOAL_FILE.len()
+    if end < root.len() || !is_uuid(path[root.len()..end]) { return "" }
+    path
+}
+
+priv fn picture_kind(path: str) -> str {
+    let name = path.split("/")[path.split("/").len()-1].clone()
+    let parts = name.split(".")
+    if parts.len() < 2 { return "png" }
+    let out = ""
+    let last = parts[parts.len()-1]
+    for i in 0..last.len() { if out.len() < 8 && std.text.is_ascii_alnum(last.byte(i)) { out.push(last[i..i+1]) } }
+    if out.is_empty() { "png" } else { out }
+}
+
+// True while files are being written, or when they cannot be. `next` goes on
+// from there.
+priv fn goal_waits(mut a: session.App,next: str) -> bool {
+    if a.goal.files.ready { return false }
+    if characters(a.goal.next) <= GOAL_LIMIT && a.goal.images.is_empty() { return false }
+    if a.codex_home.is_empty() {
+        refuse_goal(mut a,"Codex did not say where a long goal can be kept")
+        return true
+    }
+    let dir = goal_folder(a)
+    let files = session.GoalFiles { dir:dir.clone(),next:next.clone() }
+    let text = a.goal.next.clone()
+    if !a.goal.images.is_empty() {
+        text.push("\n\nReferenced image files:")
+        for i in 0..a.goal.images.len() {
+            let to = "$dir/image-${i+1}.${picture_kind(a.goal.images[i])}"
+            text.push("\n- [Image #${i+1}]: $to")
+            files.steps.push(("fs/copy","{\"sourcePath\":${std.json.encode(a.goal.images[i])},\"destinationPath\":${std.json.encode(to)}}"))
+        }
+    }
+    if characters(text) > GOAL_LIMIT {
+        let path = "$dir$GOAL_FILE"
+        let data = std.enc.base64_str(text,.Standard)
+        files.steps.push(("fs/writeFile","{\"path\":${std.json.encode(path)},\"dataBase64\":\"$data\"}"))
+        text = goal_reference(path)
+    }
+    files.objective = move text
+    a.goal.files = move files
+    a.hint = "Saving the goal…"
+    request(mut a,"fs/createDirectory","{\"path\":${std.json.encode(dir)},\"recursive\":true}","goal/files")
+    true
+}
+
+priv fn goal_file_reply(mut a: session.App,context: str,result: std.json.Value,err: std.json.Value) {
+    let failed = !err.is_null() || !result.is_object()
+    if context == "goal/remove" { return }
+    if context.starts_with("goal/read/") { goal_read(mut a,context[10..].clone(),result,failed); return }
+    if a.goal.next.is_empty() || a.goal.files.dir.is_empty() { return }
+    if failed {
+        let why = field(err,"message")
+        refuse_goal(mut a,"Goal not set. Its files could not be saved${if why.is_empty() { "" } else { ": $why" }}")
+        return
+    }
+    if !a.goal.files.steps.is_empty() {
+        let (method,params) = a.goal.files.steps.remove(0) ?? { return }
+        request(mut a,method,params,"goal/files")
+        return
+    }
+    a.goal.files.ready = true
+    a.hint = ""
+    let next = a.goal.files.next.clone()
+    let objective = a.goal.next.clone()
+    if next == "replace" { replace_goal(mut a,objective) }
+    else if next == "edit" { send_edit(mut a) }
+    else { start_goal(mut a) }
+}
+
+// What Codex is told, which is not always what was written.
+priv fn goal_wire(a: session.App,objective: str) -> str {
+    if a.goal.files.ready { a.goal.files.objective.clone() } else { objective.clone() }
+}
+
+priv fn refuse_goal(mut a: session.App,why: str) {
+    goal_refused(mut a,"new")
+    a.hint = why.clone()
+    session.notice(mut a,why)
+}
+
+// Nothing refers to the files of a goal that was not set.
+priv fn drop_goal_files(mut a: session.App) {
+    let files = std.mem.replace(mut a.goal.files,session.GoalFiles {})
+    if !files.dir.is_empty() { request(mut a,"fs/remove","{\"path\":${std.json.encode(files.dir)}}","goal/remove") }
+}
+
+// To change a goal that is kept in a file, you get its text and not its name.
+priv fn draft_goal(mut a: session.App,objective: str) {
+    let path = goal_path(a,objective)
+    if path.is_empty() { a.goal.draft = "/goal $objective"; a.goal.edit = true; return }
+    a.hint = "Opening the goal…"
+    request(mut a,"fs/readFile","{\"path\":${std.json.encode(path)}}","goal/read/$objective")
+}
+priv fn goal_read(mut a: session.App,objective: str,result: std.json.Value,failed: bool) {
+    a.hint = ""
+    let data = field(result,"dataBase64")
+    let text = if failed { "" } else { goal_text(data) }
+    if text.trim().is_empty() { session.notice(mut a,"Could not read the file that holds this goal, so this is only its name.") }
+    a.goal.draft = if text.trim().is_empty() { "/goal $objective" } else { "/goal $text" }
+    a.goal.edit = true
+}
+priv fn goal_text(data: str) -> str {
+    let raw = std.enc.base64_decode_vec(data,.Standard) ?? { return "" }
+    std.text.from_utf8_slice(raw.view_of()) ?? { return "" }
+}

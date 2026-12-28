@@ -1,0 +1,284 @@
+namespace desk
+
+// Reading, copying and searching the conversation.
+priv fn reply_bench(text: str,cols: u64 = 104,rows: u64 = 40) -> Bench {
+    let b = idle_bench(cols,rows)
+    b.w.a.entries.push(session.Entry { role:.Assistant,text:text.clone(),turn:"u" })
+    b.w.a.version += 1
+    let _ = b.draw()
+    b
+}
+priv fn work_bench(e: session.Entry,cols: u64 = 104) -> Bench {
+    let b = idle_bench(cols)
+    b.w.a.activity = .Detailed
+    b.w.a.entries.push(e.clone())
+    b.w.a.version += 1
+    let _ = b.draw()
+    b
+}
+priv fn line_of(b: Bench,text: str) -> u64 {
+    for i in 0..b.w.history.rows.len() { if paint.row_text(b.w.history.rows[i]).contains(text) { return i } }
+    assert text == ""
+    0
+}
+priv fn copy_lines(mut b: Bench,first: u64,last: u64) -> str {
+    b.w.select.start_row = first
+    b.w.select.end_row = last
+    b.w.select.start_col = 0
+    b.w.select.end_col = 500
+    b.w.select.selection = true
+    copy(mut b.w)
+    b.w.copying().clone()
+}
+
+test "copied code keeps its own indentation and copied paragraphs stay apart" {
+    let long = "x = \"${paint.repeat("abcdefgh ",20)}\""
+    let b = reply_bench("One para\n\nTwo **para**\n\n```python\ndef f():\n    return 1\n$long\n```")
+    let first = line_of(b,"def f")
+    let last = b.w.history.rows.len()-1
+    while b.w.history.rows[last].spacer || paint.row_text(b.w.history.rows[last]).is_empty() { last -= 1 }
+    assert copy_lines(mut b,first,last) == "def f():\n    return 1\n$long"
+    let top = line_of(b,"One para")
+    assert copy_lines(mut b,top,last) == "One para\n\nTwo para\n\ndef f():\n    return 1\n$long"
+    assert has(b.draw(),"python")
+}
+
+test "a wide table gives short columns only what they need" {
+    let b = reply_bench("| Id | State | Notes |\n|---|---|---|\n| 1 | ok | ${paint.repeat("many words here ",9)} |\n| 2 | bad | Short |")
+    let rows = 0u64
+    let first = line_of(b,"many words")
+    for i in first..line_of(b,"Short") { if paint.row_text(b.w.history.rows[i]).contains("words") || paint.row_text(b.w.history.rows[i]).contains("many") { rows += 1 } }
+    assert rows <= 2
+}
+
+test "copying a table leaves out its lines" {
+    let b = reply_bench("Above\n\n| Name | Notes |\n|---|---:|\n| a | ${paint.repeat("many words here ",9)} |\n| b | short |\n\nBelow")
+    let first = line_of(b,"Above")
+    let last = line_of(b,"Below")
+    let text = copy_lines(mut b,first,last)
+    assert text.starts_with("Above\n\nName") && text.contains("Notes\na ") && text.ends_with("short\n\nBelow")
+    assert !text.contains("─") && !text.contains("╌")
+    // Both lines are on screen, and Find doesn't see them.
+    let lines = 0u64
+    for r in b.w.history.rows { if paint.row_text(r).contains("─") || paint.row_text(r).contains("╌") { lines += 1; assert r.spacer } }
+    assert lines == 2
+    b.tap(terminal.KEY_F1+2)
+    b.write("─")
+    assert b.w.find.hits.is_empty()
+    // Without columns, a wrapped value is one line again.
+    let slim = reply_bench("| Name | Owner | Notes |\n|---|---|---|\n| a | someone | ${paint.repeat("many words here ",9)} |\n| b | | short |",36)
+    let from = line_of(slim,"Name: a")
+    let to = line_of(slim,"Notes: short")
+    assert copy_lines(mut slim,from,to) == "Name: a\nOwner: someone\nNotes: ${paint.repeat("many words here ",9).trim()}\nName: b\nOwner:\nNotes: short"
+}
+
+test "a table in a plan sits on the card and its lines count toward the preview" {
+    let b = idle_bench()
+    let table = "| Step | Risk |\n|---|---|"
+    for i in 0..20 { table.push("\n| Part $i | low |") }
+    b.w.a.entries.push(session.Entry { role:.Plan,key:"plan/1",status:.Completed,text:move table,turn:"u" })
+    b.w.a.version += 1
+    let s = b.draw()
+    let first = line_of(b,"Step")
+    let rule = b.w.history.rows[first+1].clone()
+    assert paint.row_text(rule).contains("─") && rule.surface == .Panel && rule.mark == "▌"
+    // Twelve rows with the header and its line, so ten parts.
+    assert has(s,"Part 9") && !has(s,"Part 10") && has(s,"Read full plan")
+}
+
+test "every arrow of a diagram keeps its head and wide labels are drawn" {
+    let flag = diagrams.render("flowchart LR\n D[[Sub]] --> E>Flag]")
+    assert std.text.join(flag,"\n").contains("▶")
+    let two = diagrams.render("flowchart TD\n A[Line one<br/>Line two] --> B[y]")
+    assert !two[0].contains("Line") && std.text.join(two,"\n").contains("Line one") && std.text.join(two,"\n").contains("Line two")
+    let wide = diagrams.render("flowchart TD\n A[日本語] --> B[x]")
+    assert std.text.join(wide,"\n").contains("日本語") && std.text.join(wide,"\n").contains("▼")
+    let round = std.text.join(diagrams.render("graph TD\n A[Start] --> B[Go]\n B --> A"),"\n")
+    assert round.contains("▼") && round.contains("▲")
+}
+
+test "a class diagram stays as source" {
+    assert diagrams.render("classDiagram\n class Animal {\n +String name\n }\n Animal <|-- Dog").is_empty()
+}
+
+test "an expanded command keeps its lines and output is cleaned up" {
+    let e = session.Entry { role:.Tool,kind:.CommandExecution,turn:"u",status:.Completed,title:"/bin/zsh -lc 'cd app\n# build it\nmake all'",
+        text:"\u{1b}[32mok\u{1b}[0m done\nDownloading 10%\rDownloading 60%\rDownloaded\nlast\r\n",fold:1 }
+    let b = work_bench(e)
+    let s = b.draw()
+    assert has(s,"# build it") && has(s,"make all") && has(s,"ok done") && has(s,"Downloaded") && !reads(s,"10%")
+}
+
+test "failed work shows whether it is open and an empty result says so" {
+    let e = session.Entry { role:.Tool,kind:.CommandExecution,turn:"u",status:.Failed,title:"false",text:"no" }
+    let b = work_bench(e)
+    b.w.a.entries[1].fold = -1
+    b.w.a.version += 1
+    let s = b.draw()
+    assert reads(s,"Ran false  failed") && reads(s,"▸") && !reads(s,paint.FAILED)
+    b.w.a.entries[1].fold = 1
+    b.w.a.version += 1
+    let open = b.draw()
+    assert reads(open,"Ran false  failed") && reads(open,"▾")
+    b.w.a.entries[1].text = ""
+    b.w.a.version += 1
+    assert has(b.draw(),"No output")
+}
+
+test "a stopped command is not a failure" {
+    let b = idle_bench()
+    b.w.a.entries.push(session.Entry { role:.Tool,kind:.CommandExecution,turn:"u",status:.Interrupted,title:"make" })
+    b.w.a.version += 1
+    let s = b.draw()
+    assert reads(s,"1 stopped") && !reads(s,"failed") && !reads(s,paint.FAILED)
+    b.w.a.busy = true
+    b.w.a.turn_id = "u"
+    engine.receive(mut b.w.a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\",\"status\":\"interrupted\"}}}")
+    assert b.w.a.info.interrupted && !b.w.a.info.failed
+}
+
+test "reopening Find selects the old text" {
+    let b = reply_bench("alpha beta alphabet")
+    b.tap(terminal.KEY_F1+2)
+    b.write("alpha")
+    b.tap(terminal.KEY_ESCAPE)
+    b.tap(terminal.KEY_F1+2)
+    assert b.w.find.query.text() == "alpha" && b.w.find.hits.len() == 2
+    b.write("beta")
+    assert b.w.find.query.text() == "beta"
+    b.tap(terminal.KEY_ESCAPE)
+    b.tap(terminal.KEY_F1+2)
+    b.paste("al")
+    assert b.w.find.query.text() == "al"
+}
+
+test "the current result stands out in the Terminal theme" {
+    let b = reply_bench("alpha beta alpha")
+    b.w.prefs.set(.Theme,"Terminal")
+    b.tap(terminal.KEY_F1+2)
+    b.write("alpha")
+    let current = 0u64
+    let others = 0u64
+    for r in b.draw().runs {
+        if r.text != "alpha" || r.y > 30 { continue }
+        if r.fg == .Base { current += 1 }
+        if r.decoration == .Underline && r.bg == .Base { others += 1 }
+    }
+    assert current == 1 && others == 1
+}
+
+test "Find says when the text is only in folded output" {
+    let b = idle_bench()
+    b.w.a.entries.push(session.Entry { role:.Tool,kind:.CommandExecution,turn:"u",status:.Completed,title:"make",text:"a needle" })
+    b.w.a.version += 1
+    b.tap(terminal.KEY_F1+2)
+    b.write("needle")
+    assert reads(b.draw(),"Only in folded output")
+    b.tap(terminal.KEY_ESCAPE)
+    b.tap(terminal.KEY_F1+2)
+    b.write("nothing")
+    assert reads(b.draw(),"No matches")
+}
+
+test "a blocked address reads as plain text" {
+    let b = reply_bench("See [dead](javascript:x) and [live](https://example.com)")
+    let plain = false
+    for r in b.draw().runs {
+        if r.text == "dead" { plain = r.fg == .Text && r.decoration == .Plain }
+        if r.text == "live" { assert r.decoration == .Underline }
+        if r.text.contains("dead") && r.text != "dead" { plain = r.fg == .Text }
+    }
+    assert plain
+}
+
+test "/copy offers the last reply whole or one of its parts, as stock Codex does" {
+    let text = "Run this:\n\n```sh\nmake test\n```\n\n> Keep\n> both lines\n\n```\nplain\n```"
+    let b = reply_bench(text)
+    copy(mut b.w)
+    assert b.w.menu == COPY_MENU && b.w.items.len() == 4
+    assert b.w.items[0].label == "Whole response" && b.w.items[0].value == text && b.w.items[0].description == "Run this:"
+    assert b.w.items[1].label == "sh code" && b.w.items[1].value == "make test\n"
+    assert b.w.items[2].label == "Blockquote" && b.w.items[2].value == "Keep\nboth lines"
+    assert b.w.items[3].label == "Code block" && b.w.items[3].description == "plain"
+    b.tap(terminal.KEY_DOWN)
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.copying() == "make test\n" && b.w.menu.is_empty()
+    // Nothing to choose between, so it is copied at once.
+    let plain = reply_bench("Only **words** here")
+    copy(mut plain.w)
+    assert plain.w.menu.is_empty() && plain.w.copying() == "Only **words** here"
+}
+
+test "a quote keeps its bar on every line" {
+    let b = reply_bench("> ${paint.repeat("outer words ",20)}\n>\n> > inner\n>\n> outer again\n\nMine")
+    let s = b.draw()
+    let from = line_of(b,"outer words")
+    let to = line_of(b,"outer again")
+    for i in from..to+1 { assert b.w.history.rows[i].quote > 0 }
+    assert b.w.history.rows[line_of(b,"inner")].quote == 2 && b.w.history.rows[line_of(b,"Mine")].quote == 0
+    let bars = 0u64
+    for r in s.runs { if r.text == "│" { bars += 1 } }
+    assert bars == to-from+2
+    assert copy_lines(mut b,to,to) == "outer again"
+}
+
+test "a press on a tool line can start a selection" {
+    let b = work_bench(session.Entry { role:.Tool,kind:.CommandExecution,turn:"u",status:.Completed,title:"make test",text:"fine",fold:-1 })
+    let s = b.draw()
+    let hit = hit_of(s,.Fold)
+    let x = b.w.chat_left+2+b.w.history.rows[line_of(b,"make test")].indent
+    mouse(mut b.w,s,terminal.MOUSE_PRESS,0,x+4,hit.y)
+    mouse(mut b.w,s,terminal.MOUSE_DRAG,0,x+12,hit.y)
+    mouse(mut b.w,s,terminal.MOUSE_RELEASE,0,x+12,hit.y)
+    assert b.w.copying() == "make test" && b.w.a.entries[1].fold == -1
+    let again = b.draw()
+    mouse(mut b.w,again,terminal.MOUSE_PRESS,0,x+4,hit.y)
+    mouse(mut b.w,again,terminal.MOUSE_RELEASE,0,x+4,hit.y)
+    assert b.w.a.entries[1].fold == 1
+}
+
+test "viewers go back with Esc and close with q" {
+    let b = reply_bench("```\ncode here\n```\n\n```mermaid\nflowchart LR\n A --> B\n```")
+    let text = b.w.a.entries[1].text.clone()
+    view_source(mut b.w,text)
+    b.tap('b')
+    assert b.w.menu == COPY_CODE_MENU
+    b.tap(terminal.KEY_ESCAPE)
+    assert b.w.menu == VIEW_SOURCE_MENU && b.w.source_text == text
+    b.tap('q')
+    assert b.w.menu.is_empty()
+    b.tap('x',CTRL)
+    b.tap('m')
+    assert b.w.diagrams.expanded > 0
+    b.tap('q')
+    assert b.w.diagrams.expanded == 0
+}
+
+test "struck text is struck and lists keep what is in them" {
+    let b = reply_bench("Some ~~old~~ text\n\n- item\n\n  ```\n  nested\n  ```\n\n  more\n- # Title\n- last")
+    let s = b.draw()
+    let struck = false
+    for r in s.runs { if r.text == "old" { struck = r.decoration == .Strike && !r.bold } }
+    assert struck
+    let base = b.w.history.rows[line_of(b,"item")]
+    let nested = b.w.history.rows[line_of(b,"nested")]
+    assert nested.indent >= base.indent+4
+    assert b.w.history.rows[line_of(b,"more")].indent == base.indent+2
+    assert paint.row_text(b.w.history.rows[line_of(b,"Title")]).starts_with("${paint.BULLET} Title")
+}
+
+test "a resize that shows the end follows it again" {
+    let b = reply_bench("${paint.repeat("- item\n",40)}",104,30)
+    scroll(mut b.w,true,3)
+    let _ = b.draw()
+    assert !b.w.a.following
+    b.rows = 70
+    assert !reads(b.draw(),"Ctrl-O Latest") && b.w.a.following
+    // Scrolling up in a window that stays the same is left alone.
+    b.rows = 30
+    let _ = b.draw()
+    scroll(mut b.w,true,3)
+    let _ = b.draw()
+    let _ = b.draw()
+    assert !b.w.a.following
+}

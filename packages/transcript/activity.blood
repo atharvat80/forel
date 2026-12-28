@@ -1,0 +1,359 @@
+namespace transcript
+
+// The user asked for this output, so more of it stays visible.
+priv const SHELL_PREVIEW: u64 = 12
+priv const EDIT_PREVIEW: u64 = 12
+
+// Work sits one step in from replies and prompts.
+priv const WORK: u64 = 2*paint.GUTTER
+
+priv struct Tally {
+    thought: u64 = 0
+    reads: Vec<str> = []
+    lists: Vec<str> = []
+    searches: Vec<str> = []
+    commands: u64 = 0
+    webs: u64 = 0
+    calls: u64 = 0
+    failed: u64 = 0
+    stopped: u64 = 0
+    running: u64 = 0
+}
+
+priv fn note(mut names: Vec<str>,name: str) { if !names.contains(name) { names.push(name.clone()) } }
+
+priv fn Tally.add(mut t: Tally,e: session.Entry) {
+    if e.role == .Reasoning {
+        if e.ended > e.started && e.started > 0 { t.thought += e.ended-e.started }
+        return
+    }
+    if e.role != .Tool { return }
+    if session.failed(e) { t.failed += 1 } else if session.stopped(e) { t.stopped += 1 }
+    if e.running { t.running += 1 }
+    if !e.actions.is_empty() {
+        for action in e.actions {
+            match action.kind {
+                "read" => note(mut t.reads,action.text)
+                "list" => note(mut t.lists,action.text)
+                _ => note(mut t.searches,action.text)
+            }
+        }
+    } else if e.kind == .WebSearch { t.webs += 1 }
+    else if e.kind == .CommandExecution || e.kind == .None { t.commands += 1 }
+    else { t.calls += 1 }
+}
+
+priv fn plural(n: u64,one: str,many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+priv fn explored(t: Tally) -> str {
+    let parts: Vec<str> = []
+    if !t.reads.is_empty() { parts.push(plural(t.reads.len(),"file","files")) }
+    if !t.lists.is_empty() { parts.push(plural(t.lists.len(),"folder","folders")) }
+    if !t.searches.is_empty() { parts.push(plural(t.searches.len(),"search","searches")) }
+    std.text.join(parts,", ")
+}
+
+// Only the verbs have a color, so a long line of work stays quiet.
+priv fn sentence(mut r: paint.Row,t: Tally) {
+    let parts: Vec<(str,str,paint.Ink)> = []
+    let time = session.elapsed(t.thought)
+    if !time.is_empty() { parts.push(("thought"," for $time",.Muted)) }
+    let seen = explored(t)
+    if !seen.is_empty() { parts.push(("explored"," $seen",.Reads)) }
+    if t.commands > 0 { parts.push(("ran"," ${plural(t.commands,"command","commands")}",.Runs)) }
+    if t.webs > 0 { parts.push(("searched",if t.webs == 1 { " the web" } else { " the web ${t.webs} times" },.Reads)) }
+    if t.calls > 0 { parts.push(("called"," ${plural(t.calls,"tool","tools")}",.Muted)) }
+    if parts.is_empty() { r.add("Thought",.Muted) }
+    for i in 0..parts.len() {
+        let (verb,rest,ink) = parts[i]
+        if i == 0 { r.add("${std.text.upper(verb[0..1])}${verb[1..]}",ink) }
+        else { r.add(", ",.Muted); r.add(verb,ink) }
+        r.add(rest,.Muted)
+    }
+}
+
+// One line for a run of work. `end` is one past its last entry.
+priv fn group(mut rows: Vec<paint.Row>,entries: Vec<session.Entry>,i: u64,end: u64,w: u64,opened: bool,compact: bool) {
+    let t = Tally {}
+    for j in i..end { t.add(entries[j]) }
+    let r = paint.Row { action:.Summary,index:i,indent:WORK }
+    status_mark(mut r,t.running > 0,t.failed > 0,opened)
+    if compact { sentence(mut r,t) }
+    else {
+        r.add(if t.running > 0 { "Exploring " } else { "Explored " },.Reads)
+        r.add(explored(t),.Muted)
+    }
+    if t.running > 0 && compact { r.add("  ${t.running} running",.Accent) }
+    if t.failed > 0 { r.add("  ${t.failed} failed",.Error) }
+    if t.stopped > 0 { r.add("  ${t.stopped} stopped",.Muted) }
+    if t.running > 0 { r.add(" ${paint.disclosure(opened)}",.Muted) }
+    rows.push(move r)
+    if compact || opened { return }
+    let mark = paint.LEAF
+    for (verb,names) in [("Read",t.reads.clone()),("List",t.lists.clone()),("Search",t.searches.clone())] {
+        if names.is_empty() { continue }
+        let line = paint.Row { indent:WORK+paint.GUTTER,mark:mark.clone() }
+        line.add("$verb ",.Reads)
+        line.add(ui.tokens.fit(std.text.join(names,", ").replace("\n"," "),paint.sub(w,line.indent+verb.len()+1),.Right),.Muted)
+        rows.push(move line)
+        mark = ""
+    }
+}
+
+// Finished work opens from the gutter whether or not it failed. The words of
+// the row say that it did, and the mark takes their color.
+priv fn status_mark(mut r: paint.Row,running: bool,failed: bool,opened: bool) {
+    r.mark = if running { paint.RUNNING } else { paint.disclosure(opened) }
+    r.mark_ink = if running { .Accent } else if failed { .Error } else { .Muted }
+}
+
+priv fn duration(e: session.Entry) -> str {
+    if e.started == 0 || e.ended <= e.started { return "" }
+    let ms = e.ended-e.started
+    if ms >= 1000 && ms < 10000 { "${ms/1000}.${ms%1000/100}s" } else { session.elapsed(ms) }
+}
+
+// Kinds of work with a verb of their own.
+priv fn special_wording(e: session.Entry) -> Option<(str,str)> {
+    match e.kind {
+        .WebSearch => {
+            let query = if e.title.starts_with("Search  ") { e.title[8..].clone() } else { e.title.clone() }
+            .Some((if e.running { "Searching" } else { "Searched" },query))
+        }
+        .ImageView => .Some((if e.running { "Viewing" } else { "Viewed" },if e.images.is_empty() { "image" } else { file_name(e.images[0]) }))
+        .ImageGeneration => .Some((if e.running { "Generating" } else if session.failed(e) { "Couldn’t generate" } else { "Generated" },"image"))
+        .CollabAgentToolCall => .Some(("Agents",if e.summary.is_empty() { e.title.clone() } else { e.summary.clone() }))
+        _ => .None
+    }
+}
+priv fn wording(e: session.Entry) -> (str,str) {
+    if special_wording(e) is .Some(words) { return words }
+    let stopped = e.status == .Interrupted || e.status == .Cancelled
+    let command = e.kind == .CommandExecution || e.kind == .None
+    let verb = if e.status == .Declined { "Declined" } else if stopped { "Stopped" }
+        else if command { if e.running { "Running" } else { "Ran" } } else if e.running { "Calling" } else { "Called" }
+    if e.shell { return (if e.running { "Running" } else if stopped { "Stopped" } else { "You ran" },if e.original.is_empty() { session.command_text(e.title) } else { e.original.clone() }) }
+    if session.explores(e) {
+        let names: Vec<str> = []
+        for action in e.actions { names.push(action.text.clone()) }
+        let kind = match e.actions[0].kind { "read" => "Read", "list" => "List", _ => "Search" }
+        return (kind,std.text.join(names,", "))
+    }
+    (verb,if command { session.command_text(e.title) } else { e.title.clone() })
+}
+
+// Tells the kinds of work apart. What became of a call is left to its mark, so
+// a verb that names an outcome, such as Stopped, has no color.
+priv fn verb_ink(e: session.Entry,verb: str) -> paint.Ink {
+    if session.explores(e) || e.kind == .WebSearch { .Reads } else if verb == "Ran" || verb == "Running" { .Runs } else { .Muted }
+}
+
+// Walk back from the end so long output costs no more than short output.
+priv fn tail_start(text: str,lines: u64) -> u64 {
+    let at = text.len()
+    for _ in 0..lines {
+        let next = text[0..at].rfind("\n") ?? { return 0 }
+        at = next
+    }
+    at+1
+}
+// Colors and cursor moves mean nothing here, and of a progress line that
+// rewrote itself only the last state is left.
+priv fn plain_output(text: str) -> str {
+    if !text.contains("\u{1b}") && !text.contains("\r") { return text.clone() }
+    let bytes = std.bytes.Bytes.new()
+    let pending = ansi.Pending.None
+    ansi.strip_into(text,mut pending,.All,mut bytes)
+    let clean = (bytes.to_str_range(0,bytes.len()) ?? "").replace("\r\n","\n")
+    if !clean.contains("\r") { return clean }
+    let lines: Vec<str> = []
+    for line in clean.split("\n") {
+        let shown = ""
+        for part in line.split("\r") { if !part.trim().is_empty() { shown = part.clone() } }
+        lines.push(move shown)
+    }
+    std.text.join(lines,"\n")
+}
+// Everything when open, else the last lines.
+priv fn output(mut rows: Vec<paint.Row>,text: str,w: u64,indent: u64,opened: bool) {
+    if text.trim().is_empty() { return }
+    let body = plain_output(text).trim_end().clone()
+    let first = rows.len()
+    let room = paint.sub(w,indent)
+    let from = if opened { 0u64 } else { tail_start(body,SHELL_PREVIEW) }
+    let shown = body[from..].clone()
+    for line in shown.split("\n") {
+        if !opened { rows.push(paint.linked_line(line.replace("\t","    "),room,.Muted)); continue }
+        let r = paint.line(line,.Muted)
+        paint.autolink(mut r)
+        styled(mut rows,r,room)
+    }
+    for j in first..rows.len() { rows[j].indent = indent }
+    if rows.len() > first { rows[first].mark = if from > 0 { "…" } else { paint.LEAF } }
+}
+
+priv fn file_change(mut rows: Vec<paint.Row>,move r: paint.Row,e: session.Entry,w: u64,opened: bool,project: str) {
+    let verb = if e.status == .Declined { "Declined edit to" } else if session.failed(e) { "Couldn’t edit" } else if e.running { "Editing" } else { "" }
+    let files = if opened { parse_patch(e.text) } else { edit_headers(e) }
+    shorten(mut files,project)
+    if opened { edits(mut rows,move r,files,verb,w,0) } else { edit_header(mut r,files,verb); rows.push(move r) }
+}
+priv fn tool(mut rows: Vec<paint.Row>,e: session.Entry,index: u64,w: u64,collapsed: bool,indent: u64,project: str) {
+    let opened = session.opened(e.fold,collapsed)
+    let r = paint.Row { action:.Fold,index,indent }
+    status_mark(mut r,e.running,session.failed(e),opened)
+    if e.kind == .FileChange { file_change(mut rows,move r,e,w,opened,project); return }
+    if w >= 52 { r.trailing = duration(e) }
+    let (verb,subject) = wording(e)
+    // Your own command stays as prominent as your messages.
+    r.add("$verb ",if e.shell { .Bright } else { verb_ink(e,verb) },e.shell)
+    let reserve = if r.trailing.is_empty() { 0u64 } else { paint.width(r.trailing)+2 }
+    // The running mark takes the place of the disclosure, so that moves behind.
+    let busy = e.running
+    // A verb such as Ran does not say how it ended.
+    let failed = !busy && session.failed(e) && !verb.starts_with("Couldn")
+    let room = paint.sub(w,indent+paint.width(verb)+1+reserve+if busy { 2 } else if failed { 8 } else { 0 })
+    let flat = subject.replace("\n"," ")
+    r.add(paint.clip(flat,room),if e.shell { .Text } else { .Muted })
+    if busy { r.add(" ${paint.disclosure(opened)}",.Muted) }
+    if failed { r.add("  failed",.Error) }
+    rows.push(move r)
+    let begin = rows.len()
+    let command = e.kind == .CommandExecution || e.kind == .None
+    let full = if command { session.command_source(e.title) } else { e.title.clone() }
+    if opened && (session.explores(e) || paint.width(flat) > room || subject.contains("\n") || full.contains("\n")) {
+        let start = rows.len()
+        paint.block(mut rows,full,paint.sub(w,indent+paint.GUTTER),.Text)
+        for j in start..rows.len() { rows[j].indent = indent+paint.GUTTER }
+    }
+    // Folded work is one line. Only the output of your own command stays.
+    if opened || e.shell { output(mut rows,e.text,w,indent+paint.GUTTER,opened) }
+    if e.fold == 1 && rows.len() == begin && e.images.is_empty() {
+        let none = paint.Row { indent:indent+paint.GUTTER,label:true }
+        none.add(if e.running { "No output yet" } else { "No output" },.Muted)
+        rows.push(move none)
+    }
+}
+
+priv fn thought(mut rows: Vec<paint.Row>,e: session.Entry,index: u64,w: u64,indent: u64,mut book: Diagrams) {
+    let opened = session.opened(e.fold,true)
+    let r = paint.Row { action:.Fold,index,indent }
+    status_mark(mut r,e.running,false,opened)
+    let time = if e.started > 0 && e.ended > e.started { session.elapsed(e.ended-e.started) } else { "" }
+    r.add(if e.running { "Thinking" } else if time.is_empty() { "Thought" } else { "Thought for $time" },.Muted)
+    let title = session.heading(e.text)
+    if !title.is_empty() { r.add(ui.tokens.fit("  $title",paint.sub(w,indent+paint.width(paint.row_text(r))),.Right),.Muted,false,.Italic) }
+    rows.push(move r)
+    if !opened { return }
+    let first = rows.len()
+    document(mut rows,e.text,paint.sub(w,indent),1,mut book,0,"thought/$index")
+    for j in first..rows.len() {
+        rows[j].indent += indent
+        // Quiet throughout, without the surface of inline code.
+        for part in mut rows[j].parts { if part.fg != .Edge { part.fg = .Muted }; part.on = .Base }
+    }
+}
+
+priv fn rank_ink(rank: u64) -> paint.Ink {
+    match rank { 0 => .Gold, 1 => .Accent, 2 => .Error, _ => .Muted }
+}
+
+// One agent's place in the tree, with the branches drawn before its name.
+pub struct Member { agent: u64, id: str, branch: str }
+
+priv fn grow(mut out: Vec<Member>,a: session.App,ids: Vec<str>,lead: str) {
+    for j in 0..ids.len() {
+        let known = for m in out { if m.id == ids[j] { break true } } else { false }
+        if known { continue }
+        let last = j+1 == ids.len()
+        out.push(Member { agent:session.agent_index(a,ids[j]),id:ids[j].clone(),branch:"$lead${if last { "└ " } else { "├ " }}" })
+        let below: Vec<str> = []
+        for row in a.info.agents { if row.parent == ids[j] { below.push(row.id.clone()) } }
+        grow(mut out,a,below,"$lead${if last { "  " } else { "│ " }}")
+    }
+}
+// The agents one message started, each followed by those it started itself.
+pub fn members(a: session.App,ids: Vec<str>) -> Vec<Member> {
+    let top: Vec<str> = []
+    for id in ids {
+        let i = session.agent_index(a,id)
+        if i < a.info.agents.len() && ids.contains(a.info.agents[i].parent) { continue }
+        top.push(id.clone())
+    }
+    let out: Vec<Member> = []
+    grow(mut out,a,top,"")
+    out
+}
+
+priv fn team_head(a: session.App,e: session.Entry,count: u64,n: session.AgentCount) -> paint.Row {
+    // Main works here only in the turn that started these agents. What it does
+    // and for how long is in the line above the composer.
+    let live = a.busy && !e.turn.is_empty() && e.turn == a.turn_id
+    let head = paint.Row { action:.ShowAgents,indent:paint.GUTTER }
+    status_mark(mut head,live || n.working > 0,n.failed > 0 && n.working == 0,false)
+    if head.mark == paint.disclosure(false) { head.mark = if n.failed > 0 && n.working == 0 { paint.FAILED } else { paint.IDLE } }
+    if n.waiting > 0 { head.mark = paint.ATTENTION; head.mark_ink = .Gold }
+    head.add(if a.side.serial > 0 { "Side ${a.side.serial}" } else { "Main" },.Bright,true)
+    head.add("  ${plural(count,"agent","agents")}",.Muted)
+    // One agent already says so on its own line.
+    if count > 1 { head.add("  ${session.agent_counts(n)}",if n.waiting > 0 { .Gold } else { .Muted }) }
+    head
+}
+// `widest` and `roles` are the columns that all names and roles share.
+priv fn team_row(a: session.App,m: Member,w: u64,widest: u64,roles: u64) -> paint.Row {
+    // The first branch stands in the gutter, deeper ones before the name.
+    let first = paint.GUTTER
+    let r = paint.Row { indent:2*paint.GUTTER,mark:"" }
+    let cut = std.text.next_grapheme(m.branch,0)
+    if m.branch[0..cut] != " " { r.mark = m.branch[0..cut].clone() }
+    let deep = m.branch[cut+first-1..].clone()
+    if !deep.is_empty() { r.add(deep,.Muted) }
+    if m.agent >= a.info.agents.len() { r.add("${paint.PENDING} Starting",.Muted); return r }
+    let row = a.info.agents[m.agent]
+    let rank = session.agent_rank(a,row)
+    r.action = .ShowAgent
+    r.index = m.agent
+    r.add("${session.agent_mark(a,row)} ",rank_ink(rank),true)
+    let room = paint.sub(widest,paint.width(deep))
+    let name = ui.tokens.fit(session.agent_label(row),room,.Right)
+    r.add("$name${paint.repeat(" ",room+2-paint.width(name))}",.Text,true)
+    if roles > 0 {
+        let about = session.agent_about(row)
+        let role = if about == session.agent_label(row) { "" } else { ui.tokens.fit(about,roles,.Right) }
+        r.add("$role${paint.repeat(" ",roles+2-paint.width(role))}",.Muted)
+    }
+    let time = session.agent_time(a,row)
+    if w >= 52 { r.trailing = move time }
+    if w >= 72 && row.tokens is .Some(used) {
+        let label = session.abbreviated(used)
+        r.trailing.push("${paint.repeat(" ",paint.max(2,paint.sub(8,paint.width(label))))}$label")
+    }
+    // Says that the row opens, without having to point at it.
+    if w >= 44 { r.trailing.push(if r.trailing.is_empty() { "Open" } else { "   Open" }) }
+    // The painter keeps two columns between the parts and one after them.
+    let used = r.indent+paint.width(paint.row_text(r))+if r.trailing.is_empty() { 0u64 } else { paint.width(r.trailing)+3 }
+    r.add(ui.tokens.fit(session.agent_line(a,row),paint.sub(w,used),.Right),if rank == 0 { .Gold } else if rank == 1 { .Text } else { .Muted })
+    r
+}
+// Main first, then one row per agent, so a live update can replace them in
+// place without moving the conversation.
+priv fn team(a: session.App,e: session.Entry,w: u64) -> Vec<paint.Row> {
+    let rows: Vec<paint.Row> = []
+    let list = members(a,e.agents)
+    let n = session.AgentCount {}
+    let widest = 5u64
+    let roles = 0u64
+    for m in list {
+        let i = m.agent
+        if i >= a.info.agents.len() { n.working += 1; continue }
+        let row = a.info.agents[i]
+        widest = paint.max(widest,paint.min(16,paint.width(session.agent_label(row)))+paint.width(m.branch)-2)
+        let about = session.agent_about(row)
+        if about != session.agent_label(row) { roles = paint.max(roles,paint.min(12,paint.width(about))) }
+        match session.agent_rank(a,row) { 0 => { n.waiting += 1 }, 1 => { n.working += 1 }, 2 => { n.failed += 1 }, _ => { n.done += 1 } }
+    }
+    rows.push(team_head(a,e,list.len(),n))
+    if w < 72 { roles = 0 }
+    for m in list { rows.push(team_row(a,m,w,widest,roles)) }
+    rows
+}

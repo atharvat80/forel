@@ -1,0 +1,60 @@
+namespace engine
+
+// Hooks are programs that Codex runs at certain moments. One that is new, or
+// has changed, does not run before you trust it as it is now.
+
+priv fn read_hooks(mut a: session.App,data: std.json.Value) {
+    a.hooks.clear()
+    for i in 0..data.len() {
+        let list = (data.at(i) ?? .Null).get("hooks") ?? .Null
+        for j in 0..list.len() {
+            let one = list.at(j) ?? .Null
+            let event = field(one,"eventName")
+            let enabled = one.get("enabled") ?? .Null
+            let hook = session.Hook { key:field(one,"key"),hash:field(one,"currentHash"),trust:field(one,"trustStatus"),enabled:enabled.as_bool() ?? false,
+                event:if event.is_empty() { "Hook" } else { "${std.text.upper(event[0..1])}${event[1..]}" } }
+            hook.runs = match field(one,"handlerType") {
+                "command" => field(one,"command")
+                "mcpTool" => "MCP tool ${field(one,"tool")} of ${field(one,"server")}"
+                "prompt" => "A prompt"
+                "agent" => "An agent"
+                _ => "Unknown"
+            }
+            let from = field(one,"pluginId")
+            hook.source = if from.is_empty() { field(one,"sourcePath") } else { "Plugin $from   ${field(one,"sourcePath")}" }
+            hook.matcher = field(one,"matcher")
+            a.hooks.push(move hook)
+        }
+    }
+    let waiting = 0u64
+    for hook in a.hooks { if session.needs_review(hook) { waiting += 1 } }
+    if waiting > 1 { a.options.push(session.Choice { label:"Review all $waiting new hooks",description:"They do not run until you trust them",value:"all" }) }
+    for i in 0..a.hooks.len() {
+        let hook = a.hooks[i]
+        a.options.push(session.Choice { label:hook.event.clone(),description:"${session.hook_state(hook)}   ${hook.runs.replace("\n"," ")}",value:"$i" })
+    }
+}
+
+pub fn trust_hooks(mut a: session.App,hooks: Vec<session.Hook>) {
+    let parts: Vec<str> = []
+    // The version that was on screen. If the hook has changed since, it stays off.
+    for hook in hooks { parts.push("${std.json.encode(hook.key)}:{\"trusted_hash\":${std.json.encode(hook.hash)}}") }
+    save_hooks(mut a,parts,if hooks.len() == 1 { "${hooks[0].event} hook trusted" } else { "${hooks.len()} hooks trusted" })
+}
+pub fn switch_hook(mut a: session.App,hook: session.Hook) {
+    save_hooks(mut a,["${std.json.encode(hook.key)}:{\"enabled\":${!hook.enabled}}"],"${hook.event} hook turned ${if hook.enabled { "off" } else { "on" }}")
+}
+priv fn save_hooks(mut a: session.App,parts: Vec<str>,done: str) {
+    ask(mut a,"config/batchWrite","{\"edits\":[{\"keyPath\":\"hooks.state\",\"value\":{${std.text.join(parts,",")}},\"mergeStrategy\":\"upsert\"}],\"reloadUserConfig\":true}","hooks/$done")
+    a.hint = "Saving…"
+}
+priv fn hooks_reply(mut a: session.App,context: str,err: std.json.Value) {
+    if !err.is_null() {
+        a.hint = "The hook was not changed"
+        session.notice(mut a,"${a.hint}. ${field(err,"message")}")
+        return
+    }
+    a.hint = context[6..].clone()
+    a.hooks_changed = true
+    if !a.config_version.is_empty() { load_summary(mut a) }
+}

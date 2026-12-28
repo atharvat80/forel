@@ -1,0 +1,19 @@
+  relay                    Fix reconnect handling                                                                   Inspector
+  fix/reconnect            › The activity list sometimes duplicates a command when I wake my Mac. Can you rep…
+  Open               1     ▸ Steps  2 of 4 done  Preserve the event cursor                                          Context            10% ▌
+  ◐ Fix reconnect han…                                                                                              ██▏███████████████████ ▌
+  + New thread               ▸ Thought for 8s  Tracing the retry path                                               12.4k/128k   Details › ▌
+  ⌕ Search sessions          ▸ Edited src/client.ts  +2  −1                                                         Thread total     14.7k ▌
+                             ▸ Ran 1 command  1 failed                                                                                     ▌
+  Recent                                                                                                            Agents               3 ▌
+    Offline replay         ◐ Main  3 agents  1 working, 1 failed, 1 done                                       ▌    ○ Main                 ▌
+                             › ● Atlas  Explorer  Inspecting the event cursor              Stop  Message  Open ▌    ● Atlas  Explorer  42s ▌
+                             ├ ✓ Nova   Tester    All three regression tests passed.     1m 04s   22.4k   Open ▌    ✗ Vega  Worker     38s ▌
+                             └ ✗ Vega   Worker    The websocket suite needs a free port.    38s     31k   Open      ✓ Nova  Tester  1m 04s ▌
+                                                                                                                                           ▌
+                             The retry path reopened the stream at event 40 after the view had already rendered     ▸ Permissions
+                             41. I moved the cursor outside the retry loop and added a guard before publish.
+                                                                                                                    ▸ Session
+                                                 ↑↓ Select   ↵ Open   i Stop   m Message   c Copy ID   Esc Back
+                           › Ask Codex or type / for commands                                                       ▸ Steps  ━━━━━━━━  2/4
+  Settings   Shortcuts     Code   ▷ Replay   gpt-5.4 high                      Shift-Tab mode   Ctrl-P commands

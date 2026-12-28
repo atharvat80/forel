@@ -1,0 +1,6 @@
+/// Names and moods of the terminal pets. No terminal or files.
+Package {
+    name: "critters"
+    caps: []
+    deps: []
+}

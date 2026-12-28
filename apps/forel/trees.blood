@@ -1,0 +1,89 @@
+namespace forel
+
+// Git can take minutes to write a large checkout, so a child does it. Unlike a
+// read, it is never stopped halfway: that would leave a broken worktree.
+priv struct Plot { job: str = "", client: u64 = 0, thread: str = "", bytes: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn tree_worker(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    if args.len() < 5 { return 2 }
+    let reply = match args[1] {
+        // Codex trusts a folder it may write to, and a worktree shares the decision of its source.
+        "create" => if engine.untrusted(args[4],platform.folder(args[2]).keys) { platform.TreeReply { issue:"You marked this folder as untrusted" } } else { platform.create_tree(args[2],args[3]) }
+        "list" => platform.list_trees(args[2],args[3])
+        "remove" => platform.remove_tree(args[2],args[3],args[4],args[5..].to_vec())
+        _ => return 2
+    }
+    std.os.print(std.json.encode(reply)) ?? { return 1 }
+    0
+}
+
+priv fn tree_result(mut w: desk.Workspace,front: bool,job: str,reply: platform.TreeReply) {
+    let list: Vec<session.Tree> = []
+    for tree in reply.trees { list.push(session.Tree { root:tree.root.clone(),cwd:tree.cwd.clone(),owner:tree.owner.clone() }) }
+    desk.tree_done(mut w,front,job,desk.TreeAnswer { issue:reply.issue.clone(),root:reply.root.clone(),cwd:reply.cwd.clone(),record:reply.record.clone(),list })
+}
+// What the child is told, or nothing without a job. The other conversations
+// come last, because a folder that one of them works in is not deleted.
+priv fn tree_args(a: session.App,mains: Vec<desk.Workspace>) -> Vec<str> needs { std.sys.Env } {
+    if a.trees.job.is_empty() { return [] }
+    let pool = if a.trees.pool.is_empty() { "${codex_home()}/worktrees" } else { a.trees.pool.clone() }
+    let args: Vec<str> = ["--worktree-worker",a.trees.job.clone(),a.project.clone(),pool,if a.trees.job == "create" { a.trees.projects.clone() } else { a.trees.root.clone() }]
+    for other in mains { if other.a.client != a.client { args.push(other.a.project.clone()) } }
+    args
+}
+// Picks the conversation with a job for the child. Codex can answer after a
+// switch, so the one that asked may be behind.
+priv fn next_tree(w: desk.Workspace,sides: desk.Sides,mut plot: Plot) -> Vec<str> needs { std.sys.Env } {
+    let args = tree_args(w.a,sides.mains)
+    if !args.is_empty() {
+        plot = Plot { job:w.a.trees.job.clone(),client:w.a.client,thread:w.a.thread_id.clone() }
+        return args
+    }
+    for other in sides.mains {
+        args = tree_args(other.a,sides.mains)
+        if args.is_empty() { continue }
+        args.push(w.a.project.clone())
+        plot = Plot { job:other.a.trees.job.clone(),client:other.a.client,thread:other.a.thread_id.clone() }
+        break
+    }
+    args
+}
+priv fn trees(mut w: desk.Workspace,mut sides: desk.Sides,mut child: Option<std.sys.IoChild>,mut plot: Plot) -> bool
+    needs { std.sys.Process, std.sys.Env, std.os.Libc } {
+    if plot.job.is_empty() {
+        let args = next_tree(w,sides,mut plot)
+        if args.is_empty() { return false }
+        if !start_child(mut child,worker(args),false) { settle_tree(mut w,mut sides,mut plot,platform.TreeReply { issue:"Could not start the Git helper" }) }
+        return true
+    }
+    match take_child(move child) {
+        .Some(c) => {
+            let open = true
+            let n: u64 = try { c.read_stdout_within(mut plot.bytes,0)? } catch {
+                e => { if !(e.kind is std.sys.IoKind.TimedOut) { open = false }; 1u64 }
+            }
+            if n > 0 && open { child = .Some(move c); return false }
+            child = .None
+            let _ = std.sys.IoChild.wait(move c) ?? .Unknown
+            let result = try std.json.decode<platform.TreeReply>(plot.bytes.to_str_range(0,plot.bytes.len()) ?? "")
+            settle_tree(mut w,mut sides,mut plot,if result is .Ok(reply) { reply.clone() } else { platform.TreeReply { issue:"The Git helper stopped early" } })
+        }
+        .None => { child = .None; plot = Plot {} }
+    }
+    true
+}
+// The answer goes to the conversation that asked, also when another is on screen.
+priv fn settle_tree(mut w: desk.Workspace,mut sides: desk.Sides,mut plot: Plot,reply: platform.TreeReply) {
+    let done = std.mem.replace(mut plot,Plot {})
+    if w.a.client == done.client && w.a.thread_id == done.thread { tree_result(mut w,true,done.job,reply); desk.enter_tree(mut w,mut sides); return }
+    for other in mut sides.mains {
+        if other.a.client == done.client && other.a.thread_id == done.thread { tree_result(mut other,false,done.job,reply); return }
+    }
+}
+// Let it finish on its own. An unused worktree shows up in /worktree.
+priv fn leave_trees(move helper: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match helper {
+        .Some(c) => match std.sys.IoChild.detach(move c) { .Ok(_) => (), .Err(std.sys.IoDetachError { child, .. }) => child.abort() }
+        .None => ()
+    }
+}

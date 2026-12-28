@@ -1,0 +1,230 @@
+namespace desk
+
+priv fn pick_answer(mut w: Workspace,index: u64) {
+    let pending = w.a.requests[0]
+    if pending.expired || w.skip_confirm { return }
+    let q = pending.questions[w.a.answers.len()]
+    if q.options is .Some(options) && index < options.len() {
+        let label = engine.choice_label(options[index])
+        w.answer.set_text(label)
+        w.a.answer = w.answer.text()
+        w.reveal_option = true
+    }
+}
+
+// Moves the choice. False while the text is an answer of the user's own.
+priv fn step_option(mut w: Workspace,q: session.Question,down: bool,selected: Option<u64>,count: u64) -> bool {
+    // Past either end is the row for an answer of your own.
+    if selected is .Some(i) && (if down { i+1 == count } else { i == 0 }) {
+        w.answer.clear()
+        w.a.answer = ""
+        return true
+    }
+    let text = w.answer.text()
+    if !text.is_empty() && selected is .None && !engine.invalid_choice(q,text) { return false }
+    let current = selected ?? count
+    let index = if current == count { if down { 0u64 } else { count-1 } }
+        else if down { paint.min(count-1,current+1) } else { paint.sub(current,1) }
+    pick_answer(mut w,index)
+    true
+}
+// A digit picks an option, or continues the number of one that it picked before.
+priv fn digit_option(mut w: Workspace,code: u32,selected: bool,count: u64) {
+    let n = (code-'1').to_u64()
+    if n < count { pick_answer(mut w,n); w.digit = code; return }
+    let before = if w.digit > 0 && selected { std.text.from_scalar(w.digit) } else { "" }
+    w.answer.set_text("$before${n+1}")
+    w.a.answer = w.answer.text()
+    w.digit = 0
+}
+priv fn question_navigation(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let code = k.code
+    if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+        let step = paint.max(1,paint.sub(w.question_height,1))
+        w.a.request_scroll = if code == terminal.KEY_PAGE_UP { paint.sub(w.a.request_scroll,step) }
+            else { paint.min(w.a.request_end,w.a.request_scroll+step) }
+        return true
+    }
+    if k.mods != 0 || w.a.requests[0].expired { return false }
+    let q = w.a.requests[0].questions[w.a.answers.len()]
+    let options = q.options ?? { return false }
+    let count = options.len()
+    if count == 0 { return false }
+    let text = w.answer.text()
+    let selected = engine.option_index(q,text)
+    if code == terminal.KEY_TAB && engine.takes_note(w.a,text) {
+        if k.kind == terminal.KEY_PRESS { note_answer(mut w) }
+        return true
+    }
+    // The keys belong to the note while there is one.
+    if engine.note_of(q,text) is .Some(_) { return false }
+    if code == terminal.KEY_UP || code == terminal.KEY_DOWN { return step_option(mut w,q,code == terminal.KEY_DOWN,selected,count) }
+    if count <= 9 && code >= '1' && code <= '9' && (text.is_empty() || selected is .Some(_) || engine.invalid_choice(q,text)) {
+        if k.kind == terminal.KEY_PRESS { digit_option(mut w,code,selected is .Some(_),count) }
+        return true
+    }
+    false
+}
+
+// Opens a note below the chosen option, or drops the one that is there.
+priv fn note_answer(mut w: Workspace) {
+    let q = w.a.requests[0].questions[w.a.answers.len()]
+    let text = w.answer.text()
+    let options = q.options ?? { return }
+    let i = engine.option_index(q,text) ?? { return }
+    let label = engine.choice_label(options[i])
+    w.answer.set_text(if engine.note_of(q,text) is .Some(_) { label } else { "$label${engine.NOTE} " })
+    w.a.answer = w.answer.text()
+    w.digit = 0
+    w.reveal_option = true
+}
+
+// Typing over a chosen option starts an answer of your own. A digit that
+// picked it belongs to that answer when more follows, as in "2 weeks".
+priv fn typed_over(mut w: Workspace,c: u32 = 0) -> bool {
+    let digit = w.digit
+    w.digit = 0
+    let q = w.a.requests[0].questions[w.a.answers.len()]
+    let text = w.answer.text()
+    let i = engine.option_index(q,text) ?? { return false }
+    let n: Option<u64> = try std.num.parse_u64(text.trim())
+    if n is .Some(_) || q.options is .None { return false }
+    if q.options is .Some(options) && engine.choice_label(options[i]) != text { return false }
+    let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c > 127
+    if digit > 0 && c >= ' ' && c != terminal.KEY_BACKSPACE && !letter { w.answer.set_text(std.text.from_scalar(digit)) } else { w.answer.clear() }
+    true
+}
+// Everything written so far, for a question that can no longer be answered.
+priv fn copy_answers(mut w: Workspace) {
+    let list = w.a.answers.clone()
+    if !w.answer.is_empty() { list.push(w.answer.text()) }
+    if list.is_empty() { w.a.hint = "Nothing to copy"; return }
+    w.ask(.Copy(std.text.join(list,"\n")))
+}
+
+// Puts the number of option `i` before its rows, from `at` on.
+priv fn number_option(mut rows: Vec<paint.Row>,at: u64,i: u64,pad: u64,active: bool) {
+    for j in at..rows.len() {
+        let line = paint.Row { action:.Answer,index:i,surface:if active { .Select } else { .Panel } }
+        if j == at {
+            line.add(if active { "${paint.FOCUS} " } else { "  " },.Accent,true)
+            line.add("${i+1}${paint.repeat(" ",pad-2-paint.width("${i+1}"))}",.Accent,true)
+        } else { line.add(paint.repeat(" ",pad)) }
+        for part in rows[j].parts { line.add(part.text,part.fg,active && part.fg == .Bright) }
+        rows[j] = move line
+    }
+}
+// One row per option when names and descriptions fit side by side.
+priv fn option_rows(mut rows: Vec<paint.Row>,options: Vec<session.Choice>,selected: Option<u64>,width: u64) -> (u64,u64) {
+    let pad = paint.width("${options.len()}")+4
+    let widest = 0u64
+    let described = 0u64
+    for item in options {
+        widest = paint.max(widest,paint.width(item.label))
+        described = paint.max(described,paint.width(item.description))
+    }
+    let beside = pad+widest+3+described <= width
+    let first = 0u64
+    let last = 0u64
+    for i in 0..options.len() {
+        let active = selected is .Some(current) && current == i
+        let at = rows.len()
+        let item = options[i]
+        if beside {
+            rows.push(paint.line(item.label,.Bright))
+            if !item.description.is_empty() { rows[at].add("${paint.repeat(" ",widest-paint.width(item.label)+3)}${item.description}",.Muted) }
+        } else {
+            paint.block(mut rows,item.label,width-pad,.Bright)
+            if !item.description.is_empty() { paint.block(mut rows,item.description,width-pad,.Muted) }
+        }
+        number_option(mut rows,at,i,pad,active)
+        if active { first = at; last = rows.len() }
+    }
+    (first,last)
+}
+
+priv fn question_status(w: Workspace,text: str) -> str {
+    let pending = w.a.requests[0]
+    let n = pending.questions.len()
+    let index = w.a.answers.len()
+    if w.skip_confirm { return if n == 1 { "Discard your answer?" } else { "Discard every answer?" } }
+    if pending.expired { return if !w.a.hint.is_empty() { w.a.hint.clone() } else { "Expired. It can no longer be sent." } }
+    let later = !pending.message_turn.is_empty()
+    if !w.a.busy && later { "Turn ended   Answer saved" }
+    else if later && (pending.message_turn != w.a.turn_id || w.a.stopping) { "Wait for idle" }
+    else if pending.blanks && index+1 == n && engine.missing_answers(w.a,text) > 0 { "Send with ${engine.missing_answers(w.a,text)} left blank?" }
+    else { engine.answer_issue(pending,index,text) }
+}
+priv fn question_offers(w: Workspace,text: str,width: u64) -> Vec<Offer> {
+    let pending = w.a.requests[0]
+    let n = pending.questions.len()
+    let index = w.a.answers.len()
+    let list: Vec<Offer> = []
+    if w.skip_confirm {
+        list.push(Offer { key:"↵",label:"Keep",action:.Keep,ink:.Green })
+        list.push(Offer { key:"y",label:if n == 1 { "Skip" } else { "Skip all $n" },action:.ConfirmSkip,ink:.Error })
+        return list
+    }
+    let back = Offer { key:"Ctrl-B",label:"Back",action:.Previous,ink:.Accent }
+    if pending.expired {
+        if !w.a.answers.is_empty() || !w.answer.is_empty() { list.push(Offer { key:"Ctrl-Y",label:"Copy answer",action:.CopyAnswer,ink:.Green }) }
+        list.push(Offer { key:"Esc",label:"Close",action:.Decline,ink:.Accent })
+        if index > 0 { list.push(move back) }
+        return list
+    }
+    if follow_up(w) {
+        list.push(Offer { key:"↵",label:"Later",action:.Decline,ink:.Accent })
+        list.push(Offer { key:"Ctrl-F",label:if width < 48 { "New turn" } else { "Start follow-up" },action:.FollowUp,ink:.Green })
+    } else {
+        let enabled = engine.can_answer(w.a,text)
+        list.push(Offer { key:"↵",label:if enabled && text.trim().is_empty() && !pending.blanks { "Leave blank" } else if index+1 < n { "Next" } else { "Send" },action:.Respond,ink:.Green,off:!enabled })
+        list.push(Offer { key:"Esc",label:if pending.deferred { "Later" } else if n == 1 { "Skip" } else { "Skip all $n" },action:.Decline,ink:.Accent })
+    }
+    if engine.takes_note(w.a,text) { list.push(Offer { key:"Tab",label:if engine.note_of(pending.questions[index],text) is .Some(_) { "Drop note" } else { "Add note" },action:.AnswerNote,ink:.Accent }) }
+    if index > 0 { list.push(move back) }
+    if pending.deferred { list.push(Offer { key:"Ctrl-S",label:"Skip all",action:.SkipQuestion,ink:.Accent }) }
+    list
+}
+
+priv fn question_view(w: Workspace,width: u64) -> RequestView {
+    let pending = w.a.requests[0]
+    let n = pending.questions.len()
+    let q = pending.questions[w.a.answers.len()]
+    let v = RequestView { question:true }
+    let text = w.answer.text()
+    let selected = engine.option_index(q,text)
+    paint.block(mut v.rows,q.question,width,.Bright)
+    for r in mut v.rows { for part in mut r.parts { part.bold = true } }
+    v.asked = v.rows.len()
+    v.title = q.header.clone() ?? ""
+    if v.title.is_empty() && n > 1 { v.title = "Question" }
+    let count = 0u64
+    if q.options is .Some(options) && !options.is_empty() {
+        count = options.len()
+        let (first,last) = option_rows(mut v.rows,options,selected,width)
+        v.first = first
+        v.last = last
+        v.pad = paint.width("$count")+4
+        v.picked = selected is .Some(_) && engine.note_of(q,text) is .None
+    }
+    v.status = question_status(w,text)
+    v.offers = question_offers(w,text,width)
+    v
+}
+
+// The answer is typed in the last row, so writing your own is just another
+// choice. It grows with the text.
+priv fn answer_editor(mut s: paint.Scene,mut w: Workspace,v: RequestView,x: u64,y: u64,width: u64) {
+    let bg: paint.Ink = if v.pad == 0 { .Base } else if !v.picked && !w.answer.is_empty() { .Select } else { .Panel }
+    let pad = if v.pad == 0 { 2u64 } else { v.pad }
+    s.fill(x,y,width,v.editor,bg)
+    if v.pad == 0 || bg == .Select { s.put(x,y,1,paint.FOCUS,.Accent,bg,true) }
+    let hint = if v.pad == 0 { "Type your answer" } else if engine.closed_choice(w.a) { "Choose one above" } else { "Something else…" }
+    if v.picked {
+        s.put(x+pad,y,width-pad,hint,.Muted,bg)
+        s.hit(x,y,width,.AnswerOwn,0,v.editor)
+        return
+    }
+    let lines = composer.wrap(w.answer,width-pad-1)
+    composer.draw(mut s,mut w.answer,lines,x+pad,y,width-pad-1,v.editor,!w.skip_confirm && !w.passive && answering(w),bg,.AnswerCursor,[],hint)
+}

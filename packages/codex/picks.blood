@@ -1,0 +1,233 @@
+namespace engine
+
+// Choices made in Forel. They apply from the next turn, and a new thread
+// starts with them instead of falling back to the Codex configuration.
+pub fn pick_model(mut a: session.App,name: str) {
+    a.model = name.clone()
+    a.effort = ""
+    a.picks.model = name.clone()
+    a.picks.effort = .Some("")
+    a.unsent.model = true
+    a.unsent.effort = true
+}
+
+// It is chosen for one piece of work. A new thread starts at the default level.
+pub const ULTRA: str = "ultra"
+priv const NO_ULTRA: str = "Ultra stays with the thread it was chosen for"
+priv fn without_ultra(picks: session.Picks) -> session.Picks {
+    let out = picks.clone()
+    if out.effort is .Some(level) && level == ULTRA { out.effort = .None }
+    out
+}
+
+pub fn pick_effort(mut a: session.App,name: str) {
+    a.effort = name.clone()
+    a.picks.effort = .Some(name.clone())
+    a.unsent.effort = true
+}
+
+priv fn pick_tier(mut a: session.App,tier: str) {
+    a.picks.tier = tier.clone()
+    a.unsent.tier = true
+}
+
+// What Codex can change, when it asks and who answers are three choices. A
+// preset makes all of them, and changing one leaves the others as they are.
+pub fn pick_permission(mut a: session.App,profile: str) {
+    forget_access(mut a)
+    a.permission = profile.clone()
+    a.picks.permission = profile.clone()
+    a.unsent.permission = true
+}
+
+// Whether a choice gives up the last limit, rather than keeping things as they are.
+pub fn lifts_limits(a: session.App,profile: str) -> bool {
+    let now = if a.permission.is_empty() { session.access_profile(a.guard) } else { a.permission.clone() }
+    profile == session.FULL_ACCESS && now != profile
+}
+
+pub fn pick_policy(mut a: session.App,policy: str) {
+    a.policy = policy.clone()
+    a.picks.policy = policy.clone()
+    a.unsent.policy = !policy.is_empty()
+}
+
+// Only the newest choice counts, in whatever order Codex answers. One that is
+// still being looked up, or that waits for a yes, gives way to it.
+priv const ACCESS: str = "select/access"
+priv fn forget_access(mut a: session.App) { a.unlimited = false; drop_calls(mut a,[ACCESS]) }
+// A typed profile has to be one that Codex allows in this folder.
+pub fn choose_access(mut a: session.App,profile: str) {
+    forget_access(mut a)
+    let asked = session.Call { id:"",method:"permissionProfile/list",context:ACCESS,text:profile.clone() }
+    call(mut a,asked,"{\"cwd\":${std.json.encode(a.project)}}")
+}
+priv fn access_reply(mut a: session.App,profile: str,result: std.json.Value) {
+    let data = result.get("data") ?? .Null
+    for i in 0..data.len() {
+        let item = data.at(i) ?? .Null
+        if field(item,"id") != profile || !((item.get("allowed") ?? .Null).as_bool() ?? false) { continue }
+        if lifts_limits(a,profile) { a.unlimited = true; return }
+        pick_permission(mut a,profile)
+        a.hint = "Permission profile  $profile"
+        return
+    }
+    a.hint = "Unavailable permission profile  $profile"
+    access_kept(mut a)
+}
+// What was asked about the folder before says nothing about this one.
+priv fn folder_changed(mut a: session.App) {
+    let choosing = a.unlimited || waits_for(a,ACCESS)
+    forget_access(mut a)
+    if choosing { access_kept(mut a); a.hint = "The folder changed. Choose the permissions again" }
+    let skills = waits_for(a,"complete") || waits_for(a,"refresh")
+    drop_calls(mut a,["complete","refresh"])
+    if skills { request(mut a,"skills/list",skills_params(a),"complete") }
+    if a.listing.name == PERMISSIONS || a.listing.method == "skills/list" { retry_listing(mut a) }
+}
+priv fn waits_for(a: session.App,context: str) -> bool { for call in a.rpc { if call.context == context { return true } }; false }
+// Without a folder, Codex lists the skills of the one it was started in.
+pub fn skills_params(a: session.App,again: bool = false) -> str {
+    let parts: Vec<str> = []
+    if !a.project.is_empty() { parts.push("\"cwds\":[${std.json.encode(a.project)}]") }
+    if again { parts.push("\"forceReload\":true") }
+    "{${std.text.join(parts,",")}}"
+}
+
+// Whether a typed choice still waits for the list it is looked up in.
+pub fn selecting(a: session.App) -> bool {
+    for call in a.rpc { if call.context.starts_with("select/") && call.context != "select/models" { return true } }
+    false
+}
+
+// Codex has yet to say whether the next message runs with what was chosen.
+// Whatever starts a turn waits for that, or it would use the old access.
+pub fn settling(a: session.App) -> bool { a.held is .Some(_) || a.unlimited || a.reviewers.updating || selecting(a) }
+// The same for what outlives this task. Who reviews the running turn is no
+// part of it, and does not keep a new thread from starting.
+pub fn undecided(a: session.App) -> bool { a.held is .Some(_) || a.unlimited || presetting(a) || selecting(a) }
+pub fn presetting(a: session.App) -> bool { for call in a.rpc { if call.method == "thread/settings/update" && call.context != HELD { return true } }; false }
+pub const SETTLING: str = "Codex has yet to confirm your change. Try again in a moment"
+
+// Messages wait for the answer to a choice, so it can't stay out forever.
+pub fn check_choice(mut a: session.App,now: u64) -> bool {
+    for i in 0..a.rpc.len() {
+        let preset = a.rpc[i].method == "thread/settings/update"
+        if !preset && (!a.rpc[i].context.starts_with("select/") || a.rpc[i].context == "select/models") { continue }
+        if a.rpc[i].started == 0 { a.rpc[i].started = now }
+        if now < a.rpc[i].started+12_000_000_000 { continue }
+        let call = a.rpc.remove(i) ?? { return false }
+        if call.context == HELD { held_reply(mut a,.Null,.Null); a.hint = "Not started. Codex did not answer to your ${unsent_name(a)}"; return true }
+        if preset {
+            // Codex can still have done it. Its settings notice says so then.
+            a.reviewers.updating = false
+            hold_queue(mut a,"Approvals unconfirmed")
+        } else if call.method == "model/list" { model_kept(mut a) } else { access_kept(mut a) }
+        a.hint = if preset { "Codex did not answer, so who approves is unconfirmed" } else { "Codex did not answer, so nothing changed" }
+        return true
+    }
+    false
+}
+
+// A choice that did not happen. Messages that waited for it were meant to run
+// with it, so they wait for the user now.
+pub fn access_kept(mut a: session.App) {
+    let now = if a.permission.is_empty() { session.access_profile(a.guard) } else { a.permission.clone() }
+    hold_queue(mut a,if now.is_empty() { "Permissions not changed" } else { "Permissions not changed. Can still change: ${session.access_name(now)}" })
+}
+priv fn model_kept(mut a: session.App) { let now = a.model.clone(); hold_queue(mut a,"Model not changed. Still $now") }
+priv fn hold_queue(mut a: session.App,why: str) { if !a.queued.is_empty() { session.pause_queue(mut a,why) } }
+
+// The server applies these before anything runs, including a goal set before
+// the first message.
+pub fn thread_params(picks: session.Picks,reviewer: str,base: str = "") -> str {
+    let parts: Vec<str> = []
+    if !base.is_empty() { parts.push(base.clone()) }
+    if !picks.model.is_empty() { parts.push("\"model\":${std.json.encode(picks.model)}") }
+    if !picks.tier.is_empty() { parts.push("\"serviceTier\":${std.json.encode(picks.tier)}") }
+    // Who answers is only ever chosen with a preset, which stands for what nothing replaced.
+    let preset = !reviewer.is_empty()
+    let permission = if preset && picks.permission.is_empty() { ":workspace" } else { picks.permission.clone() }
+    let policy = if preset && picks.policy.is_empty() { "on-request" } else { picks.policy.clone() }
+    if !permission.is_empty() { parts.push("\"permissions\":${std.json.encode(permission)}") }
+    if !policy.is_empty() { parts.push("\"approvalPolicy\":${std.json.encode(policy)}") }
+    if preset { parts.push("\"approvalsReviewer\":\"$reviewer\"") }
+    "{${std.text.join(parts,",")}}"
+}
+
+// In the folder of the thread it was started from, which can be a resumed one.
+pub fn start_thread(mut a: session.App,picks: session.Picks,reviewer: str,cwd: str) {
+    let base = if picks.model.is_empty() || a.provider.is_empty() { "" } else { "\"modelProvider\":${std.json.encode(a.provider)}" }
+    a.picks = without_ultra(picks)
+    a.reviewers.selected = reviewer.clone()
+    if !same_picks(a.picks,picks) { a.hint = NO_ULTRA }
+    start_in(mut a,thread_params(picks,reviewer,base),cwd)
+}
+pub fn start_in(mut a: session.App,params: str,cwd: str) {
+    if cwd.is_empty() || cwd == a.launched { switch_thread(mut a,"thread/start",params) }
+    else { enter(mut a,session.Gate { method:"thread/start",params:params.clone(),cwd:cwd.clone(),home:true }) }
+}
+
+// Codex has the last word on a choice it already got. One it no longer has was
+// changed elsewhere, and must not come back with a new thread or this one.
+priv fn drop_changed(mut a: session.App) {
+    let mine = session.unsent(a)
+    if !mine.model && a.picks.model != a.model { a.picks.model = "" }
+    if !mine.effort && a.picks.effort is .Some(effort) && effort != a.effort { a.picks.effort = .None }
+    let profile = if a.picks.permission.is_empty() { ":workspace" } else { a.picks.permission.clone() }
+    let policy = if a.picks.policy.is_empty() { "on-request" } else { a.picks.policy.clone() }
+    if !mine.permission && !session.uses_profile(a.guard,profile) || !mine.policy && session.asks_policy(a.guard) != policy { a.reviewers.selected = "" }
+    if !mine.permission && !session.uses_profile(a.guard,a.picks.permission) { a.picks.permission = "" }
+    if !mine.policy && session.asks_policy(a.guard) != a.picks.policy { a.picks.policy = "" }
+    drop_tier(mut a)
+}
+// This choice is sent with every turn, until another replaces it. No tier at
+// all is how Codex can report the standard one.
+priv fn drop_tier(mut a: session.App) {
+    let wanted = wanted_tier(a)
+    if !session.unsent(a).tier && a.tier != wanted && !(a.tier.is_empty() && wanted == STANDARD) { a.picks.tier = "" }
+}
+
+// Turns send their own settings, so the restored choices must reach them too.
+priv fn apply_picks(mut a: session.App) {
+    if !a.picks.model.is_empty() { a.model = a.picks.model.clone() }
+    if a.picks.effort is .Some(effort) { a.effort = effort.clone() }
+    if !a.picks.permission.is_empty() { a.permission = a.picks.permission.clone() }
+    if !a.picks.policy.is_empty() { a.policy = a.picks.policy.clone() }
+    a.unsent = session.Unsent { model:!a.picks.model.is_empty(),effort:a.picks.effort is .Some(_),tier:!a.picks.tier.is_empty(),
+        permission:!a.picks.permission.is_empty(),policy:!a.picks.policy.is_empty() }
+}
+
+// Codex accepted the turn that was started here, with the choices in it.
+priv fn choices_sent(mut a: session.App) {
+    a.carried = session.Unsent {}
+    if !a.start_id.is_empty() && !a.reviewing { a.plan_known = a.kind == .Plan }
+}
+
+// Whether a thread that holds nothing yet can still become what a new one with
+// these choices would be. Codex got some when it started, and what it would have
+// used without them is not known here.
+pub fn can_restart(a: session.App,picks: session.Picks,reviewer: str) -> bool {
+    let had = a.begun.picks
+    if a.begun.changed || a.begun.reviewer != reviewer || settling(a) { return false }
+    if picks.model.is_empty() && !had.model.is_empty() || picks.tier.is_empty() && !had.tier.is_empty() { return false }
+    // A preset stands for both.
+    if reviewer.is_empty() && (picks.permission.is_empty() && !had.permission.is_empty() || picks.policy.is_empty() && !had.policy.is_empty()) { return false }
+    // Each model has a level of its own.
+    picks.effort is .Some(_) || picks.model.is_empty() || picks.model == a.begun.model
+}
+pub fn restart(mut a: session.App,picks: session.Picks,reviewer: str) {
+    a.model = a.begun.model.clone()
+    a.effort = a.begun.effort.clone()
+    a.tier = a.begun.tier.clone()
+    a.permission = ""
+    a.policy = ""
+    a.reviewers.selected = reviewer.clone()
+    a.picks = without_ultra(picks)
+    if !same_picks(a.picks,picks) { a.hint = NO_ULTRA }
+    apply_picks(mut a)
+}
+pub fn same_picks(x: session.Picks,y: session.Picks) -> bool {
+    let effort = match (x.effort,y.effort) { (.Some(m),.Some(n)) => m == n, (.None,.None) => true, _ => false }
+    effort && x.model == y.model && x.permission == y.permission && x.policy == y.policy && x.tier == y.tier
+}

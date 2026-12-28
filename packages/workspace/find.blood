@@ -1,0 +1,205 @@
+namespace desk
+
+// `entry` and `place` say which words these are. They stay the same when the
+// lines around them wrap differently, unlike the row.
+@derive(Copy)
+priv struct Match { row: u64, start: u64, size: u64, entry: u64, place: u64 }
+
+// Searches the conversation as it is drawn, so every result can be shown.
+priv struct Find {
+    open: bool = false
+    query: tui.TextInputState
+    at: u64 = 0
+    hits: Vec<Match> = []
+    text: str = ""
+    // The rows that the results belong to.
+    layout: u64 = 0
+    // The query changed, so choose the closest result.
+    nearest: bool = false
+    // Bring the current result into view on the next frame.
+    jump: bool = false
+    // Reopened with the last text selected, so typing replaces it.
+    fresh: bool = false
+    folded: bool = false
+}
+
+priv fn find_open(mut w: Workspace,text: str = "") {
+    if w.a.entries.is_empty() { w.a.hint = "Nothing to search yet"; return }
+    let query = if text.is_empty() { w.find.query.text() } else { text.clone() }
+    w.find = Find { open:true,query:tui.TextInputState.single_line(),nearest:true,fresh:text.is_empty() && !query.is_empty() }
+    let _ = w.find.query.paste(query)
+    w.a.focus = .Chat
+    w.inline_menu = .None
+}
+
+priv fn find_step(mut w: Workspace,back: bool) {
+    let n = w.find.hits.len()
+    if n == 0 { return }
+    w.find.at = if back { (w.find.at+n-1)%n } else { (w.find.at+1)%n }
+    w.find.jump = true
+}
+
+// Whatever this returns false for still reaches the workspace.
+priv fn find_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let c = k.code
+    let ctrl = (k.mods & terminal.MOD_CTRL) != 0
+    let shift = (k.mods & terminal.MOD_SHIFT) != 0
+    if c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN || ctrl && (c == 'x' || c == 'p' || c == 't' || c == 'o') { return false }
+    if c == terminal.KEY_ESCAPE || ctrl && c == 'c' { w.find.open = false; w.find.hits.clear(); return true }
+    if c == terminal.KEY_ENTER || c == terminal.KEY_F1+2 { find_step(mut w,shift); return true }
+    if c == terminal.KEY_UP || c == terminal.KEY_DOWN { find_step(mut w,c == terminal.KEY_UP); return true }
+    if w.find.fresh {
+        w.find.fresh = false
+        let typed = k.mods & ~terminal.MOD_SHIFT == 0 && c >= 32 && c < 57344 && c != 127
+        if typed || c == terminal.KEY_BACKSPACE || c == terminal.KEY_DELETE { w.find.query.clear() }
+        if !typed && (c == terminal.KEY_BACKSPACE || c == terminal.KEY_DELETE) { return true }
+    }
+    composer.key(mut w.find.query,k)
+    true
+}
+
+priv fn lowered(text: str) -> str {
+    let low = std.text.lower(text)
+    // Offsets must keep pointing into the original text.
+    if low.len() == text.len() { low } else { text.clone() }
+}
+
+// Matches are ordered by row. Skip the unchanged prefix when searching or painting.
+priv fn first_hit(hits: Vec<Match>,row: u64) -> u64 {
+    let lo = 0u64
+    let hi = hits.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if hits[mid].row < row { lo = mid+1 } else { hi = mid }
+    }
+    lo
+}
+priv fn find_matches(rows: Vec<paint.Row>,q: str,mut hits: Vec<Match>,start_row: u64) {
+    let count = rows.len()
+    let entry = count
+    let place = 0u64
+    for i in start_row..count {
+        let r = rows[i]
+        if r.spacer { continue }
+        let text = lowered(paint.row_text(r))
+        let own = text.len()
+        // Count what wrapping left out, so the place does not depend on the width.
+        if r.anchor != entry { entry = r.anchor; place = 0 }
+        else { place += if r.wrapped { r.lead.len() } else { 1u64 } }
+        let line = place
+        place += own
+        // A phrase can continue on the next line of the same message.
+        if q.contains(" ") && i+1 < count && rows[i+1].anchor == r.anchor && !rows[i+1].spacer {
+            text.push(" ")
+            text.push(lowered(paint.row_text(rows[i+1])))
+        }
+        let from = 0u64
+        while from < own {
+            let next = text[from..].find(q) ?? { break }
+            let start = from+next
+            if start >= own { break }
+            hits.push(Match { row:i,start,size:paint.min(q.len(),own-start),entry,place:line+start })
+            from = start+q.len()
+        }
+    }
+}
+priv fn in_output(a: session.App,q: str) -> bool {
+    for e in a.entries { if (e.role == .Tool || e.role == .Reasoning) && e.text.len() < 1048576 && lowered(e.text).contains(q) { return true } }
+    false
+}
+
+// Runs after the transcript is laid out and before the scroll position is set.
+priv fn find_rows(mut w: Workspace) {
+    if !w.find.open { return }
+    let q = lowered(w.find.query.text().trim().clone())
+    if q != w.find.text { w.find.nearest = true }
+    else if w.find.layout == w.history.layout && !w.find.nearest { return }
+    // A checkpoint falls between turns. Revisit the last entry for phrases
+    // crossing a row boundary and to recover its exact source offsets.
+    let start = if !w.find.nearest && w.find.layout+1 == w.history.layout { w.history.preserved } else { 0u64 }
+    if start > 0 {
+        while start > 0 && w.history.rows[start-1].spacer { start -= 1 }
+        if start > 0 {
+            let owner = w.history.rows[start-1].anchor
+            while start > 0 && (w.history.rows[start-1].spacer || w.history.rows[start-1].anchor == owner) { start -= 1 }
+        }
+    }
+    w.find.text = q.clone()
+    w.find.layout = w.history.layout
+    let current: Option<Match> = if w.find.at < w.find.hits.len() { .Some(w.find.hits[w.find.at]) } else { .None }
+    let kept = first_hit(w.find.hits,start)
+    w.find.hits.truncate(kept)
+    if q.is_empty() { w.find.at = 0; w.find.nearest = false; return }
+    find_matches(w.history.rows,q,mut w.find.hits,start)
+    let n = w.find.hits.len()
+    w.find.folded = n == 0 && in_output(w.a,q)
+    if w.find.nearest {
+        w.find.nearest = false
+        w.find.at = first_hit(w.find.hits,w.a.scroll)
+        w.find.jump = true
+    } else if current is .Some(old) && old.row >= start { w.find.at = same_match(w.find.hits,old,kept) }
+    w.find.at = paint.min(w.find.at,paint.sub(n,1))
+}
+
+// The result that shows the same words as before, or the closest one after them.
+priv fn same_match(hits: Vec<Match>,old: Match,kept: u64) -> u64 {
+    let best = hits.len()
+    let away = 0u64
+    for i in kept..hits.len() {
+        let hit = hits[i]
+        if hit.entry > old.entry { return if best < hits.len() { best } else { i } }
+        if hit.entry < old.entry { continue }
+        let far = paint.max(hit.place,old.place)-paint.min(hit.place,old.place)
+        if best == hits.len() || far < away { best = i; away = far }
+    }
+    best
+}
+
+priv fn find_scroll(mut w: Workspace,end: u64) {
+    if !w.find.open || !w.find.jump { return }
+    w.find.jump = false
+    if w.find.at >= w.find.hits.len() { return }
+    let row = w.find.hits[w.find.at].row
+    if row < w.a.scroll || row >= w.a.scroll+w.chat_height { w.a.scroll = paint.min(end,paint.sub(row,w.chat_height/3)) }
+    w.a.following = false
+}
+
+priv fn draw_matches(mut s: paint.Scene,w: Workspace,cols: u64) {
+    if !w.find.open { return }
+    for i in first_hit(w.find.hits,w.a.scroll)..w.find.hits.len() {
+        let hit = w.find.hits[i]
+        if hit.row >= w.a.scroll+w.chat_height || hit.row >= w.history.rows.len() { break }
+        let r = w.history.rows[hit.row]
+        let text = paint.row_text(r)
+        let end = hit.start+hit.size
+        if end > text.len() || !text.is_char_boundary(hit.start) || !text.is_char_boundary(end) { continue }
+        let x = r.indent+paint.width(text[0..hit.start])
+        if x >= cols-4 { continue }
+        let now = i == w.find.at
+        // Without colors only the current result is reversed.
+        let quiet = !now && s.theme.plain()
+        s.put(2+x,w.chat_top+hit.row-w.a.scroll,paint.min(cols-4-x,paint.width(text[hit.start..end])),text[hit.start..end].clone(),
+            if now { .Base } else { .Accent },if now { .Accent } else if quiet { .Base } else { .Select },!quiet,if now { .Plain } else { .Underline })
+    }
+}
+
+priv fn find_bar(mut s: paint.Scene,w: Workspace,y: u64,cols: u64) {
+    s.fill(2,y,cols-4,1,.Panel)
+    s.put(2,y,1,"/",.Accent,.Panel,true)
+    let edge = cols-3
+    let keys: Vec<(str,paint.Action)> = if cols >= 60 { [("Esc Close",.FindClose),("⇧↵ Previous",.FindPrevious),("↵ Next",.FindNext)] } else { [("Esc",.FindClose)] }
+    for (label,action) in keys {
+        edge -= paint.width(label)
+        s.button(edge,y,label,action,.Muted,.Panel)
+        edge -= 2
+    }
+    let n = w.find.hits.len()
+    let count = if w.find.text.is_empty() { "" } else if n == 0 { if w.find.folded { "Only in folded output" } else { "No matches" } } else { "${w.find.at+1} of $n" }
+    if !count.is_empty() && edge > paint.width(count)+12 {
+        edge -= paint.width(count)
+        s.put(edge,y,paint.width(count),count,if n == 0 { .Gold } else { .Text },.Panel)
+        edge -= 2
+    }
+    input_line(mut s,w.find.query,4,y,paint.sub(edge,4),"Find in this conversation…",.Panel)
+    if w.find.fresh { s.put(4,y,paint.min(paint.sub(edge,4),paint.width(w.find.query.text())),w.find.query.text(),.Bright,.Select) }
+}

@@ -1,0 +1,277 @@
+namespace session
+
+// What the usage page shows beyond the live token counts. It is read when the
+// page opens or on request, never in the background. A value that is missing
+// stays missing: not reported is not zero.
+@derive(Copy,std.Eq)
+pub enum Fetch { Idle, Loading, Ready, Failed }
+
+// An estimate by OpenAI for one conversation, on the plans that have one.
+pub struct CostPart {
+    model: str = ""
+    effort: str = ""
+    speed: str = ""
+    credits: Option<f64> = .None
+    tokens: Option<u64> = .None
+}
+pub struct Cost {
+    credits: Option<f64> = .None
+    usd: Option<f64> = .None
+    parts: Vec<CostPart> = []
+}
+
+// Days count from 1 January 1970, in UTC as OpenAI reports them.
+@derive(Copy)
+pub struct DayTokens { day: u64, tokens: u64 }
+pub struct Totals {
+    lifetime: Option<u64> = .None
+    peak: Option<u64> = .None
+    // The longest running turn, in seconds.
+    longest: Option<u64> = .None
+    streak: Option<u64> = .None
+    best: Option<u64> = .None
+    days: Option<Vec<DayTokens>> = .None
+}
+
+// A spending limit of its own that a workspace gave you.
+pub struct Allowance { used: str, limit: str, usd: bool = false, percent: u64 = 0, resets: u64 = 0 }
+
+pub struct DayValues { day: u64, values: Vec<f64> = [] }
+// How much of a past window was used, and by what.
+pub struct Period { hours: u64, start: u64, end: u64, used: Option<f64> = .None, complete: bool = true, parts: Vec<PeriodPart> = [] }
+pub struct PeriodPart { by: str, name: str, share: f64 }
+pub struct ChatUse {
+    id: str
+    title: str
+    // Both in Unix seconds.
+    created: u64 = 0
+    updated: u64 = 0
+    // Nothing is known about a chat from another account.
+    known: bool = false
+    credits: Option<f64> = .None
+    weekly: Option<f64> = .None
+    five: Option<f64> = .None
+    kin: Vec<str> = []
+}
+// One part of the page that OpenAI's backend answers. Which fields are filled
+// depends on it.
+pub struct Report {
+    kind: str
+    span: u64 = 0
+    by: str = ""
+    state: Fetch = .Idle
+    issue: str = ""
+    // tokens, credits, count or share.
+    unit: str = "count"
+    names: Vec<str> = []
+    // Only days that were reported.
+    days: Vec<DayValues> = []
+    // The last day of the span.
+    end: u64 = 0
+    // Ways to split it that this account has.
+    ways: Vec<str> = []
+    // When the source was last complete, in Unix milliseconds.
+    fresh: u64 = 0
+    facts: Vec<(str,str)> = []
+    periods: Vec<Period> = []
+    chats: Vec<ChatUse> = []
+    // When it was read, in Unix milliseconds.
+    read: u64 = 0
+    // Requests that this report still waits for.
+    waits: u64 = 0
+}
+
+// A request the runtime makes for a report. Its token comes from Codex right
+// before, and leaves this struct when the runtime takes it.
+pub struct Errand {
+    id: u64 = 0
+    kind: str = ""
+    span: u64 = 0
+    by: str = ""
+    // The last day it asks for.
+    end: u64 = 0
+    path: str = ""
+    body: str = ""
+    token: str = ""
+    account: str = ""
+    fedramp: bool = false
+    retried: bool = false
+    // Its token was asked for. One request at a time gets that far.
+    asked: bool = false
+}
+
+pub struct Ledger {
+    // How Codex is signed in, and the plan of that account.
+    who: Fetch = .Idle
+    signin: str = ""
+    plan: str = ""
+    // The account and user behind the last token.
+    owner: str = ""
+    account: str = ""
+    cost_state: Fetch = .Idle
+    cost: Option<Cost> = .None
+    totals_state: Fetch = .Idle
+    totals: Totals = Totals {}
+    limits_state: Fetch = .Idle
+    // Limits beside the usual two, such as those of one model.
+    extra: Vec<Limit> = []
+    credits: str = ""
+    allowance: Option<Allowance> = .None
+    reports: Vec<Report> = []
+    errands: Vec<Errand> = []
+    serial: u64 = 0
+}
+
+// Which family of reports a plan has, as stock Codex sorts them.
+pub fn account_family(plan: str) -> str {
+    match plan {
+        "" | "unknown" => ""
+        "team" | "self_serve_business_prolite" | "self_serve_business_usage_based" | "sci" | "sci_plus" => "team"
+        "business" | "ent26" | "hc_consumption" | "law" | "finserv" | "enterprise_cbp_automation" | "enterprise_cbp_usage_based" |
+        "enterprise" | "edu" | "edu_plus" | "edu_pro" => "enterprise"
+        _ => "personal"
+    }
+}
+pub fn plan_name(plan: str) -> str {
+    match plan {
+        "" | "unknown" => ""
+        "prolite" => "Pro Lite"
+        "promax" => "Pro Max"
+        "self_serve_business_prolite" | "self_serve_business_usage_based" => "Business"
+        "ent26" | "hc_consumption" | "enterprise_cbp_automation" | "enterprise_cbp_usage_based" => "Enterprise"
+        "finserv" => "Financial services"
+        "edu_plus" => "Edu Plus"
+        "edu_pro" => "Edu Pro"
+        "sci_plus" => "Sci Plus"
+        _ => "${std.text.upper(plan[0..1])}${plan[1..]}"
+    }
+}
+// What stock Codex has beside the account itself, in its order.
+pub fn report_kinds(plan: str) -> Vec<str> {
+    match account_family(plan) {
+        "personal" => ["usage","plan","messages","plugins","skills","chats"]
+        "team" => ["credits","tokens","plugins","skills"]
+        "enterprise" => {
+            let list: Vec<str> = ["credits","tokens","plugins","skills"]
+            if plan == "business" || plan == "enterprise_cbp_usage_based" || plan == "enterprise_cbp_automation" { list.push("chats") }
+            list
+        }
+        _ => []
+    }
+}
+// How a report can be split, on the plans where it can.
+pub fn report_ways(kind: str,plan: str) -> Vec<str> {
+    match kind {
+        "tokens" => ["model","type"]
+        "credits" => if account_family(plan) == "team" { ["surface","model","speed"] } else { ["surface","model","speed","effort"] }
+        "usage" => ["surface","feature","model","start"]
+        _ => []
+    }
+}
+
+// Account data survives a change of conversation. What was still on its way
+// does not, because its replies are dropped.
+pub fn new_ledger_thread(mut l: Ledger) {
+    l.cost = .None
+    l.cost_state = .Idle
+    if l.who == .Loading { l.who = .Idle }
+    if l.totals_state == .Loading { l.totals_state = .Idle }
+    if l.limits_state == .Loading { l.limits_state = .Idle }
+    drop_waiting(mut l)
+}
+// Forgets the reports that are not here yet, and the requests for them.
+pub fn drop_waiting(mut l: Ledger) {
+    l.errands.clear()
+    let i = l.reports.len()
+    while i > 0 { i -= 1; if l.reports[i].state == .Loading { let _ = l.reports.remove(i) ?? { return } } }
+}
+pub fn forget_account(mut l: Ledger) { l = Ledger { serial:l.serial } }
+
+pub fn find_report(l: Ledger,kind: str,span: u64,by: str) -> Option<u64> {
+    for i in 0..l.reports.len() { if l.reports[i].kind == kind && l.reports[i].span == span && l.reports[i].by == by { return .Some(i) } }
+    .None
+}
+
+pub fn Report.tally(mut r: Report,day: u64,name: str,n: f64) {
+    let k = for i in 0..r.names.len() { if r.names[i] == name { break i } } else { r.names.len() }
+    if k == r.names.len() { r.names.push(name.clone()) }
+    r.touch(day)
+    for row in mut r.days {
+        if row.day != day { continue }
+        if row.values.len() <= k { row.values.reserve(k+1-row.values.len()) }
+        for _ in row.values.len()..k+1 { row.values.push(0.0) }
+        row.values[k] += n
+    }
+}
+// The day was reported, even if nothing happened on it.
+pub fn Report.touch(mut r: Report,day: u64) {
+    for row in r.days { if row.day == day { return } }
+    let at = 0u64
+    while at < r.days.len() && r.days[at].day < day { at += 1 }
+    r.days.insert(at,DayValues { day }) ?? { return }
+}
+pub fn day_total(row: DayValues) -> f64 {
+    let sum = 0.0
+    for n in row.values { sum += n }
+    sum
+}
+pub fn Report.total(r: Report) -> f64 {
+    let sum = 0.0
+    for row in r.days { sum += day_total(row) }
+    sum
+}
+// Each name with its sum, the largest first.
+pub fn Report.ranked(r: Report) -> Vec<(str,f64)> {
+    let list: Vec<(str,f64)> = []
+    for k in 0..r.names.len() {
+        let sum = 0.0
+        for row in r.days { if k < row.values.len() { sum += row.values[k] } }
+        let at = 0u64
+        while at < list.len() && list[at].1 >= sum { at += 1 }
+        list.insert(at,(r.names[k].clone(),sum)) ?? { return list }
+    }
+    list
+}
+
+pub const DAY_MS: u64 = 86_400_000
+pub fn day_of(ms: u64) -> u64 { ms/DAY_MS }
+// "2026-12-21", also at the start of a longer time.
+pub fn parse_day(text: str) -> Option<u64> {
+    if text.len() < 10 || !text.is_char_boundary(10) { return .None }
+    let date = std.time.parse_date(text[0..10]) ?? { return .None }
+    let n = std.time.days_from_civil(date)
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+priv fn civil(day: u64) -> std.time.Date { std.time.civil_from_days(if day > 1_000_000 { 1_000_000i64 } else { day.to_i64() }) }
+pub fn day_key(day: u64) -> str { std.time.format_date(civil(day)) }
+// Monday is 0.
+pub fn weekday(day: u64) -> u64 { (day+3)%7 }
+pub fn day_name(day: u64) -> str {
+    let names = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]
+    "${names[weekday(day)]} ${short_date(day)}"
+}
+pub fn short_date(day: u64) -> str {
+    let key = day_key(day)
+    "${std.num.parse_u64(key[8..10]) ?? 0} ${month(day)}"
+}
+pub fn month(day: u64) -> str {
+    let names = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+    names[(std.num.parse_u64(day_key(day)[5..7]) ?? 1)-1].clone()
+}
+pub fn parse_moment(text: str) -> Option<u64> {
+    let t = std.time.parse_rfc3339(text) ?? { return .None }
+    if t.ns < 0 { .None } else { .Some((t.ns/1_000_000).to_u64()) }
+}
+
+// Two decimals with grouped thousands. A tiny amount keeps the digits it needs.
+pub fn amount(n: f64) -> str {
+    let size = if n < 0.0 { 0.0-n } else { n }
+    let sign = if n < 0.0 { "−" } else { "" }
+    if size == 0.0 { return "0.00" }
+    if size < 0.000001 { return "${sign}under 0.000001" }
+    if size >= 1_000_000_000_000.0 { return "$sign${std.text.fmt_f64_fixed(size,0)}" }
+    let text = std.text.fmt_f64_fixed(size,if size < 0.01 { 6 } else { 2 })
+    let dot = text.find(".") ?? { return "$sign$text" }
+    "$sign${exact(std.num.parse_u64(text[0..dot]) ?? 0)}${text[dot..]}"
+}
+pub fn rounded(n: f64) -> u64 { if n <= 0.0 { 0 } else if n >= 1_000_000_000_000_000.0 { 1_000_000_000_000_000 } else { (n+0.5).to_u64() } }

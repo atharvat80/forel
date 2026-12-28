@@ -1,0 +1,143 @@
+namespace desk
+
+priv const PATCH: str = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,2 +1,3 @@\n-const a = open(url)\n+const a = open(url, cursor)\n+const b = 2\n same\ndiff --git a/lib/b.ts b/lib/b.ts\n--- a/lib/b.ts\n+++ b/lib/b.ts\n@@ -4 +4 @@\n-old\n+new\n"
+
+priv fn edited(busy: bool) -> Workspace {
+    let w = live_composer()
+    w.prefs.set(.Pet,"Off")
+    w.a.entries.push(session.Entry { role:.User,text:"Go",turn:"u" })
+    w.a.entries.push(session.Entry { role:.Tool,title:"ls",kind:.CommandExecution,status:.Completed,turn:"u" })
+    w.a.entries.push(session.Entry { role:.Tool,kind:.FileChange,status:.Completed,text:PATCH.clone(),turn:"u" })
+    w.a.turn_id = "u"
+    session.patch(mut w.a,PATCH)
+    w.a.entries.push(session.Entry { role:.Tool,title:"make",kind:.CommandExecution,status:.Completed,turn:"u" })
+    w.a.entries.push(session.Entry { role:.Assistant,text:"All finished",turn:"u" })
+    w.a.busy = busy
+    w.a.version += 1
+    w
+}
+priv fn words(old: str,after: str) -> (str,str) {
+    let (a,b) = paint.changed_words(old,after)
+    let left: Vec<str> = []
+    let right: Vec<str> = []
+    for m in a { left.push(old[m.start..m.end].clone()) }
+    for m in b { right.push(after[m.start..m.end].clone()) }
+    (std.text.join(left,"|"),std.text.join(right,"|"))
+}
+
+test "only the words that differ are marked" {
+    let (a,b) = words("return reconnect(url)","return reconnect(url, cursor)")
+    assert a == "" && b == ", cursor"
+    let (c,d) = words("let first = 1","let second = 2")
+    assert c == "first|1" && d == "second|2"
+    let (e,f) = words("alpha beta gamma","entirely unrelated words here")
+    assert e == "" && f == ""
+    let (g,h) = words("say héllo now","say wörld now")
+    assert g == "héllo" && h == "wörld"
+    let (i,j) = words("same","same")
+    assert i == "" && j == ""
+}
+
+test "a folded edit is one line and opens to its changed words in every activity layout" {
+    for layout in ["Summary","One line each"] {
+        let w = edited(false)
+        w.prefs.set(.Activity,layout)
+        sync_prefs(mut w)
+        let closed = frame(mut w,100,50)
+        for r in closed.runs { assert r.bg != .Added && r.bg != .Removed && r.bg != .AddedWord }
+        assert has(closed,"Edited ") && has(closed,"Changed 2 files")
+        for h in closed.hits { if h.action == .Fold { click(mut w,h,h.x) } }
+        let s = frame(mut w,100,50)
+        let marked = for r in s.runs { if r.text == "cursor" && r.bg == .AddedWord { break true } } else { false }
+        assert marked && has(s,"Edited ") && has(s,"Changed 2 files")
+    }
+}
+
+test "a turn ends with its files and each opens the diff there" {
+    let w = edited(false)
+    let s = frame(mut w,100,50)
+    let reply = for r in s.runs { if r.text == "All finished" { break r.y } } else { 0u64 }
+    let head = hit_of(s,.Changes)
+    assert head.y > reply && has(s,"Changed 2 files") && has(s,"■")
+    let files: Vec<paint.Hit> = []
+    for h in s.hits { if h.action == .ChangedFile { files.push(h.clone()) } }
+    assert files.len() == 2
+    click(mut w,files[1],0)
+    assert w.a.focus == .Changes && w.view.cursor == w.view.doc.files[1]
+}
+
+test "a running turn shows each edit once and keeps the list for the end" {
+    let w = edited(true)
+    let s = frame(mut w,100,50)
+    assert has(s,"Edited ") && !has(s,"Changed 2 files")
+    let last = 0u64
+    for r in w.history.rows { assert r.anchor >= last; last = r.anchor }
+}
+
+test "work in a row reads as one block while its diffs are folded" {
+    let patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1,1 @@\n+line\n"
+    let w = live_composer()
+    for _ in 0..3 {
+        w.a.entries.push(session.Entry { role:.Tool,kind:.FileChange,status:.Completed,text:patch.clone() })
+        w.a.entries.push(session.Entry { role:.Tool,kind:.CommandExecution,title:"make",text:"done",status:.Completed })
+    }
+    w.a.version += 1
+    let _ = frame(mut w,100,50)
+    let n = 0u64
+    let first = w.history.rows.len()
+    for j in 0..w.history.rows.len() { if !w.history.rows[j].spacer { n += 1; first = paint.min(first,j) } }
+    assert n == 6
+    for j in first..first+6 { assert !w.history.rows[j].spacer }
+}
+
+test "the Inspector lists changed files without their lines" {
+    let w = edited(false)
+    w.a.rows = 60
+    let p = Panel {}
+    changes_panel(mut p,w.a,40)
+    let files = 0u64
+    for row in p.lines {
+        if row.action == "file" { files += 1 }
+        assert row.visual.surface == .Base
+    }
+    assert files == 2
+}
+
+test "long edits stop at twelve changed lines and say how much is left" {
+    let patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1,30 @@\n${paint.repeat("+line\n",30)}"
+    let w = live_composer()
+    w.prefs.set(.Activity,"Full")
+    sync_prefs(mut w)
+    w.a.entries.push(session.Entry { role:.Changes,title:"Changes",text:move patch })
+    w.a.version += 1
+    let _ = frame(mut w,100,50)
+    let n = 0u64
+    let more = false
+    for r in w.history.rows { if r.surface == .Added { n += 1 }; if paint.row_text(r).contains("18 more lines") { more = true } }
+    assert n == 12 && more
+}
+
+test "a restored turn names each file once, inside the project, beside the time it took" {
+    let w = live_composer()
+    w.prefs.set(.Pet,"Off")
+    w.a.project = "/work/app"
+    w.a.turn_id = "u"
+    w.a.entries.push(session.Entry { role:.User,text:"Go",turn:"u",started:1000,ended:6000 })
+    w.a.entries.push(session.Entry { role:.Assistant,text:"Looking first",turn:"u",time:"10:01",aside:true })
+    let one = "diff --git a//work/app/docs/a.md b//work/app/docs/a.md\n--- a//work/app/docs/a.md\n+++ b//work/app/docs/a.md\n@@ -1 +1,2 @@\n same\n+more\n"
+    session.patch(mut w.a,"$one$one",true)
+    w.a.entries.push(session.Entry { role:.Assistant,text:"All finished",turn:"u",time:"10:06" })
+    w.a.version += 1
+    let _ = frame(mut w,100,32)
+    let seen: Vec<str> = []
+    let replies = 0u64
+    for row in w.history.rows {
+        let text = paint.row_text(row).trim()
+        if !text.is_empty() { seen.push(text.clone()) }
+        if text == "Looking first" { assert row.mark.is_empty() && row.parts[0].fg == .Aside && row.trailing == "10:01"; replies += 1 }
+        if text == "All finished" { assert row.mark.is_empty() && row.parts[0].fg == .Text && row.trailing.is_empty(); replies += 1 }
+    }
+    assert replies == 2
+    let all = std.text.join(seen,"|")
+    assert all.contains("Changed 1 file  +2  diff incomplete  in 5s|docs/a.md") && !all.contains("/work/app") && !all.contains("Worked for")
+}

@@ -1,0 +1,154 @@
+namespace desk
+
+// The sound of a call. The newest moment is in the middle and moves outward to
+// both sides, in the color of whoever was talking. Connecting sends out rings,
+// an open microphone draws a line and one that is known to be off a row of dots.
+const WAVE_STEP: u64 = 33_000_000
+const WAVE_KEEP: u64 = 256
+const WAVE_ROWS: u64 = 3
+
+@derive(Copy,std.Eq)
+priv enum Voicing { Closed, Open, You, Codex, Ring, Work }
+@derive(Copy)
+priv struct Moment { level: u64 = 0, voicing: Voicing = .Closed }
+
+priv struct Wave {
+    // A ring of moments. `count` is how many there were so far.
+    moments: Vec<Moment> = []
+    count: u64 = 0
+    at: u64 = 0
+    level: u64 = 0
+    // How long nothing has changed. Once that has reached the edge, it rests.
+    still: u64 = 0
+    due: u64 = 0
+}
+
+// Rises at once and falls slowly, as a needle does.
+priv fn settle(old: u64,target: u64) -> u64 {
+    if target > old { old+((target-old)*7+9)/10 } else { paint.sub(old,(old-target)/3+15) }
+}
+// A swell of `length` moments every `period`.
+priv fn swell(n: u64,period: u64,length: u64,height: u64) -> u64 {
+    let t = n%period
+    if t >= length { return 0 }
+    height*4*t*(length-t)/(length*length)
+}
+
+priv fn next_moment(w: Workspace,old: u64,n: u64) -> Moment {
+    let v = w.a.voice
+    if v.stage == .Starting { return Moment { level:swell(n,26,14,420),voicing:.Ring } }
+    if v.stage == .Stopping { return Moment { level:settle(old,0),voicing:if v.open { .Open } else { .Closed } } }
+    // The tail of a word keeps the color of its speaker.
+    if v.speaker_peak > 0 || v.speaking { return Moment { level:settle(old,v.speaker_peak),voicing:.Codex } }
+    if v.mic_peak > 0 || v.hearing { return Moment { level:settle(old,v.mic_peak),voicing:.You } }
+    let level = settle(old,0)
+    if w.a.busy && !session.waiting(w.a) { return Moment { level:paint.max(level,swell(n,44,18,170)),voicing:.Work } }
+    Moment { level,voicing:if v.muted && !v.open { .Closed } else { .Open } }
+}
+
+// A zero clock belongs to snapshots, which show the plain meter instead.
+priv fn update_wave(mut w: Workspace,now: u64) {
+    if w.a.voice.stage == .Off || now == 0 || !animated(w) {
+        if w.wave.count > 0 { w.wave = Wave {} }
+        return
+    }
+    if w.wave.at == 0 || w.wave.due == 0 { w.wave.at = paint.sub(now,WAVE_STEP) }
+    let steps = paint.min(WAVE_KEEP,paint.sub(now,w.wave.at)/WAVE_STEP)
+    for _ in 0..steps {
+        let moment = next_moment(w,w.wave.level,w.wave.count)
+        let last = wave_moment(w,0)
+        w.wave.still = if moment.level == 0 && last.level == 0 && moment.voicing == last.voicing { w.wave.still+1 } else { 0 }
+        w.wave.level = moment.level
+        if w.wave.moments.len() < WAVE_KEEP { w.wave.moments.push(moment) }
+        else { w.wave.moments[w.wave.count%WAVE_KEEP] = moment }
+        w.wave.count += 1
+    }
+    w.wave.at += steps*WAVE_STEP
+    if now > w.wave.at+WAVE_STEP { w.wave.at = now }
+    // Silence costs nothing. A window in the background moves in larger steps.
+    let moving = w.wave.still < paint.min(WAVE_KEEP,w.a.cols) || w.a.voice.stage == .Starting || w.a.busy
+    w.wave.due = if !moving { 0 } else if w.focused { now+WAVE_STEP } else { now+4*WAVE_STEP }
+}
+priv fn wave_moment(w: Workspace,ago: u64) -> Moment {
+    if ago >= w.wave.moments.len() { return Moment {} }
+    w.wave.moments[(w.wave.count-1-ago)%WAVE_KEEP]
+}
+
+// Neighbors differ a little, so a steady tone still looks like sound.
+priv fn grain(n: u64) -> u64 { 40+(n*2654435761/65536)%61 }
+
+// How far a moment reaches from the middle line, in dots.
+priv fn reach(m: Moment,n: u64,away: u64,half: u64,most: u64) -> u64 {
+    let edge = away*1000/paint.max(1,half)
+    let fade = 1000-edge*edge*7/10_000
+    let rough = if m.voicing == .Ring || m.voicing == .Work { 100u64 } else { grain(n) }
+    paint.min(most,(m.level*fade/1000*rough/100*most+500)/1000)
+}
+priv fn wave_ink(w: Workspace,m: Moment) -> paint.Ink {
+    if !w.prefs.on(.Colors) { return if m.voicing == .Closed { .Edge } else { .Text } }
+    match m.voicing {
+        .You | .Open => .Accent
+        // Plan is the theme's color that differs most from the accent.
+        .Codex => .Plan
+        .Ring | .Work => .Muted
+        .Closed => .Edge
+    }
+}
+
+const LEFT_DOTS: [u64; 4] = [1,2,4,64]
+const RIGHT_DOTS: [u64; 4] = [8,16,32,128]
+
+// The dots of one cell. One row is too low for two halves, so there the wave
+// grows from the bottom.
+priv fn wave_dots(w: Workspace,cell: u64,line: u64,cols: u64,rows: u64) -> u64 {
+    let flat = rows == 1
+    let most = if flat { 4u64 } else { rows*2 }
+    let base = if flat { 3u64 } else { most }
+    let dots = 0u64
+    for side in 0u64..2 {
+        let dot = 2*cell+side
+        let away = if dot < cols { cols-1-dot } else { dot-cols }
+        let one = wave_moment(w,away)
+        let tall = reach(one,paint.sub(w.wave.count,away),away,cols,most)
+        for i in 0u64..4 {
+            let at = line*4+i
+            let lit = if tall == 0 { at == base && (side == 0 || one.voicing != .Closed) } else if flat { at+tall >= 4 } else { at < most+tall && at+tall >= most }
+            if lit { dots = dots | (if side == 0 { LEFT_DOTS[i] } else { RIGHT_DOTS[i] }) }
+        }
+    }
+    dots
+}
+// Loud is bright, and everything dims on its way out.
+priv fn wave_mix(m: Moment,near: u64,cols: u64) -> u64 {
+    if m.voicing == .Closed { return 100 }
+    let far = paint.min(100,near*100/cols)
+    (if m.level > 0 { 60+paint.min(40,m.level/12) } else { 55 })*(100-far*3/4)/100/5*5
+}
+priv fn draw_wave(mut s: paint.Scene,w: Workspace,x: u64,y: u64,cols: u64,rows: u64) {
+    if cols < 4 { return }
+    for line in 0..rows {
+        let text = std.bytes.Bytes.new()
+        let from = 0u64
+        let ink: paint.Ink = .Edge
+        let mix = 0u64
+        for cell in 0..cols+1 {
+            let near = if cell*2 < cols { cols-1-2*cell } else { 2*cell-cols }
+            let m = wave_moment(w,near)
+            let bright = wave_mix(m,near,cols)
+            let color = wave_ink(w,m)
+            if cell == cols || color != ink || bright != mix {
+                if text.len() > 0 { s.glow(x+from,y+line,cell-from,text.to_str_range(0,text.len()) ?? "",ink,mix) }
+                if cell == cols { break }
+                text = std.bytes.Bytes.new()
+                from = cell
+                ink = color
+                mix = bright
+            }
+            let dots = wave_dots(w,cell,line,cols,rows)
+            // The Braille pattern whose dots are these bits.
+            text.push_byte(226)
+            text.push_byte((160+dots/64).to_u8())
+            text.push_byte((128+dots%64).to_u8())
+        }
+    }
+}

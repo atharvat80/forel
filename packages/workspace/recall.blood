@@ -1,0 +1,262 @@
+namespace desk
+
+// Earlier prompts and the point the conversation can return to. Everything
+// comes from the conversation itself, so it also works after a restart.
+priv struct Recall { text: str = "", at: u64 = 0, active: bool = false, images: Vec<str> = [] }
+
+// What went out with a prompt. Without it, the same words mean something else.
+priv struct Along { images: Vec<str> = [], skills: Vec<session.Choice> = [] }
+priv fn same_along(a: Along,b: Along) -> bool {
+    if a.images != b.images || a.skills.len() != b.skills.len() { return false }
+    for i in 0..a.skills.len() { if a.skills[i].label != b.skills[i].label || a.skills[i].value != b.skills[i].value { return false } }
+    true
+}
+priv fn went_along(e: session.Entry) -> Along {
+    let out = Along { skills:e.skills.clone() }
+    // One that was sent inline has no file to send again.
+    for path in e.images { if !path.starts_with("blob:") && !path.starts_with("data:") { out.images.push(path.clone()) } }
+    out
+}
+
+// What to put back in the composer so that sending it means the same thing.
+priv fn editable(text: str) -> str {
+    if text.starts_with("//") || commands.is_command(text) { return "/$text" }
+    if text.starts_with("!") { return " $text" }
+    text.clone()
+}
+
+// Only offer a command again when its exact text is known.
+priv fn typed_command(e: session.Entry) -> str {
+    if !e.original.is_empty() { return e.original.clone() }
+    let text = session.command_text(e.title)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\'' || c == '"' || c == '\\' { return "" }
+    }
+    text
+}
+
+// A place in the prompts of conversations that others were opened from.
+@derive(Copy)
+priv struct Past { piece: u64 = 0, len: u64 = 0 }
+// What one conversation added, after everything in `after`.
+priv struct Piece { after: Past, before: u64, list: Vec<str>, along: Vec<Along> = [] }
+// Kept once for all tabs, by the one in front. A tab only remembers how far its
+// own past goes, so opening another copies nothing that is already here.
+@derive(std.Default)
+priv struct PromptLog { pieces: Vec<Piece> = [] }
+// The prompts of this conversation. They are read again only when it changed.
+priv struct Prompts {
+    list: Vec<str> = []
+    along: Vec<Along> = []
+    entries: u64 = 0
+    version: u64 = 0
+    generation: u64 = 0
+    // Edited plans decide which part of a prompt was typed.
+    edits: u64 = 0
+    // The piece they were last put into, and how often they were read.
+    piece: u64 = 0
+    reads: u64 = 0
+}
+
+priv fn earlier_count(w: Workspace) -> u64 {
+    if w.earlier.piece == 0 { 0 } else { w.log.pieces[w.earlier.piece-1].before+w.earlier.len }
+}
+// Counted from the oldest. The caller has gathered them.
+priv fn prompt_at(w: Workspace,i: u64) -> str {
+    let n = earlier_count(w)
+    if i >= n { return w.prompts.list[i-n].clone() }
+    let piece = w.earlier.piece
+    while i < w.log.pieces[piece-1].before { piece = w.log.pieces[piece-1].after.piece }
+    w.log.pieces[piece-1].list[i-w.log.pieces[piece-1].before].clone()
+}
+priv fn along_at(w: Workspace,i: u64) -> Along {
+    let n = earlier_count(w)
+    if i >= n { return w.prompts.along[i-n].clone() }
+    let piece = w.earlier.piece
+    while i < w.log.pieces[piece-1].before { piece = w.log.pieces[piece-1].after.piece }
+    w.log.pieces[piece-1].along[i-w.log.pieces[piece-1].before].clone()
+}
+priv fn gather(mut w: Workspace) -> u64 {
+    let n = earlier_count(w)
+    let now = w.prompts
+    if now.reads > 0 && now.entries == w.a.entries.len() && now.version == w.a.version && now.generation == w.a.generation && now.edits == w.a.book.revisions.len() {
+        return n+now.list.len()
+    }
+    let list: Vec<str> = []
+    let along: Vec<Along> = []
+    let last = if n == 0 { "" } else { prompt_at(w,n-1) }
+    let with = if n == 0 { Along {} } else { along_at(w,n-1) }
+    for e in w.a.entries {
+        // Comments on a plan belong to that plan and are never typed again.
+        if e.role == .User && session.plan_request(e.text) is .Some(_) { continue }
+        let text = if e.role == .User && e.text != "Implement this plan" { editable(session.own_prompt(w.a,e)) }
+            else if e.shell { typed_command(e) } else { continue }
+        let own = went_along(e)
+        // A message read back from Codex names what else was in it.
+        while (!e.images.is_empty() || !e.skills.is_empty()) && text.ends_with("[attachment]") { text = text[..text.len()-12].clone() }
+        if text.trim().is_empty() { continue }
+        if e.shell { text = "!$text" }
+        if text == last && same_along(own,with) { continue }
+        last = text.clone()
+        with = own.clone()
+        list.push(move text)
+        along.push(move own)
+    }
+    w.prompts = Prompts { list:move list,along:move along,entries:w.a.entries.len(),version:w.a.version,generation:w.a.generation,edits:w.a.book.revisions.len(),
+        piece:w.prompts.piece,reads:w.prompts.reads+1 }
+    n+w.prompts.list.len()
+}
+// All of them, for a list to choose from.
+priv fn past(mut w: Workspace) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..gather(mut w) { out.push(prompt_at(w,i)) }
+    out
+}
+// The next conversation starts with everything that this one can recall now.
+priv fn hand_down(mut w: Workspace,mut next: Workspace) {
+    let _ = gather(mut w)
+    let n = w.prompts.list.len()
+    next.earlier = w.earlier
+    if n > 0 {
+        // Tabs opened from here before need the same prompts, and maybe fewer.
+        let same = if w.prompts.piece == 0 { 0u64 } else { paint.min(n,w.log.pieces[w.prompts.piece-1].list.len()) }
+        for i in 0..same { if w.log.pieces[w.prompts.piece-1].list[i] != w.prompts.list[i] || !same_along(w.log.pieces[w.prompts.piece-1].along[i],w.prompts.along[i]) { same = 0; break } }
+        if same == 0 {
+            w.log.pieces.push(Piece { after:w.earlier,before:earlier_count(w),list:[] })
+            w.prompts.piece = w.log.pieces.len()
+        }
+        for i in same..n {
+            let (text,own) = (w.prompts.list[i].clone(),w.prompts.along[i].clone())
+            w.log.pieces[w.prompts.piece-1].list.push(move text)
+            w.log.pieces[w.prompts.piece-1].along.push(move own)
+        }
+        next.earlier = Past { piece:w.prompts.piece,len:n }
+    }
+    next.log = std.mem.take(mut w.log)
+}
+
+// Puts an earlier prompt in the composer with what it was sent with.
+priv fn put_prompt(mut w: Workspace,text: str,own: Along) {
+    // Two skills can share a name, so undo and redo go by the whole text.
+    w.swapped.push((w.prompt.text(),w.a.mentioned.clone()))
+    w.swapped.push((text.clone(),own.skills.clone()))
+    w.swapped.drop_front(paint.sub(w.swapped.len(),64))
+    w.prompt.swap_draft(text,mut w.a.attachments,own.images)
+    w.a.mentioned = own.skills.clone()
+}
+
+// Arrow keys move through history while the draft is empty or is still an
+// unchanged earlier prompt. Otherwise they move the cursor.
+priv fn recall(mut w: Workspace,up: bool) -> bool {
+    let text = w.prompt.text()
+    let active = w.recall.active && !text.is_empty() && text == w.recall.text && w.prompt.caret() == text.len()
+    if !active && (!up || !text.is_empty()) { return false }
+    let count = gather(mut w)
+    let at = if active { paint.min(w.recall.at,count) } else { count }
+    if up && at == 0 {
+        if count > 0 { w.a.hint = "This is the first message" }
+        return true
+    }
+    if !up && at+1 >= count {
+        let first = std.mem.replace(mut w.recall,Recall {})
+        put_prompt(mut w,"",Along { images:first.images.clone() })
+        return true
+    }
+    if up { at -= 1 } else { at += 1 }
+    // One edit, so undo can return to a draft cleared before.
+    let found = prompt_at(w,at)
+    let own = along_at(w,at)
+    // Images picked before any text come back at the end of the walk.
+    let first = if active { w.recall.images.clone() } else { w.a.attachments.clone() }
+    put_prompt(mut w,found,own)
+    w.recall = Recall { text:move found,at,active:true,images:move first }
+    w.inline_menu = .None
+    w.dismissed = true
+    true
+}
+
+priv fn prompt_history(mut w: Workspace) {
+    let list = past(mut w)
+    if list.is_empty() { w.a.hint = "No earlier messages"; return }
+    let rows: Vec<session.Choice> = []
+    let seen: Set<str> = []
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        if !seen.insert(list[i].clone()) { continue }
+        rows.push(session.Choice { label:list[i].replace("\n"," ").trim().clone(),description:"",value:list[i].clone() })
+    }
+    open(mut w,EARLIER_MENU,move rows)
+}
+
+priv fn use_prompt(mut w: Workspace,text: str) {
+    // One edit, so undo brings an unsent draft back.
+    let i = gather(mut w)
+    while i > 0 && prompt_at(w,i-1) != text { i -= 1 }
+    let own = if i > 0 { along_at(w,i-1) } else { Along {} }
+    put_prompt(mut w,text,own)
+    w.recall = Recall {}
+    w.a.focus = .Chat
+    w.inline_menu = .None
+    w.dismissed = true
+}
+
+priv fn can_rewind(w: Workspace) -> bool {
+    for e in w.a.entries { if e.role == .User && !e.steered && !e.turn.is_empty() { return true } }
+    false
+}
+
+priv fn rewind_menu(mut w: Workspace) {
+    if blocked(mut w,"rewind") { return }
+    let rows: Vec<session.Choice> = []
+    let i = w.a.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = w.a.entries[i]
+        if e.role != .User || e.steered || e.turn.is_empty() { continue }
+        rows.push(session.Choice { label:session.headline(session.wording(session.own_prompt(w.a,e),e.images)),description:e.time.clone(),value:e.turn.clone() })
+    }
+    if rows.is_empty() { w.a.hint = "No earlier message to edit"; return }
+    open(mut w,EDIT_EARLIER_MENU,move rows)
+}
+
+priv fn confirm_rewind(mut w: Workspace,item: session.Choice) {
+    w.confirm_thread = w.a.thread_id.clone()
+    w.rewind_turn = item.value.clone()
+    let quote = ui.tokens.fit(item.label,46,.Right)
+    open(mut w,REWIND_MENU,[
+        session.Choice { label:"Cancel",description:"Removes “$quote” and everything after it, for you and for Codex. Your files stay as they are now." },
+        session.Choice { label:"Rewind and edit",description:"" }])
+}
+
+priv fn rewind_now(mut w: Workspace) {
+    if w.confirm_thread != w.a.thread_id || blocked(mut w,"rewind") { return }
+    if !draft_free(w) { w.a.hint = "Finish or clear your draft first"; return }
+    for e in w.a.entries {
+        if e.role != .User || e.turn != w.rewind_turn { continue }
+        let text = session.own_prompt(w.a,e)
+        // The plan it implemented has its own button for that again.
+        for s in w.a.book.submissions { if s.turn == e.turn { text = "" } }
+        let turn = e.turn.clone()
+        let images = e.images.clone()
+        engine.rewind(mut w.a,turn,text,images)
+        return
+    }
+}
+
+// Views that pointed into the removed part of the conversation start over.
+priv fn after_rewind(mut w: Workspace) {
+    w.history.width = 0
+    w.view = View {}
+    w.feedback = Feedback {}
+    w.diagrams = transcript.Diagrams {}
+    w.find = Find { query:tui.TextInputState.single_line() }
+    w.recall = Recall {}
+    w.select.selection = false
+    w.select.selecting = false
+    w.doc_select.selected = false
+    w.tool_target = 0
+    w.jump_entry = 0
+    w.a.scroll = 0
+}

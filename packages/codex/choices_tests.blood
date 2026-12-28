@@ -1,0 +1,102 @@
+namespace engine
+
+priv fn asked(method: str,params: str) -> session.App {
+    let a = session.App { ready:true,thread_id:"t",turn_id:"u",busy:true }
+    receive(mut a,"{\"id\":5,\"method\":\"$method\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",$params}}")
+    a
+}
+priv fn command_with(decisions: str) -> session.App { asked("item/commandExecution/requestApproval","\"itemId\":\"x\",\"command\":\"make\",\"availableDecisions\":[$decisions]") }
+priv fn server_asks(rest: str) -> session.App { asked("mcpServer/elicitation/request","\"serverName\":\"files\",$rest") }
+priv fn field_of(a: session.App,label: str) -> str { for f in a.requests[0].fields { if f.label == label { return f.value.clone() } }; "" }
+priv fn answered(mut a: session.App,name: str) -> str { decide(mut a,name); if a.outbox.is_empty() { "" } else { a.outbox[a.outbox.len()-1].clone() } }
+
+const TOOL: str = "\"mode\":\"form\",\"message\":\"Allow delete?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}},\"_meta\":{\"codex_approval_kind\":\"mcp_tool_call\",MORE}"
+
+test "a tool approval names what it would act on" {
+    let a = server_asks("\"environmentId\":\"staging\",${TOOL.replace("MORE","\"tool_params\":{\"path\":\"/secret-looking\"},\"tool_params_display\":[{\"name\":\"path\",\"value\":\"/tmp/a\",\"display_name\":\"File\"},{\"name\":\"force\",\"value\":true}]")}")
+    assert field_of(a,"Environment") == "staging" && field_of(a,"File") == "/tmp/a" && field_of(a,"force") == "true"
+    for f in a.requests[0].fields { assert !f.value.contains("secret-looking") }
+    // Without a display list the raw ones are all there is, kept short.
+    let long = "x".repeat(5000)
+    let many = "\"b\":\"$long\",\"a\":{\"deep\":[1,2]}"
+    for i in 0..12 { many = "$many,\"k$i\":\"line\\nbreak\"" }
+    let b = server_asks(TOOL.replace("MORE","\"tool_params\":{$many}"))
+    assert characters(field_of(b,"b")) == 200 && field_of(b,"b").ends_with("…") && field_of(b,"a").contains("[1,2]") && field_of(b,"k0") == "line break"
+    assert field_of(b,"Not shown") == "6 more in the raw request"
+}
+
+test "a tool approval keeps the scopes its server offers" {
+    for (offer,session,always) in [("\"persist\":\"session\"",true,false),("\"persist\":[\"session\",\"always\"]",true,true),("\"x\":1",false,false)] {
+        let a = server_asks(TOOL.replace("MORE",offer))
+        assert offers(a.requests[0],"session") == session && offers(a.requests[0],"prefix") == always
+        if session { let b = server_asks(TOOL.replace("MORE",offer)); assert answered(mut b,"session").contains("\"action\":\"accept\"") && b.outbox[0].contains("\"_meta\":{\"persist\":\"session\"}") }
+        if always { let b = server_asks(TOOL.replace("MORE",offer)); assert answered(mut b,"prefix").contains("\"_meta\":{\"persist\":\"always\"}") }
+        let b = server_asks(TOOL.replace("MORE",offer))
+        assert answered(mut b,"accept").contains("\"_meta\":null")
+        assert answered(mut a,"cancel").contains("\"action\":\"cancel\"") && a.outbox[0].contains("\"codex_approval_cancellation_reason\":\"user\"")
+    }
+}
+
+test "every decision Codex offers has an answer of its own" {
+    let rule = "{\"acceptWithExecpolicyAmendment\":{\"execpolicy_amendment\":WORDS}}"
+    let list = "\"accept\",${rule.replace("WORDS","[\"git\",\"commit -m\"]")},${rule.replace("WORDS","[\"python\",\"-c\",\"a\\nb\"]")},${rule.replace("WORDS","[\"git\",\"commit\",\"it's\"]")},\"decline\",\"cancel\""
+    let a = command_with(list)
+    // Where an argument ends is visible, and a rule of several lines is left out.
+    assert field_of(a,"Rule 1") == "Commands starting with: git 'commit -m'" && field_of(a,"Rule 2") == "Commands starting with: git commit 'it'\\''s'"
+    assert offers(a.requests[0],"prefix") && offers(a.requests[0],"prefix/2") && !offers(a.requests[0],"prefix/3")
+    for i in 0..a.requests[0].choices.len() { for k in 0..i { assert a.requests[0].choices[i].key != a.requests[0].choices[k].key } }
+    let second = command_with(list)
+    assert answered(mut second,"prefix/2").contains("[\"git\",\"commit\",\"it's\"]")
+    assert answered(mut a,"prefix").contains("[\"git\",\"commit -m\"]")
+    for (name,result) in [("decline","decline"),("cancel","cancel")] {
+        let b = command_with(list)
+        b.info.goal_state = "active"
+        assert answered(mut b,name) == "{\"id\":5,\"result\":{\"decision\":\"$result\"}}"
+        assert b.queue_paused == (name == "cancel") && b.outbox.len() == if name == "cancel" { 2u64 } else { 1u64 }
+    }
+    let net = "{\"applyNetworkPolicyAmendment\":{\"network_policy_amendment\":{\"host\":\"a.example\",\"action\":\"ACTION\"}}}"
+    let c = command_with("\"accept\",${net.replace("ACTION","allow")},${net.replace("ACTION","deny")},\"cancel\"")
+    assert field_of(c,"Block rule") == "No network access to: a.example" && offers(c.requests[0],"prefix")
+    assert answered(mut c,"block").contains("\"action\":\"deny\"")
+}
+
+test "extra access can be reviewed for the rest of the turn" {
+    let a = asked("item/permissions/requestApproval","\"itemId\":\"p\",\"permissions\":{\"network\":{\"enabled\":true}}")
+    assert answered(mut a,"strict") == "{\"id\":5,\"result\":{\"permissions\":{\"network\":{\"enabled\":true}},\"scope\":\"turn\",\"strictAutoReview\":true}}"
+}
+
+test "a form that cannot be shown waits for the user" {
+    let shape = "\"mode\":\"form\",\"message\":\"Tags?\",\"requestedSchema\":{\"type\":\"object\",\"required\":[NEEDS],\"properties\":{\"tags\":{\"type\":\"object\"}}}"
+    for needs in ["","\"tags\""] {
+        let a = server_asks(shape.replace("NEEDS",needs))
+        assert a.requests.len() == 1 && a.outbox.is_empty() && !asking(a) && !field_of(a,"Its form").is_empty()
+        let sent = answered(mut a,"accept")
+        assert sent.is_empty() == !needs.is_empty()
+        if needs.is_empty() { assert sent.contains("\"action\":\"accept\"") } else { assert answered(mut a,"cancel").contains("\"action\":\"cancel\"") }
+    }
+}
+
+test "a page is opened only when asked and confirmed afterwards" {
+    let a = server_asks("\"mode\":\"url\",\"message\":\"Sign in\",\"url\":\"https://id.example/x?y=1\"")
+    assert field_of(a,"Link") == "https://id.example/x?y=1" && a.browse.is_empty()
+    decide(mut a,"accept")
+    assert a.outbox.is_empty() && a.requests.len() == 1
+    decide(mut a,"open")
+    assert a.browse == "https://id.example/x?y=1" && a.requests.len() == 1 && a.outbox.is_empty()
+    assert answered(mut a,"accept") == "{\"id\":5,\"result\":{\"action\":\"accept\",\"content\":null,\"_meta\":null}}"
+    for url in ["http://a.example","https://","https://user@a.example","https://a.example\\\\@b","https://\u{430}pple.com","file:///etc/passwd","javascript:1"] {
+        let b = server_asks("\"mode\":\"url\",\"message\":\"m\",\"url\":\"$url\"")
+        assert b.requests.is_empty() && b.outbox[0].contains("decline") && b.browse.is_empty()
+    }
+    for (url,ok) in [("https://chatgpt.com/apps",true),("https://auth.chatgpt.com",true),("https://notchatgpt.com",false),("https://chatgpt.com.evil.example",false)] {
+        let b = asked("mcpServer/elicitation/request","\"serverName\":\"codex_apps\",\"mode\":\"url\",\"message\":\"m\",\"url\":\"$url\"")
+        assert (b.requests.len() == 1) == ok
+    }
+}
+
+test "a device check can be refused but not passed" {
+    let a = server_asks("\"mode\":\"openai/userVerification\",\"title\":\"Confirm payment\",\"description\":\"To Bee\",\"challenge\":\"abc\"")
+    assert a.requests[0].details == "Confirm payment\nTo Bee"
+    decide(mut a,"accept")
+    assert a.outbox.is_empty() && answered(mut a,"decline").contains("\"action\":\"decline\"")
+}

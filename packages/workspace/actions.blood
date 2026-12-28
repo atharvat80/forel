@@ -1,0 +1,804 @@
+namespace desk
+
+priv fn simple(mut w: Workspace, title: str, choices: str) {
+    let list: Vec<session.Choice> = []
+    for option in choices.split("|") {
+        list.push(session.Choice { label: prefs.display(option), description: "", value: option.clone() })
+    }
+    open(mut w,title,move list)
+}
+// What can be done with the conversation on screen, from wherever its name is.
+priv fn thread_actions(mut w: Workspace) {
+    if w.a.thread_id.is_empty() { w.a.hint = thread_title(w); return }
+    w.confirm_thread = w.a.thread_id.clone()
+    simple(mut w,THREAD_MENU,"Rename|Fork|Copy thread ID|Copy working directory|Close locally|Archive…")
+}
+// The value in use, for menus that change one setting.
+priv fn current_value(w: Workspace) -> str {
+    if w.menu == engine.EFFORT_MENU { return w.a.effort.clone() }
+    if w.menu == engine.MODEL_MENU { return w.a.model.clone() }
+    if w.menu == THEME_MENU { w.prefs.value(.Theme) }
+    else if w.menu == TITLE_MENU { w.prefs.value(.Title) }
+    else if w.menu == STATUS_LINE_MENU { w.prefs.value(.Status) }
+    else if w.menu == DIFF_LAYOUT_MENU { w.prefs.value(.Diff) }
+    else if w.menu == PETS_MENU { w.prefs.value(.Pet) }
+    else if w.menu == VERSIONS_MENU { "${w.view.entry}/${w.view.revision}" }
+    else { "" }
+}
+priv fn show_current(mut w: Workspace) {
+    if w.menu == engine.PERMISSIONS || w.menu == engine.TASK_APPROVALS {
+        // Start where Enter changes nothing.
+        for j in 0..w.order.len() { if w.items[w.order[j]].current { w.selected = j; break } }
+        reveal(mut w)
+        return
+    }
+    let value = current_value(w)
+    if value.is_empty() { return }
+    for j in 0..w.order.len() { if w.items[w.order[j]].value == value { w.selected = j } }
+    reveal(mut w)
+}
+// Open on the level in use, with the same labels however the list arrived.
+priv fn show_effort(mut w: Workspace) {
+    for item in mut w.items { item.label = prefs.display(item.value) }
+    refilter(mut w)
+    for j in 0..w.order.len() { if w.items[w.order[j]].value == w.a.effort { w.selected = j } }
+    reveal(mut w)
+}
+priv fn shortcuts(mut w: Workspace) {
+    let list: Vec<session.Choice> = []
+    let undo = key_hint(w,"Cmd-Z / Cmd-Y|Undo or redo, also Ctrl-Z / Ctrl-Y","Ctrl-Z / Ctrl-Y|Undo or redo").split("|")
+    let rows = [key_row_for(w,["composer.toggle_shortcuts"],"?","These shortcuts, from an empty composer"),key_row_for(w,["editor.move_up","composer.history_search_previous"],"↑ / Ctrl-R","Earlier messages"),"Esc Esc|Edit an earlier message",
+        key_row_for(w,["global.find_transcript"],"F3","Find in this conversation"),key_row_for(w,["chat.toggle_voice"],"F8","Start or stop a voice conversation"),key_row_for(w,["chat.toggle_voice_mute"],"F9","Mute or unmute. Hold it to talk"),
+        "!|Run a shell command outside the sandbox",key_row_for(w,["chat.decrease_reasoning_effort","chat.increase_reasoning_effort"],"Alt-, / Alt-.","Lower or raise reasoning"),key_hint(w,"Cmd-P / Ctrl-P|Commands","Ctrl-P|Commands"),key_hint(w,"Cmd-, / /settings|Settings","/settings|Settings"),"Shift-Tab|Code or Plan for the next message",
+        key_row_for(w,["global.toggle_side_conversation"],"Ctrl-/","Switch main and side chat"),"Ctrl-T|Cycle activity","${if stop_key(w) == "Ctrl-C" { "" } else { "${stop_key(w)} / " }}Ctrl-C|Stop work or review",
+        "e / a / v|Edit, implement or browse plans",key_hint(w,"Cmd-S / Ctrl-S|Save locally","Ctrl-S|Save locally"),key_hint(w,"Cmd-P / Ctrl-P|Preview in plan editor","Ctrl-P in editor|Preview draft"),
+        "Alt-↑ / Alt-↓|Move plan line",key_row_for(w,["composer.undo","composer.redo"],undo[0],if changed(w,"composer.undo") || changed(w,"composer.redo") { "Undo or redo" } else { undo[1] }),
+        "c / f / s|Comment, view comments or send a plan’s","y|Copy document selection","[ / ]   n / p|Jump file or hunk",
+        "g / l / t|Files, layout, turn or tree","Tab in split diff|Choose left or right line",
+        key_row_for(w,["composer.submit","composer.queue"],"Enter / Tab","Send now or queue while running"),"y / n|Allow once or decline","a / p|Allow for the session or a prefix, when offered","v in approval|Change reviewer for this task",
+        "r in approval|Show or hide the raw request",
+        "Ctrl-B in question|Previous answer","Ctrl-F after turn|Start a follow-up with the answer",
+        "Ctrl-O|Follow latest reply",key_row_for(w,["editor.insert_newline"],"Shift-Enter","New line"),key_hint(w,"Cmd-G / Ctrl-G|Spelling and grammar","Ctrl-G|Spelling and grammar"),
+        "Ctrl-R in a list|Refresh","Ctrl-C|Interrupt or clear","Ctrl-Q|Quit",
+        "Drag / Shift-arrows|Select text","Double / triple click|Select word or line",
+        "Cmd-A / C / X / V|Select all, copy, cut or paste","Esc|Clear selection or go back"]
+    let pairs: Vec<str> = []
+    for action in ACTIONS { if changed(w,action.id) { pairs.push("${current_keys(w,action.id)}|${action.name}, changed with /keymap") } }
+    for row in rows { if !row.is_empty() { pairs.push(row.clone()) } }
+    if w.prefs.on(.Vim) {
+        for row in ["w b e / 0 ^ $$ / gg G|Vim: go to a word, line end or draft end","i a / I A / o O|Vim: type here, at a line end or on a new line","x / u|Vim: delete a character or undo"] { pairs.push(row.clone()) }
+    }
+    for pair in pairs {
+        let halves = pair.split("|")
+        list.push(session.Choice { label: halves[0].clone(), description: halves[1].clone() })
+    }
+    for b in bindings() {
+        list.push(session.Choice { label:"Ctrl-X ${b.key}",description:if chord_sends(w,b.code) { "Send" } else { b.name.clone() } })
+    }
+    open(mut w,SHORTCUTS_MENU,move list)
+}
+priv fn blocked(mut w: Workspace,name: str,arg: str = "") -> bool {
+    if !w.a.pages.thread.is_empty() && !among("sessions threads inspector focus help settings quit copy",name) {
+        w.a.hint = "Wait for history to finish loading"
+        return true
+    }
+    let issue = commands.blocked_reason(w.a,name,arg)
+    if issue.is_empty() && name == "permissions" && engine.presetting(w.a) { issue = engine.SETTLING }
+    if issue.is_empty() && ((name == "side" || name == "review" || name == "fork") && engine.settling(w.a) || takes_choices(name) && engine.undecided(w.a) || name == "plan" && !arg.is_empty() && no_place(w)) { issue = engine.SETTLING }
+    if issue.is_empty() && name == "goal" && !arg.is_empty() && engine.goal_pending(w.a) { issue = "Codex is still setting the last goal. Send this again in a moment" }
+    if issue.is_empty() { return false }
+    w.a.hint = issue.replace("press Esc","press ${stop_key(w)}")
+    true
+}
+// These start a thread with the choices made here.
+priv fn takes_choices(name: str) -> bool {
+    match name { "new" | "clear" | "fork" | "provider" | "cd" | "worktree" | "archive" | "delete" => true, _ => false }
+}
+priv fn visible_commands(w: Workspace) -> Vec<session.Choice> {
+    let items: Vec<session.Choice> = []
+    for c in w.catalog {
+        if w.a.side.serial != 0 && !commands.side_command(c.label) { continue }
+        if c.label == "code" && !w.a.planning { continue }
+        if c.label == "fast" && engine.models_ready(w.a) && !engine.has_fast(w.a) { continue }
+        items.push(c.clone())
+    }
+    items
+}
+priv fn palette(mut w: Workspace) {
+    let items = visible_commands(w)
+    open(mut w,COMMANDS_MENU,move items)
+}
+
+// Run without words, this does something else than its row says.
+priv fn needs_words(command: str) -> bool { command == "cd" }
+// Inline completion replaces its token. Palette insertion prefixes the draft
+// in a single undoable edit, including when the draft spans several lines.
+priv fn compose(mut w: Workspace, command: str, end: u64 = 0) {
+    w.a.focus = .Chat
+    let _ = w.prompt.replace_range(0,end,"/$command ")
+    w.inline_menu = .None
+    w.dismissed = true
+}
+priv fn run(mut w: Workspace, prompt: str, kind: session.TurnKind = .Code, editable: str = "") {
+    if w.a.demo { w.a.hint = "Replay only  draft kept"; return }
+    if !w.a.ready || w.a.thread_id.is_empty() { w.a.hint = "Codex is not connected"; return }
+    if w.a.busy || kind != .Review && engine.settling(w.a) {
+        if kind == .Review { w.a.hint = "Wait for the turn to finish"; return }
+        let images = std.mem.take(mut w.a.attachments)
+        let skills = std.mem.take(mut w.a.mentioned)
+        w.a.queued.push(session.Queued { text:prompt.clone(),kind,editable:editable.clone(),images:move images,skills:move skills })
+        if !w.a.busy { w.a.hint = "Queued until Codex confirms your change" }
+        return
+    }
+    if kind == .Review { engine.review(mut w.a,prompt,editable); return }
+    // Comments on a plan bring the plan along themselves.
+    if kind == .Plan && !(session.plan_request(prompt) is .Some(_)) {
+        let i = session.latest(w.a,.Plan)
+        if i < w.a.entries.len() && w.a.entries[i].edited && !w.a.entries[i].submitted {
+            let text = "$prompt${session.SAVED}${w.a.entries[i].text}"
+            engine.begin_turn(mut w.a,text,kind,false,editable,prompt)
+            return
+        }
+    }
+    engine.begin_turn(mut w.a,prompt,kind,false,editable)
+}
+
+// Each of these takes the commands it knows and leaves the rest.
+priv fn settings_command(mut w: Workspace,name: str,arg: str) -> bool {
+    if name == "settings" {
+        engine.load_summary(mut w.a)
+        open(mut w,SETTINGS_MENU,prefs.choices(w.prefs))
+    } else if name == "theme" {
+        let names = std.text.join(w.prefs.options(.Theme),"|")
+        simple(mut w,THEME_MENU,names)
+        show_current(mut w)
+    }
+    else if name == "keymap" { if w.a.ready && !w.a.demo { engine.read_keys(mut w.a); w.keys_wanted = true; w.a.hint = "Reading keys…" } else { w.a.hint = "Requires a live Codex connection" } }
+    else if name == "title" { if arg.is_empty() { simple(mut w,TITLE_MENU,"Project|Session|Off"); show_current(mut w) } else { w.prefs.set(.Title,arg) } }
+    else if name == "statusline" { if arg.is_empty() { simple(mut w,STATUS_LINE_MENU,"Full|Compact|Hidden"); show_current(mut w) } else { w.prefs.set(.Status,arg) } }
+    else if name == "pets" {
+        if arg.is_empty() { pet_picker(mut w) }
+        else { w.prefs.set(.Pet,w.prefs.pet(arg)) }
+    }
+    else if name == "vim" {
+        let old = w.prefs.clone()
+        w.prefs.set(.Vim,if w.prefs.on(.Vim) { "Off" } else { "On" })
+        prefs_changed(mut w,old)
+    }
+    else if name == "activity" { activity_command(mut w,arg) }
+    else { return false }
+    true
+}
+priv fn activity_command(mut w: Workspace,arg: str) {
+    let action = std.text.lower(arg)
+    if action == "collapse" || action == "expand" { fold_all(mut w,action == "expand"); return }
+    let old = w.prefs.clone()
+    let next = match w.prefs.value(.Activity) { "Summary" => "One line each", "One line each" => "Full", _ => "Summary" }
+    w.prefs.set(.Activity,if arg.is_empty() { next } else { commands.detail(arg) })
+    prefs_changed(mut w,old)
+}
+priv fn goal_command(mut w: Workspace,arg: str) {
+    let thread = std.json.encode(w.a.thread_id)
+    let word = std.text.lower(arg)
+    if word.is_empty() || word == "edit" { engine.request(mut w.a,"thread/goal/get","{\"threadId\":$thread}",word) }
+    else if word == "clear" { simple(mut w,CLEAR_GOAL_MENU,"Cancel|Clear goal") }
+    else if word == "resume" { engine.resume_goal(mut w.a) }
+    else if word == "pause" {
+        engine.request(mut w.a,"thread/goal/set","{\"threadId\":$thread,\"origin\":\"user\",\"status\":\"paused\"}")
+    } else if w.a.goal.edit && !w.a.info.goal.is_empty() { engine.edit_goal(mut w.a,arg) }
+    else { engine.new_goal(mut w.a,arg) }
+    w.a.goal.edit = false
+}
+priv fn show_last_reply(mut w: Workspace) {
+    let i = w.a.entries.len()
+    while i > 0 {
+        i -= 1
+        if w.a.entries[i].role != .Assistant { continue }
+        w.a.following = false
+        for j in 0..w.history.rows.len() {
+            if w.history.rows[j].anchor == i { w.a.scroll = j; return }
+        }
+    }
+}
+// What is about this conversation, and which one is open.
+priv fn thread_command(mut w: Workspace,name: str,arg: str) -> bool {
+    if name == "goal" { goal_command(mut w,arg) }
+    else if name == "last" { show_last_reply(mut w) }
+    else if name == "rewind" { rewind_menu(mut w) }
+    else if name == "recap" {
+        engine.recap(mut w.a)
+        w.a.hint = w.a.hint.replace("Esc Cancel","${stop_key(w)} Cancel")
+    }
+    else if name == "compact" { engine.compact(mut w.a) }
+    else if name == "new" || name == "fork" { w.navigation = name.clone(); w.destination = arg.clone() }
+    else if name == "cd" { w.navigation = "move"; w.destination = if arg.is_empty() { "~" } else { arg.clone() } }
+    else if name == "clear" {
+        // Clear starts a clean view. Retain the entire previous workspace, including side chats.
+        w.navigation = "clear"
+        w.destination = arg.clone()
+    }
+    else if name == "resume" {
+        if !arg.is_empty() { w.navigation = "resume"; w.destination = arg.clone() }
+        else { browse_sessions(mut w) }
+    }
+    else if name == "rename" { rename_command(mut w,arg) }
+    else if name == "archive" {
+        if w.a.side.serial > 0 { w.side_action = "close" }
+        else { w.confirm_thread = w.a.thread_id.clone(); simple(mut w,ARCHIVE_MENU,"Cancel|Archive and start new") }
+    }
+    else if name == "delete" { confirm_delete(mut w) }
+    else if name == "close" { w.navigation = "close" }
+    else { return false }
+    true
+}
+priv fn rename_command(mut w: Workspace,arg: str) {
+    if !arg.is_empty() { engine.rename(mut w.a,arg); return }
+    open(mut w,RENAME_MENU,[])
+    w.query.set_text(w.a.tag.clone())
+    if w.prefs.on(.Names) { engine.suggest_name(mut w.a) }
+}
+priv fn model_menu(mut w: Workspace) {
+    if !w.a.ready || w.a.demo { w.a.hint = "Requires a live Codex connection"; return }
+    open(mut w,engine.MODEL_MENU,engine.model_choices(w.a))
+    show_current(mut w)
+    engine.open_models(mut w.a)
+}
+priv fn effort_menu(mut w: Workspace) {
+    if engine.models_ready(w.a) || w.a.demo {
+        open(mut w,engine.EFFORT_MENU,engine.effort_choices(w.a))
+        show_effort(mut w)
+    } else if !w.a.ready { w.a.hint = "Requires a live Codex connection" }
+    else { open(mut w,engine.EFFORT_MENU,[]); engine.open_efforts(mut w.a) }
+}
+priv fn provider_command(mut w: Workspace,arg: str) {
+    if arg.is_empty() { remote(mut w,"modelProvider/list","{}",PROVIDER_MENU); return }
+    let provider = std.json.encode(commands.token(arg))
+    let id = commands.argument(arg)
+    let model = if id.is_empty() { "null" } else { std.json.encode(id) }
+    w.navigation = "provider"
+    w.destination = "{\"modelProvider\":$provider,\"model\":$model}"
+}
+priv fn model_command(mut w: Workspace,name: str,arg: str) -> bool {
+    if name == "model" { if arg.is_empty() { model_menu(mut w) } else { engine.choose_model(mut w.a,arg) } }
+    else if name == "effort" { effort_menu(mut w) }
+    else if name == "fast" { engine.set_fast(mut w.a,std.text.lower(arg)) }
+    else if name == "approve" { denials_menu(mut w) }
+    else if name == "permissions" { if arg.is_empty() { remote(mut w,"reviewers","",engine.PERMISSIONS) } else { engine.choose_access(mut w.a,arg) } }
+    else if name == "provider" { provider_command(mut w,arg) }
+    else { return false }
+    true
+}
+priv fn draft_command(mut w: Workspace,name: str,arg: str) -> bool {
+    if name == "mention" { open_files(mut w) }
+    else if name == "spell" {
+        if !arg.is_empty() { w.prompt.set_text(arg.clone()) }
+        if w.prompt.is_empty() { compose(mut w,"spell"); w.a.hint = "Type the text to check, then press Enter" }
+        else { w.spelling = true }
+    } else if name == "init" {
+        if !w.prompt.is_empty() { w.a.hint = "Finish or clear your draft before /init"; return true }
+        let _ = w.prompt.insert("Read the repository and draft AGENTS.md with its build, test, and review conventions. Preserve existing instructions.")
+    }
+    else if name == "attach" {
+        if arg.is_empty() { open(mut w,ATTACH_MENU,[]) } else { w.ask(.Attach(arg.clone())) }
+    } else if name == "detach" { w.a.attachments.clear() }
+    else if name == "queue" { queue_menu(mut w) }
+    else if name == "editor" { w.external = true }
+    else { return false }
+    true
+}
+priv fn work_command(mut w: Workspace,name: str,arg: str,original: str) -> bool {
+    if name == "plan" {
+        mode(mut w,true)
+        if !arg.is_empty() { run(mut w,arg,.Plan,original) }
+    } else if name == "code" { mode(mut w,false) }
+    else if name == "review" {
+        if arg.is_empty() { review_menu(mut w); return true }
+        w.a.review_instructions = arg.clone()
+        simple(mut w,REVIEW_MENU,"Cancel|Start review")
+    }
+    else if name == "comments" { feedback(mut w) }
+    else if name == "diff" {
+        let i = session.latest(w.a,.Changes)
+        open_diff(mut w,i,arg != "turn")
+    }
+    else if name == "worktree" { trees_menu(mut w) }
+    else if name == "interrupt" { stop(mut w) }
+    else if name == "ps" { remote(mut w,"thread/backgroundTerminals/list","{\"threadId\":${std.json.encode(w.a.thread_id)}}","Background terminals") }
+    else if name == "stop" {
+        w.confirm_thread = w.a.thread_id.clone()
+        simple(mut w,STOP_TERMINALS_MENU,"Cancel|Stop all in this thread")
+    }
+    else { return false }
+    true
+}
+priv fn mcp_command(mut w: Workspace,arg: str) {
+    if arg.is_empty() { browse(mut w,false) }
+    else if w.a.demo || !w.a.ready { w.a.hint = "Requires a live Codex connection" }
+    else if std.text.lower(arg) == "verbose" { engine.describe_servers(mut w.a) }
+    else { engine.sign_in_server(mut w.a,arg[6..].clone()) }
+}
+// What Codex has besides the conversation.
+priv fn codex_command(mut w: Workspace,name: str,arg: str) -> bool {
+    if name == "skills" { remote(mut w,"skills/list",engine.skills_params(w.a),SKILLS_MENU) }
+    else if name == "mcp" { mcp_command(mut w,arg) }
+    else if name == "apps" { remote(mut w,"app/list","{}",APPS_MENU) }
+    else if name == "plugins" { browse(mut w,true) }
+    else if name == "hooks" { list_hooks(mut w) }
+    else if name == "reload" {
+        engine.request(mut w.a,"config/mcpServer/reload")
+        engine.request(mut w.a,"skills/list",engine.skills_params(w.a,true),"refresh")
+        reset_files(mut w)
+    } else if name == "status" { engine.request(mut w.a,"account/read") }
+    else if name == "feedback" {
+        w.confirm_thread = w.a.thread_id.clone()
+        open(mut w,DIAGNOSTICS,[
+            session.Choice { label:"Cancel",description:"The logs may include prompts, paths and code. The ZIP goes to the feedback folder in Codex’s home." },
+            session.Choice { label:"Save logs to a ZIP",description:"" },
+            session.Choice { label:"Send logs to OpenAI",description:"" }])
+    }
+    else if name == "login" || name == "codex" {
+        if w.a.demo || w.a.busy { w.a.hint = "Requires an idle live session"; return true }
+        w.handoff = name.clone()
+        w.a.quit = true
+    }
+    else { return false }
+    true
+}
+priv fn copy_command(mut w: Workspace,arg: str) {
+    if arg != "resume" { copy(mut w); return }
+    let command = session.resume_command(w.a)
+    if command.is_empty() { w.a.hint = "No resumable thread" }
+    w.ask(.Copy(move command))
+}
+priv fn execute(mut w: Workspace, name: str, arg: str = "", original: str = "") {
+    if blocked(mut w,name,arg) { return }
+    if settings_command(mut w,name,arg) || thread_command(mut w,name,arg) || model_command(mut w,name,arg) { return }
+    if draft_command(mut w,name,arg) || work_command(mut w,name,arg,original) || codex_command(mut w,name,arg) { return }
+    if name == "side" {
+        w.side_launch = true
+        w.side_question = arg.clone()
+    }
+    else if name == "help" { shortcuts(mut w) }
+    else if name == "links" { w.ask(.Links) }
+    else if name == "pwd" { session.notice(mut w.a,w.a.project.clone()) }
+    else if name == "voice" { voice_command(mut w,arg) }
+    else if name == "find" { find_open(mut w,arg) }
+    else if name == "agents" || name == "sessions" || name == "inspector" || name == "focus" || name == "questions" { w.pane_action = name.clone() }
+    else if name == "usage" { open_usage(mut w,arg); w.pane_action = "usage" }
+    else if name == "copy" { copy_command(mut w,arg) }
+    else if name == "export" { export_command(mut w,arg) }
+    else if name == "quit" { w.a.quit = true }
+    else { w.a.hint = "Unknown command /$name" }
+}
+
+// Asked once. Leaving the question means the session's own folder, as in Codex.
+priv fn choose_folder(mut w: Workspace) {
+    if !w.a.seek.choose || !w.menu.is_empty() { return }
+    if w.folder_asked { w.folder_asked = false; engine.open_found(mut w.a,false); return }
+    w.folder_asked = true
+    // The end of a long path tells more than its start.
+    let there = ui.tokens.fit(w.a.seek.cwd,34,.Left)
+    let here = ui.tokens.fit(w.a.seek.here,34,.Left)
+    open(mut w,FOLDERS,[
+        session.Choice { label:"The session’s folder",description:there.clone(),value:"Session" },
+        session.Choice { label:"This folder",description:here.clone(),value:"Current" },
+        session.Choice { label:"Always the session’s folder",description:"Change this in Settings.",value:"always/Session" },
+        session.Choice { label:"Always the folder I am in",description:"Change this in Settings.",value:"always/Current" }])
+}
+// Asked once. Leaving the question means no.
+priv fn ask_trust(mut w: Workspace) {
+    if w.a.gate.stage != .Ask || !w.menu.is_empty() { return }
+    if w.trust_asked { settle_trust(mut w,false); return }
+    w.trust_asked = true
+    if w.a.gate.restricted {
+        open(mut w,UNTRUSTED,[
+            session.Choice { label:"Open it without its settings",description:"You marked this folder as untrusted, and that stays as it is. Its own settings and hooks stay off. Codex can still work there, within your permission settings.\n\n${w.a.gate.cwd}" },
+            session.Choice { label:"Do not open it",description:"" }])
+        return
+    }
+    let whole = if w.a.gate.keys[0] == w.a.gate.cwd { "" } else { "\nThis covers the whole repository: ${w.a.gate.keys[0]}" }
+    open(mut w,TRUST,[
+        session.Choice { label:if w.a.gate.opens || w.a.vacant { "Do not open it" } else { "Keep the current folder" },description:"Codex could read, edit and run files there, within your permission settings. The folder’s own settings and hooks can run programs by themselves, even without a message from you.\n\n${w.a.gate.cwd}$whole" },
+        session.Choice { label:"Trust and continue",description:"" }])
+}
+// Without a yes, nothing that was to be sent by itself goes out later either.
+priv fn settle_trust(mut w: Workspace,yes: bool) {
+    w.trust_asked = false
+    if !yes { w.opening.send = false }
+    engine.trust_folder(mut w.a,yes)
+}
+priv fn confirm_access(mut w: Workspace) {
+    w.confirm_thread = w.a.thread_id.clone()
+    w.access_asked = true
+    open(mut w,ALL_ACCESS,[
+        session.Choice { label:"Cancel",description:"Codex could then change any file on this computer and use the network without asking you. Mistakes can lose or leak data. It would start with your next message." },
+        session.Choice { label:"Allow full access",description:"" }])
+}
+
+priv fn confirm_delete(mut w: Workspace) {
+    if blank_thread(w) { w.a.hint = "Nothing to delete yet"; return }
+    w.confirm_thread = w.a.thread_id.clone()
+    open(mut w,DELETE,[
+        session.Choice { label:"Keep it",description:"${ui.tokens.fit(thread_title(w).replace("\n"," "),120,.Right)}\n\nIts messages, subagents and saved side chats are deleted for good. This cannot be undone. Your files stay as they are. /archive only hides a conversation." },
+        session.Choice { label:"Delete for good",description:"" }])
+}
+priv fn confirm_goal(mut w: Workspace) {
+    w.confirm_thread = w.a.thread_id.clone()
+    let old = ui.tokens.fit(w.a.info.goal,200,.Right)
+    open(mut w,NEW_GOAL,[
+        session.Choice { label:"Cancel",description:"The current goal is not finished, and its progress would be cleared.\n\nNow: $old\nNew: ${ui.tokens.fit(w.a.goal.next,200,.Right)}" },
+        session.Choice { label:"Replace goal",description:"" }])
+}
+
+priv fn change_setting(mut w: Workspace, i: u64, back: bool) {
+    let row = w.prefs.rows[i].clone()
+    if row.action == "test" { w.ask(.Ring); return }
+    if voice_menu(row.action) { open_voice_menu(mut w,row.action); return }
+    if row.action == LANGUAGES { open_languages(mut w); return }
+    if row.action == EDITOR_MENU { ask_editor(mut w); return }
+    if !row.action.is_empty() { execute(mut w,row.action); return }
+    let n = row.options.len()
+    let index = if back { (row.selected+n-1)%n } else { (row.selected+1)%n }
+    if !row.shared.is_empty() && !w.a.demo {
+        engine.write_summary(mut w.a,row.options[index])
+        return
+    }
+    let old = w.prefs.clone()
+    w.prefs.set(row.key,row.options[index])
+    if !row.shared.is_empty() { w.prefs.dirty = old.dirty }
+    prefs_changed(mut w,old)
+}
+
+// Only in-place commands can leave the palette in front. Dialogs, document
+// views, thread transitions and composer actions take focus themselves.
+priv fn quick_action(label: str) -> bool {
+    label == "activity" || label == "vim" || label == "plan" || label == "code" ||
+        label == "copy" || label == "interrupt" || label == "detach" || label == "reload" ||
+        label == "pwd" || label == "status" || label == "goal" || label == "last" || label == "compact"
+}
+
+// A menu that opens because of the choice leads back to this one.
+priv fn choose(mut w: Workspace, tab: bool, back: bool = false) {
+    w.from = way_back(w)
+    make_choice(mut w,tab,back)
+    if w.menu.is_empty() { w.chose = true }
+    w.from.clear()
+}
+// These dialogs take what was typed instead of a row.
+priv fn typed_choice(mut w: Workspace) -> bool {
+    let typed = w.query.text().trim().clone()
+    if w.menu == ATTACH_MENU {
+        if typed.is_empty() { w.a.hint = "Enter an image path" }
+        w.ask(.Attach(typed))
+    } else if w.menu == SAVE_AS {
+        if typed.is_empty() { w.a.hint = "Enter a file name" } else { save_as(mut w,typed) }
+    } else if w.menu == RENAME_MENU {
+        if typed.is_empty() { w.a.hint = "Enter a name"; return true }
+        dismiss(mut w)
+        execute(mut w,"rename",typed)
+    } else if w.menu == EDITOR_MENU { name_editor(mut w,typed) }
+    else { return false }
+    true
+}
+priv fn palette_choice(mut w: Workspace,item: session.Choice,tab: bool) {
+    // A name or a path has its own dialog. It must never absorb the draft.
+    let insert = tab && !item.value.starts_with("<") || needs_words(item.label)
+    let keep = !insert && !w.prefs.on(.Close) && quick_action(item.label)
+    if !keep { dismiss(mut w) }
+    if insert { compose(mut w,item.label); return }
+    execute(mut w,item.label)
+    if !keep { return }
+    if item.label == "plan" || item.label == "code" {
+        w.items = visible_commands(w)
+        refilter(mut w)
+    }
+    if w.a.hint.is_empty() { w.a.hint = "/${item.label}    Esc Close" }
+}
+priv fn review_choice(mut w: Workspace,i: u64) {
+    if i == 1 && !blocked(mut w,"review") {
+        let prompt = w.a.review_instructions.clone()
+        let original = w.prompt.full()
+        if !w.a.demo { clear_prompt(mut w) }
+        run(mut w,prompt,.Review,original)
+    }
+    dismiss(mut w)
+}
+// Rows that lead on to another list, or to its question.
+priv fn tool_choice(mut w: Workspace,menu: str,item: session.Choice,i: u64) -> bool {
+    if menu == KEYS { ask_key(mut w,item.value) }
+    else if menu == KEY { choose_key(mut w,item.value) }
+    else if menu == HOOKS { ask_hook(mut w,item.value) }
+    else if menu == HOOK { choose_hook(mut w,item.value) }
+    else if menu == PLUGIN { choose_plugin(mut w,item.value) }
+    else if menu == TREES { choose_trees(mut w,item.value) }
+    else if menu == TREE { choose_tree(mut w,item.value) }
+    else if menu == DROP_TREE { if i == 1 { w.navigation = "drop-tree" } }
+    else if menu == TARGETS { choose_target(mut w,item.value) }
+    else if menu == BRANCHES { review_branch(mut w,item.value) }
+    else if menu == COMMITS { review_commit(mut w,item) }
+    else if menu == EXPORT { choose_export(mut w,i) }
+    else if menu == TAKEN { choose_taken(mut w,i) }
+    else if menu == DENIALS { confirm_retry(mut w,item.value) }
+    else { return false }
+    true
+}
+priv fn thread_action(mut w: Workspace,i: u64) {
+    if w.confirm_thread != w.a.thread_id { return }
+    if i == 0 { execute(mut w,"rename") }
+    else if i == 1 { execute(mut w,"fork") }
+    else if i == 2 { w.ask(.Copy(w.a.thread_id.clone())) }
+    else if i == 3 { w.ask(.Copy(w.a.project.clone())) }
+    else if i == 4 { execute(mut w,"close") }
+    else if i == 5 { execute(mut w,"archive") }
+}
+priv fn away_choice(mut w: Workspace,way: str) {
+    if way == "unarchive" { engine.unarchive(mut w.a) }
+    else if way == "open" { engine.open_again(mut w.a) }
+    else if way == "new" { w.navigation = "new" }
+}
+priv fn thread_choice(mut w: Workspace,menu: str,item: session.Choice,i: u64) -> bool {
+    if menu == THREAD_MENU { thread_action(mut w,i) }
+    else if menu == EARLIER_MENU { use_prompt(mut w,item.value) }
+    else if menu == EDIT_EARLIER_MENU { confirm_rewind(mut w,item) }
+    else if menu == FOLDERS && w.a.seek.choose {
+        w.folder_asked = false
+        if item.value.starts_with("always/") { w.prefs.set(.ResumeFolder,item.value[7..].clone()) }
+        engine.open_found(mut w.a,item.value.ends_with("Current"))
+    }
+    else if menu == TRUST { settle_trust(mut w,i == 1) }
+    else if menu == UNTRUSTED { settle_trust(mut w,i == 0) }
+    else if menu == SIDE_CHATS_MENU { w.side_choice = std.num.parse_u64(item.value) ?? 0 }
+    else if menu == AWAY { away_choice(mut w,item.value) }
+    else if menu == PROVIDER_MENU { execute(mut w,"provider",item.value) }
+    else if menu == engine.RESUME_MENU {
+        if w.forking { w.navigation = "fork-from"; w.destination = item.value.clone() }
+        else { execute(mut w,"resume",item.value) }
+    }
+    else { return false }
+    true
+}
+priv fn note_dropped(mut w: Workspace) {
+    let _ = w.a.book.comments.remove(w.feedback.selected) ?? { return }
+    w.feedback.selected = paint.min(w.feedback.selected,paint.sub(w.a.book.comments.len(),1))
+    note_saved(mut w)
+}
+priv fn edits_dropped(mut w: Workspace) {
+    if w.feedback.writing.is_empty() { discard_edit(mut w); return }
+    w.feedback.writing = ""
+    if w.feedback.quit { w.a.quit = true }
+}
+priv fn page_choice(mut w: Workspace,menu: str,item: session.Choice,i: u64) -> bool {
+    if menu == MESSAGE_SOURCE_MENU {
+        let at = std.num.parse_u64(item.value) ?? { return true }
+        if at < w.a.entries.len() { view_source(mut w,w.a.entries[at].text.clone()) }
+    } else if menu == COPY_LINK_MENU || menu == COPY_CODE_MENU || menu == COPY_MENU { w.ask(.Copy(item.value.clone())) }
+    else if menu == CHANGED_FILES_MENU && i < w.view.doc.files.len() {
+        go_to_file(mut w,i)
+    }
+    else if menu == NOTES_FIRST {
+        if i == 2 { implement(mut w,true) }
+        else if i == 1 { if note_count(w,w.view.key,w.view.revision) > 0 { send_notes(mut w) } else { feedback(mut w) } }
+    }
+    else if menu == VERSIONS_MENU { show_version(mut w,item) }
+    else if menu == DIAGRAMS_MENU { expand(mut w,std.num.parse_u64(item.value) ?? 0) }
+    else if menu == LINKS_MENU { w.ask(.Open { link:item.value.clone(),editor:false }) }
+    else { return false }
+    true
+}
+// A yes given for one conversation counts only there.
+priv fn confirmed_here(mut w: Workspace,menu: str,item: session.Choice,goal: str) -> bool {
+    if menu == CLOSE_THREAD_MENU { w.navigation = "discard" }
+    else if menu == RETRY { let id = item.value.clone(); engine.approve_denial(mut w.a,id) }
+    else if menu == NEW_GOAL { if !goal.is_empty() { engine.replace_goal(mut w.a,goal) } }
+    else if menu == ALL_ACCESS {
+        w.access_asked = false
+        engine.pick_permission(mut w.a,session.FULL_ACCESS)
+        w.a.hint = "Can change: ${session.access_name(session.FULL_ACCESS)}, from your next message"
+    }
+    else if menu == STOP_TERMINALS_MENU { engine.request(mut w.a,"thread/backgroundTerminals/clean","{\"threadId\":${std.json.encode(w.a.thread_id)}}") }
+    else { return false }
+    true
+}
+// The rows of a yes or no question. Only the second one does something.
+priv fn confirmed(mut w: Workspace,menu: str,item: session.Choice,goal: str) -> bool {
+    let same = w.confirm_thread == w.a.thread_id
+    if same && confirmed_here(mut w,menu,item,goal) { return true }
+    if menu == REWIND_MENU { rewind_now(mut w) }
+    else if menu == CLEAR_GOAL_MENU { engine.request(mut w.a,"thread/goal/clear","{\"threadId\":${std.json.encode(w.a.thread_id)},\"origin\":\"user\"}") }
+    else if menu == CLOSE_SIDE_MENU { w.side_action = "discard" }
+    else if menu == STOP_ALL_MENU { w.side_action = "abort" }
+    else if menu == DELETE_COMMENT_MENU { note_dropped(mut w) }
+    else if menu == DISCARD_MENU { edits_dropped(mut w) }
+    else if menu == DELETE { if !blocked(mut w,"delete") && same { w.navigation = "delete" } }
+    else if menu == ARCHIVE_MENU { if !blocked(mut w,"archive") && same { w.navigation = "archive" } }
+    else { return false }
+    true
+}
+priv fn permission_choice(mut w: Workspace,menu: str,choice: str) {
+    if choice.starts_with("reviewer/") { engine.set_reviewer(mut w.a,choice[9..].clone(),menu == engine.TASK_APPROVALS); return }
+    if menu != engine.PERMISSIONS { return }
+    if choice.starts_with("profile/") {
+        if engine.lifts_limits(w.a,choice[8..]) { confirm_access(mut w); return }
+        engine.pick_permission(mut w.a,choice[8..].clone())
+        w.a.hint = "Can change: ${session.access_name(choice[8..].clone())}, from your next message"
+        return
+    }
+    let policy = choice[7..].clone()
+    engine.pick_policy(mut w.a,if policy == "inherit" { "" } else { policy.clone() })
+    w.a.hint = if policy == "inherit" { "Asks first stays as it is" } else { "Asks first: ${session.asks_name(policy)}, from your next message" }
+}
+priv fn levels_menu(mut w: Workspace,model: str,tab: bool) {
+    let levels = engine.model_levels(w.a,model)
+    if levels.is_empty() { engine.choose_default(mut w.a,model,"",tab); return }
+    w.next_model = model.clone()
+    open(mut w,LEVELS,move levels)
+    let normal = engine.normal_level(w.a,model)
+    for j in 0..w.order.len() { if w.items[w.order[j]].value == normal { w.selected = j } }
+    for j in 0..w.order.len() { if w.items[w.order[j]].current { w.selected = j } }
+    reveal(mut w)
+}
+priv fn preference_choice(mut w: Workspace,menu: str,choice: str,tab: bool) -> bool {
+    if menu == THEME_MENU { w.prefs.set(.Theme,choice) }
+    else if menu == DIFF_LAYOUT_MENU { w.prefs.set(.Diff,choice) }
+    else if menu == TITLE_MENU { w.prefs.set(.Title,choice) }
+    else if menu == STATUS_LINE_MENU { w.prefs.set(.Status,choice) }
+    else if menu == PETS_MENU { w.prefs.set(.Pet,choice) }
+    else if menu == engine.TASK_APPROVALS || menu == engine.PERMISSIONS { permission_choice(mut w,menu,choice) }
+    else if menu == engine.MODEL_MENU { levels_menu(mut w,choice,tab) }
+    else if menu == LEVELS { let model = std.mem.take(mut w.next_model); engine.choose_default(mut w.a,model,choice,tab) }
+    else if menu == engine.EFFORT_MENU { engine.pick_effort(mut w.a,if choice == "auto" { "" } else { choice.clone() }) }
+    else { return false }
+    true
+}
+priv fn draft_choice(mut w: Workspace,menu: str,item: session.Choice) {
+    if menu == SKILLS_MENU {
+        let (at,end) = w.prompt.bounds()
+        insert_skill(mut w,item,at,end)
+    } else if menu == FILES_MENU {
+        let _ = w.prompt.insert("${mention(item.label)} ")
+    } else if menu == ATTACHMENTS_MENU { attachment_action(mut w,item) }
+    else if menu == QUEUE_MENU { queue_choice(mut w,item) }
+}
+// The lists that stay open, or decide for themselves when to close.
+priv fn stays_open(mut w: Workspace,menu: str,item: session.Choice,i: u64,tab: bool,back: bool) -> bool {
+    if browsing(w) { detail(mut w) }
+    else if menu == SETTINGS_MENU { change_setting(mut w,i,back) }
+    else if voice_menu(menu) { choose_voice(mut w,item) }
+    else if menu == LANGUAGES { choose_language(mut w,item) }
+    else if menu == engine.RESUME_MENU && item.value == MORE {
+        if w.a.listing.id.is_empty() { let q = w.a.listing.query.clone(); engine.list_sessions(mut w.a,list_scope(w),q,true,list_from(w)) }
+    }
+    else if menu == COMMANDS_MENU { palette_choice(mut w,item,tab) }
+    else if menu == REVIEW_MENU { review_choice(mut w,i) }
+    else { return false }
+    true
+}
+priv fn make_choice(mut w: Workspace, tab: bool, back: bool) {
+    if typed_choice(mut w) || w.selected >= w.order.len() { return }
+    let i = w.order[w.selected]
+    let item = w.items[i].clone()
+    let menu = w.menu.clone()
+    if i == 0 && nested(w) && is_confirm(menu) && (item.label == "Cancel" || item.label == "Close") { leave_picker(mut w); return }
+    if stays_open(mut w,menu,item,i,tab,back) { return }
+    // Closing the list forgets both.
+    let handoff = w.handoff.clone()
+    let goal = if menu == NEW_GOAL && i == 1 { std.mem.take(mut w.a.goal.next) } else { "" }
+    dismiss(mut w)
+    if menu == QUIT_MENU && i == 1 { w.exit_confirmed = true; w.handoff = move handoff; w.a.quit = true; return }
+    if i == 1 && confirmed(mut w,menu,item,goal) { return }
+    if menu == DIAGNOSTICS { if i > 0 && w.confirm_thread == w.a.thread_id { diagnostics(mut w,i == 1) }; return }
+    if tool_choice(mut w,menu,item,i) || thread_choice(mut w,menu,item,i) || page_choice(mut w,menu,item,i) { return }
+    if !preference_choice(mut w,menu,item.value,tab) { draft_choice(mut w,menu,item) }
+}
+
+// The ways forward from a conversation that another client put away.
+priv fn go_on(mut w: Workspace) {
+    let rows: Vec<session.Choice> = []
+    if w.a.away == engine.ARCHIVED { rows.push(session.Choice { label:"Unarchive",description:"Opens it again, with your draft",value:"unarchive" }) }
+    if w.a.away == engine.UNOPENED { rows.push(session.Choice { label:"Try again",description:"Opens it again, with your draft",value:"open" }) }
+    rows.push(session.Choice { label:"New conversation",description:if draft_free(w) { "" } else { "Takes your draft along" },value:"new" })
+    open(mut w,AWAY,move rows)
+}
+
+// The model would not see the pictures of this draft, so it stays.
+priv fn unseen(mut w: Workspace) -> bool {
+    let issue = engine.picture_issue(w.a,w.a.attachments)
+    if issue.is_empty() { return false }
+    w.a.hint = issue
+    true
+}
+
+priv fn submit_command(mut w: Workspace,text: str,queue: bool) {
+    if queue { w.a.hint = "Use Enter to run a command"; return }
+    let i = commands.lookup(w.catalog,text) ?? {
+        w.a.hint = if commands.stock_only(text) { "${std.text.lower(commands.token(text))} is only in stock Codex    /codex opens it" }
+            else { "Unknown command    Use // for a literal slash" }
+        return
+    }
+    let item = w.catalog[i].clone()
+    let arg = commands.argument(text)
+    if !commands.valid(item,arg) || item.label == "pets" && !arg.is_empty() && w.prefs.pet(arg).is_empty() {
+        w.a.hint = if item.value.is_empty() { "/${item.label} takes no arguments" } else { "Usage   /${item.label} ${item.value}" }
+        return
+    }
+    let name = item.label
+    if blocked(mut w,name,arg) { return }
+    if (name == "plan" || name == "side") && !arg.is_empty() && !w.a.busy && unseen(mut w) { return }
+    w.inline_menu = .None
+    w.selected = 0
+    commands.note_use(mut w.used_commands,name)
+    // Keep editable commands intact until confirmation or local validation.
+    if !(name == "review" && (!arg.is_empty() || w.a.demo)) && !(name == "attach" && !arg.is_empty()) {
+        w.prompt.clear()
+        w.removed_skills.clear()
+        if (name != "side" && name != "plan" && name != "spell") || arg.is_empty() { w.a.mentioned.clear() }
+    }
+    execute(mut w,name,arg,text)
+}
+// One that could not be opened is ready again, but has no thread to send to.
+priv fn submit_later(mut w: Workspace,text: str,queue: bool,shell: bool) {
+    if text.is_empty() || queue { w.a.hint = "Wait for Codex to be ready"; return }
+    if stranded(w) { engine.replace_thread(mut w.a) }
+    // By then the user may no longer look at what would run.
+    if shell { w.a.hint = NOT_RUN; return }
+    w.awaiting = text.clone()
+    w.awaiting_with = draft_extras(w)
+    w.a.hint = WAITING
+}
+priv fn submit_shell(mut w: Workspace,text: str,queue: bool) {
+    if queue { w.a.hint = "Use ${key_for(w,"composer.submit")} to run a command"; return }
+    let command = text[1..].trim().clone()
+    let issue = engine.shell_issue(w.a)
+    if command.is_empty() { w.a.hint = "Type a command after !"; return }
+    if !issue.is_empty() { w.a.hint = issue.clone(); return }
+    engine.shell(mut w.a,command)
+    w.prompt.clear()
+    reconcile_skills(mut w)
+}
+priv fn steer_with(mut w: Workspace,prompt: str,kind: session.TurnKind) -> bool {
+    let pending = session.Queued { text:prompt.clone(),kind,images:w.a.attachments.clone(),skills:w.a.mentioned.clone() }
+    if !engine.steer(mut w.a,pending) {
+        let key = key_for(w,"composer.queue")
+        if !key.is_empty() { w.a.hint.push("  $key to queue") }
+        return false
+    }
+    engine.hush_voice(mut w.a)
+    w.a.attachments.clear()
+    w.a.mentioned.clear()
+    true
+}
+priv fn submit(mut w: Workspace,queue: bool = false) {
+    reconcile_skills(mut w)
+    let text = w.prompt.text()
+    if !w.a.away.is_empty() && !w.a.offline && !commands.is_command(text) { go_on(mut w); return }
+    if text.trim().is_empty() {
+        if w.a.attachments.is_empty() { return }
+        text = ""
+    }
+    // Only what was typed can make this a command.
+    let command = commands.is_command(text)
+    let shell = text.starts_with("!")
+    let escaped = text.starts_with("//")
+    if !text.is_empty() { text = w.prompt.full() }
+    if command { submit_command(mut w,text,queue); return }
+    if !w.a.pages.thread.is_empty() { w.a.hint = "Draft kept. Press Enter after history loads."; return }
+    if w.a.demo { w.a.hint = "Replay only  draft kept"; return }
+    if w.a.offline { w.a.hint = session.recovery(); return }
+    if !w.a.ready || w.a.thread_id.is_empty() { submit_later(mut w,text,queue,shell); return }
+    if shell { submit_shell(mut w,text,queue); return }
+    if no_place(w) { w.a.hint = engine.SETTLING; return }
+    if unseen(mut w) { return }
+    let kind = composer_kind(w)
+    let prompt = if escaped { text[1..].clone() } else { text.clone() }
+    if w.a.busy && !queue { if !steer_with(mut w,prompt,kind) { return } }
+    else { run(mut w,prompt,kind); engine.hush_voice(mut w.a) }
+    w.inline_menu = .None
+    clear_prompt(mut w)
+    w.selected = 0
+}
+
+priv fn diagnostics(mut w: Workspace,local: bool) {
+    if local { engine.save_diagnostics(mut w.a); return }
+    engine.request(mut w.a,"feedback/upload",engine.diagnostics_params(w.a,""))
+    w.a.hint = "Sending diagnostics…"
+}

@@ -1,0 +1,110 @@
+namespace desk
+
+priv fn search_bench() -> Workspace {
+    let w = create(prefs.defaults(),false)
+    w.prefs.set(.Pet,"Off")
+    for i in 0..6 {
+        w.a.entries.push(session.Entry { role:.User,text:"Ask $i about cursors",turn:"t$i" })
+        w.a.entries.push(session.Entry { role:.Assistant,text:"Reply $i says that ${paint.repeat("many words ",12)}move cursors along",turn:"t$i" })
+    }
+    w.a.version += 1
+    find_open(mut w,"cursors")
+    w
+}
+priv fn hit_text(w: Workspace,i: u64) -> str {
+    let hit = w.find.hits[i]
+    let text = paint.row_text(w.history.rows[hit.row])
+    if hit.start+hit.size > text.len() { return "" }
+    lowered(text[hit.start..hit.start+hit.size].clone())
+}
+// Every result still points at its words, and at the rows a new search finds.
+priv fn fresh_hits(w: Workspace) -> bool {
+    let other = search_bench()
+    other.a = w.a.clone()
+    other.history = w.history.clone()
+    find_rows(mut other)
+    if other.find.hits.len() != w.find.hits.len() || w.find.hits.is_empty() { return false }
+    for i in 0..w.find.hits.len() {
+        if other.find.hits[i].row != w.find.hits[i].row || other.find.hits[i].start != w.find.hits[i].start || hit_text(w,i) != "cursors" { return false }
+    }
+    true
+}
+
+test "find follows its result when a taller window adds padding" {
+    let w = search_bench()
+    let _ = frame(mut w,80,19)
+    find_step(mut w,true)
+    find_step(mut w,true)
+    let _ = frame(mut w,80,19)
+    let at = w.find.at
+    let entry = w.history.rows[w.find.hits[at].row].anchor
+    let before = w.find.hits[at].row
+    let _ = frame(mut w,80,20)
+    assert w.history.version == w.a.version
+    assert fresh_hits(w)
+    assert w.find.at == at && w.find.hits[at].row != before && w.history.rows[w.find.hits[at].row].anchor == entry
+    // Stepping lands on the words, not on the row they used to have.
+    find_step(mut w,true)
+    let s = frame(mut w,80,20)
+    let hit = w.find.hits[w.find.at]
+    let y = w.chat_top+hit.row-w.a.scroll
+    let lit = for r in s.runs { if r.y == y && r.bg == .Accent && lowered(r.text) == "cursors" { break true } } else { false }
+    assert lit
+}
+
+test "find keeps the same words when a new width or earlier output moves them" {
+    let w = search_bench()
+    let _ = frame(mut w,80,24)
+    find_step(mut w,true)
+    find_step(mut w,true)
+    find_step(mut w,true)
+    let entry = w.history.rows[w.find.hits[w.find.at].row].anchor
+    let nth = w.find.at
+    for cols in [44u64,120,61,80] {
+        let _ = frame(mut w,cols,24)
+        assert fresh_hits(w) && w.find.at == nth && w.history.rows[w.find.hits[w.find.at].row].anchor == entry
+    }
+    // More results above the current one change its number, not the result.
+    w.a.entries[1].text = "cursors cursors cursors"
+    w.history.width = 0
+    let _ = frame(mut w,80,24)
+    assert w.history.rows[w.find.hits[w.find.at].row].anchor == entry && w.find.at == nth+2
+}
+
+test "find follows its result when a picture appears above it" {
+    let w = search_bench()
+    w.a.entries[0].images.push("/tmp/shot.png")
+    let _ = frame(mut w,80,24)
+    find_step(mut w,false)
+    let at = w.find.at
+    let before = w.find.hits[at].row
+    // What the app does once a picture has been read.
+    w.diagrams.images.shown = true
+    w.diagrams.images.shots[0].id = 1
+    w.diagrams.images.shots[0].w = 320
+    w.diagrams.images.shots[0].h = 160
+    w.history.width = 0
+    let _ = frame(mut w,80,24)
+    assert w.find.at == at && w.find.hits[at].row >= before+5 && hit_text(w,at) == "cursors"
+}
+
+test "streamed replies keep preceding tools and search matches until an earlier item changes" {
+    let w = search_bench()
+    w.a.ready = true
+    w.a.busy = true
+    w.a.thread_id = "live"
+    w.a.turn_id = "t5"
+    w.a.entries.push(session.Entry { role:.Tool,kind:.CommandExecution,turn:"t5",id:"tool",text:"cursors" })
+    w.a.entries.push(session.Entry { role:.Assistant,turn:"t5",id:"last",text:"more " })
+    let _ = frame(mut w,80,24)
+    let before = w.find.hits.len()
+    for word in ["cur","sors"] {
+        engine.receive(mut w.a,"{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"live\",\"turnId\":\"t5\",\"itemId\":\"last\",\"delta\":\"$word\"}}")
+    }
+    let _ = frame(mut w,80,24)
+    assert w.history.preserved > w.history.stable_rows && w.find.hits.len() == before+1
+    assert fresh_hits(w)
+    engine.receive(mut w.a,"{\"method\":\"item/commandExecution/outputDelta\",\"params\":{\"threadId\":\"live\",\"turnId\":\"t5\",\"itemId\":\"tool\",\"delta\":\" another\"}}")
+    let _ = frame(mut w,80,24)
+    assert w.history.preserved == w.history.stable_rows && fresh_hits(w)
+}

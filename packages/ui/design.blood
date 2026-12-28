@@ -1,0 +1,54 @@
+namespace paint
+
+// Prose stops here on a wide window. Lines any longer are hard to follow back.
+// Code, tables, diffs and command output may use the rest of the column.
+pub const MEASURE: u64 = 100
+// The conversation itself, centred once the panes have taken their share.
+pub const COLUMN: u64 = 132
+
+// All measurements are in terminal cells. Every transcript block and the
+// composer put one glyph in the gutter and start their text at the same column.
+pub const GUTTER: u64 = 2
+pub const FOCUS: str = "›"
+// Square, because the round marks of its size are smaller or mean work.
+pub const BULLET: str = "▪"
+pub const LEAF: str = "└"
+pub const RUNNING: str = "◐"
+pub const PENDING: str = "○"
+// Nothing to do right now. As large as the other states it stands among.
+pub const IDLE: str = "○"
+pub const DONE: str = "✓"
+pub const FAILED: str = "✗"
+pub const ADD: str = "+"
+pub const SEARCH: str = "⌕"
+pub const CLEAR: str = "✕"
+pub const REFRESH: str = "↻"
+pub const ATTENTION: str = "!"
+
+pub fn surface(hover: bool,base: Ink) -> Ink {
+    if hover && base != .Select { .Hover } else { base }
+}
+
+pub fn disclosure(expanded: bool) -> str { if expanded { "▾" } else { "▸" } }
+pub fn step_mark(status: str) -> str {
+    if status == "completed" { DONE } else if status == "inProgress" { RUNNING } else { PENDING }
+}
+
+// Every block stands the same distance from the next: one row, or two when
+// Spacious adds air. Filled blocks have one more row inside their edges, and
+// parts of a block are one row apart. Lists use one row per item.
+@derive(Copy)
+pub struct Metrics { gap: u64, pad: u64, air: u64, lines: u64 }
+
+pub fn metrics(density: str,height: u64) -> Metrics {
+    let room = height >= 20
+    Metrics { gap: if height >= 16 { 1 } else { 0 },
+        pad: if room && density != "Compact" { 1 } else { 0 },
+        air: if height >= 26 && density == "Spacious" { 1 } else { 0 },
+        // Output shown under a call. Blank rows go before these do.
+        lines: if height >= 56 { 8 } else if height >= 42 { 5 } else if height >= 16 { 3 } else { 1 } }
+}
+
+pub fn Scene.action_bar(mut s: Scene,y: u64) {
+    s.fill(0,y,s.cols,1,.Panel)
+}

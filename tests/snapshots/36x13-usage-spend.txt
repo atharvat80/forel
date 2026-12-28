@@ -1,0 +1,13 @@
+  ‹ Back  Usage
+
+    Tokens by model   19M in 30…
+      1.3M    ░     ▂    ▒     ░
+              ▓▒    ▒▁   ▓▒    ▓
+              ▓▓▃   ▓▓   █▓▒   ▓ ▌
+      640k    ██▓▂  ██▓  ██▓▓  █ ▌
+            ▓ ███▓▁ ███▓ ████  █
+         0  █▃█████ █████████ ▃█
+                28 May   11 Jun
+
+  r Refresh   d 30 days
+  Code   ▷ Replay   gpt-5.4    10%

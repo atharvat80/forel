@@ -1,0 +1,99 @@
+namespace engine
+
+// Codex can send a path in both a legacy read/write list and a newer rule.
+priv fn file_rule(mut pending: session.Pending,rule: std.json.Value) -> bool {
+    let path = rule.get("path") ?? .Null
+    let kind = field(path,"type")
+    if rule.len() != 2 || path.len() != 2 || (kind != "path" && kind != "glob_pattern") { return false }
+    let target = field(path,if kind == "path" { "path" } else { "pattern" })
+    let mode = field(rule,"access")
+    if target.is_empty() || (mode != "read" && mode != "write" && mode != "deny") { return false }
+    let label = if mode == "read" { "Read" } else if mode == "write" { "Write" } else { "Deny" }
+    if kind == "glob_pattern" { label.push(" glob") }
+    for row in pending.fields { if row.label == label && row.value == target { return true } }
+    pending.fields.push(session.ApprovalField { label, value:move target, access:true })
+    true
+}
+
+// Keep access visible in the normal reading flow, including new fields that
+// this client has no special formatting for yet.
+priv fn access_field(mut pending: session.Pending,label: str,value: std.json.Value) {
+    if value.is_null() { return }
+    if value is .List { items } {
+        for i in 0..items.len() {
+            if label == "File rule" && file_rule(mut pending,items[i]) { continue }
+            if items[i].is_object() { access_field(mut pending,"$label ${i+1}",items[i]) }
+            else { access_field(mut pending,label,items[i]) }
+        }
+        return
+    }
+    if value is .Object { keys,values } {
+        for i in 0..keys.len() {
+            if keys[i] != "entries" { access_field(mut pending,access_label(label,keys[i]),values[i]) }
+        }
+        if value.get_view("entries") is .Some(entries) { access_field(mut pending,"File rule",entries) }
+        return
+    }
+    let text = if value is .Bool { value:enabled } { if enabled { "Enabled" } else { "Disabled" } }
+        else { value.as_str() ?? value.encode() }
+    pending.fields.push(session.ApprovalField { label:label.clone(), value:move text, access:true })
+}
+priv fn access_label(label: str,key: str) -> str {
+    match key {
+        "enabled" => label.clone()
+        "host" => "Host"
+        "protocol" => "Protocol"
+        "network" => "Network"
+        "fileSystem" => "Files"
+        "read" => "Read"
+        "write" => "Write"
+        "globScanMaxDepth" => "Scan depth"
+        _ => "$label · $key"
+    }
+}
+
+priv fn approval_fields(mut pending: session.Pending,params: std.json.Value) {
+    for key in ["reason","cwd","environmentId"] {
+        let value = field(params,key)
+        if value.is_empty() { continue }
+        let label = if key == "reason" { "Reason" } else if key == "cwd" { "Directory" } else { "Environment" }
+        pending.fields.push(session.ApprovalField { label, value:move value })
+    }
+    if params is .Object { keys,values } {
+        for i in 0..keys.len() {
+            if keys[i] == "kind" && field(params,"kind") == "command" { continue }
+            approval_field(mut pending,keys[i],values[i])
+        }
+    }
+}
+priv fn approval_field(mut pending: session.Pending,key: str,value: std.json.Value) {
+    // Alternate decisions and proposed policy edits are never sent
+    // by Allow once. The original RPC remains available for inspection.
+    let label = match key {
+        "threadId" | "turnId" | "itemId" | "startedAtMs" | "approvalId" | "environmentId" |
+        "reason" | "cwd" | "command" | "availableDecisions" | "proposedExecpolicyAmendment" |
+        "proposedNetworkPolicyAmendments" => return
+        "permissions" => "Access"
+        "commandActions" => { if !pending.details.is_empty() { return }; key.clone() }
+        "networkApprovalContext" => { if network_field(mut pending,value) { return }; "Network" }
+        "grantRoot" => "Session write access"
+        "additionalPermissions" => "Extra access"
+        "kind" => "Action"
+        _ => key.clone()
+    }
+    access_field(mut pending,label,value)
+}
+// False when there is more to it than one address.
+priv fn network_field(mut pending: session.Pending,value: std.json.Value) -> bool {
+    let host = field(value,"host")
+    let protocol = field(value,"protocol")
+    if host.is_empty() || protocol.is_empty() || value.len() != 2 { return false }
+    let destination = "$host  ($protocol)"
+    if pending.details.is_empty() {
+        pending.title = "Allow network access?"
+        pending.details = move destination
+    } else {
+        pending.fields.push(session.ApprovalField { label:"Destination",value:move destination,access:true })
+    }
+    true
+}

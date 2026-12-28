@@ -1,0 +1,199 @@
+namespace paint
+
+// What a place on the screen does when it is clicked. Drawing registers one
+// with `Scene.hit` or as a `Row.action`, and input compares it. Rows also use
+// it to say what they are, such as a message or a diagram.
+
+@derive(Copy,std.Eq)
+pub enum Team { Open, Stop, Keep, Confirm, Message, Copy }
+@derive(Copy,std.Eq)
+pub enum Spell { Row, List, Take, Skip, Leave }
+@derive(Copy,std.Eq)
+pub enum UsagePage { Way, Span, Activity, Chats, Refresh, Retry }
+@derive(Copy,std.Eq)
+pub enum Side { Choose, Close, Hide, Attention, Toggle }
+@derive(Copy,std.Eq)
+pub enum Feedback { Item, Toggle, Plan, Diff }
+
+@derive(std.Eq)
+pub enum Action {
+    None, Accept, AddNote, Adopt, AgentBack, AgentFold, AgentOlder, AgentRefresh, AgentSelect, Allow, Answer,
+    AnswerCursor, AnswerNote, AnswerOwn, AnswerQuestion, Apply, ApplyEntry, ApprovalRaw, AskText, Back, BackDoc,
+    Cancel, Category, Change, ChangedFile, Changes, Choose, Comment, Comments, Complete, ConfirmSkip, CopyAnswer,
+    CopyCode, CopyLink, CopySource, Cursor, Decline, Delete, Diagram, DiffLayout, Discuss, Dismiss, DocSelect,
+    Draft, Edit, EditEntry, EditFile, EditNote, Effort, Enqueue, Expand, ExpandView, Extra, Fast, Files, FilesList,
+    FindClose, FindNext, FindPrevious, Fix, Focus, Fold, FoldFile, Follow, FollowUp, Image, ImageOpen,
+    ImplementReady, Inside, Keep, KeepGroup, KeepPlanning, Message, Mode, Model, More, MoreOffers, NewerPlan, Next,
+    NoteCancel, NoteCursor, NoteDelete, NoteDiff, NoteEntry, NoteSave, OpenPlan, Palette, Pets, Pin, PlanActions,
+    Play, Prev, Preview, Previous, Provider, Questions, Queue, Reach, ReadPlan, RefreshTree, RemoveImage, Resolve,
+    Respond, Resume, Retry, Review, Reviewer, Save, Search, Select, Send, SendNotes, SendReady, SessionName,
+    Sessions, Settings, ShowAgent, ShowAgents, SkipQuestion, SourceView, Spelling, Status, Stop, Submitted,
+    Suggestions, Summary, ThreadActions, TreeDiff, TurnDiff, Usage, UseName, Versions, VoiceMute,
+    VoiceStop, Worktree,
+    // The buttons of one queued message.
+    QueueEdit, QueueSend, QueueRemove,
+    // Families that are also handled as a whole.
+    Team(Team), Spell(Spell), UsagePage(UsagePage), Side(Side), Feedback(Feedback),
+    // An answer to an approval that only this request has, by its name.
+    Choice(str),
+    // The scrollbar of the surface with this name. Its track is `Hit.index`.
+    Scroll(str)
+}
+
+pub fn Team.name(a: Team) -> str { match a { .Open => "open", .Stop => "stop", .Keep => "keep", .Confirm => "confirm", .Message => "message", .Copy => "copy" } }
+pub fn Spell.name(a: Spell) -> str { match a { .Row => "row", .List => "list", .Take => "take", .Skip => "skip", .Leave => "leave" } }
+pub fn UsagePage.name(a: UsagePage) -> str { match a { .Way => "way", .Span => "span", .Activity => "activity", .Chats => "chats", .Refresh => "refresh", .Retry => "retry" } }
+pub fn Side.name(a: Side) -> str { match a { .Choose => "choose", .Close => "close", .Hide => "hide", .Attention => "attention", .Toggle => "toggle" } }
+pub fn Feedback.name(a: Feedback) -> str { match a { .Item => "item", .Toggle => "toggle", .Plan => "plan", .Diff => "diff" } }
+
+// The words these had while they were text. Commands, decisions and comment
+// actions still take their names as text, and get them from here.
+pub fn Action.name(a: Action) -> str {
+    match a {
+        .None => ""
+        .Accept => "accept"
+        .AddNote => "add-note"
+        .Adopt => "adopt"
+        .AgentBack => "agent-back"
+        .AgentFold => "agent-fold"
+        .AgentOlder => "agent-older"
+        .AgentRefresh => "agent-refresh"
+        .AgentSelect => "agent-select"
+        .Allow => "allow"
+        .Answer => "answer"
+        .AnswerCursor => "answer-cursor"
+        .AnswerNote => "answer-note"
+        .AnswerOwn => "answer-own"
+        .AnswerQuestion => "answer-question"
+        .Apply => "apply"
+        .ApplyEntry => "apply-entry"
+        .ApprovalRaw => "approval-raw"
+        .AskText => "ask-text"
+        .Back => "back"
+        .BackDoc => "back-doc"
+        .Cancel => "cancel"
+        .Category => "category"
+        .Change => "change"
+        .ChangedFile => "changed-file"
+        .Changes => "changes"
+        .Choose => "choose"
+        .Comment => "comment"
+        .Comments => "comments"
+        .Complete => "complete"
+        .ConfirmSkip => "confirm-skip"
+        .CopyAnswer => "copy-answer"
+        .CopyCode => "copy-code"
+        .CopyLink => "copy-link"
+        .CopySource => "copy-source"
+        .Cursor => "cursor"
+        .Decline => "decline"
+        .Delete => "delete"
+        .Diagram => "diagram"
+        .DiffLayout => "diff-layout"
+        .Discuss => "discuss"
+        .Dismiss => "dismiss"
+        .DocSelect => "doc-select"
+        .Draft => "draft"
+        .Edit => "edit"
+        .EditEntry => "edit-entry"
+        .EditFile => "edit-file"
+        .EditNote => "edit-note"
+        .Effort => "effort"
+        .Enqueue => "enqueue"
+        .Expand => "expand"
+        .ExpandView => "expand-view"
+        .Extra => "extra"
+        .Fast => "fast"
+        .Files => "files"
+        .FilesList => "files-list"
+        .FindClose => "find-close"
+        .FindNext => "find-next"
+        .FindPrevious => "find-previous"
+        .Fix => "fix"
+        .Focus => "focus"
+        .Fold => "fold"
+        .FoldFile => "fold-file"
+        .Follow => "follow"
+        .FollowUp => "follow-up"
+        .Image => "image"
+        .ImageOpen => "image-open"
+        .ImplementReady => "implement-ready"
+        .Inside => "inside"
+        .Keep => "keep"
+        .KeepGroup => "keep-group"
+        .KeepPlanning => "keep-planning"
+        .Message => "message"
+        .Mode => "mode"
+        .Model => "model"
+        .More => "more"
+        .MoreOffers => "more-offers"
+        .NewerPlan => "newer-plan"
+        .Next => "next"
+        .NoteCancel => "note-cancel"
+        .NoteCursor => "note-cursor"
+        .NoteDelete => "note-delete"
+        .NoteDiff => "note-diff"
+        .NoteEntry => "note-entry"
+        .NoteSave => "note-save"
+        .OpenPlan => "open-plan"
+        .Palette => "palette"
+        .Pets => "pets"
+        .Pin => "pin"
+        .PlanActions => "plan-actions"
+        .Play => "play"
+        .Prev => "prev"
+        .Preview => "preview"
+        .Previous => "previous"
+        .Provider => "provider"
+        .Questions => "questions"
+        .Queue => "queue"
+        .Reach => "reach"
+        .ReadPlan => "read-plan"
+        .RefreshTree => "refresh-tree"
+        .RemoveImage => "remove-image"
+        .Resolve => "resolve"
+        .Respond => "respond"
+        .Resume => "resume"
+        .Retry => "retry"
+        .Review => "review"
+        .Reviewer => "reviewer"
+        .Save => "save"
+        .Search => "search"
+        .Select => "select"
+        .Send => "send"
+        .SendNotes => "send-notes"
+        .SendReady => "send-ready"
+        .SessionName => "session-name"
+        .Sessions => "sessions"
+        .Settings => "settings"
+        .ShowAgent => "show-agent"
+        .ShowAgents => "show-agents"
+        .SkipQuestion => "skip-question"
+        .SourceView => "source-view"
+        .Spelling => "spelling"
+        .Status => "status"
+        .Stop => "stop"
+        .Submitted => "submitted"
+        .Suggestions => "suggestions"
+        .Summary => "summary"
+        .ThreadActions => "thread-actions"
+        .TreeDiff => "tree-diff"
+        .TurnDiff => "turn-diff"
+        .Usage => "usage"
+        .UseName => "use-name"
+        .Versions => "versions"
+        .VoiceMute => "voice-mute"
+        .VoiceStop => "voice-stop"
+        .Worktree => "worktree"
+        .QueueEdit => "Edit"
+        .QueueSend => "Send now"
+        .QueueRemove => "Remove"
+        .Team(what) => "team-${what.name()}"
+        .Spell(what) => "spell-${what.name()}"
+        .UsagePage(what) => "usage-${what.name()}"
+        .Side(what) => "side-${what.name()}"
+        .Feedback(what) => "feedback-${what.name()}"
+        .Choice(name) => name.clone()
+        .Scroll(owner) => "scroll-$owner"
+    }
+}

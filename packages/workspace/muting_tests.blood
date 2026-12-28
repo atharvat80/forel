@@ -1,0 +1,19 @@
+namespace desk
+
+test "the voice line says Muting until the microphone is known to be off" {
+    let w = on_call()
+    w.a.voice.open = true
+    set_mute(mut w,true)
+    for cols in [36u64,64,120] {
+        let s = frame(mut w,cols,24)
+        assert has(s,"Muting…") && !has(s,"Muted")
+    }
+    w.a.voice.open = false
+    assert has(frame(mut w,80,24),"Muted")
+    // The helper of a call that is over can still have it.
+    w.a.voice.open = true
+    session.voice_off(mut w.a)
+    assert has(frame(mut w,80,24),"Ending voice…")
+    w.a.voice.open = false
+    assert !has(frame(mut w,80,24),"Ending voice…")
+}

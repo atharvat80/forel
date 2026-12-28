@@ -1,0 +1,114 @@
+namespace engine
+
+// A command the user typed after "!". Codex runs it with the user's own
+// permissions, outside the sandbox, and shares the output with the model.
+pub fn shell_issue(a: session.App) -> str {
+    if a.offline { return session.recovery() }
+    if a.side.serial > 0 { return "Shell commands run in the main conversation" }
+    if a.demo || !a.ready || a.thread_id.is_empty() { return "Codex is not connected" }
+    if a.shell { return "Wait for the shell command to finish" }
+    if a.reviewing { return "Wait for the review to finish" }
+    if a.compacting { return "Wait for compaction to finish" }
+    if a.stopping { return "Stopping" }
+    if a.busy && a.turn_id.is_empty() { return "Wait for the turn to start" }
+    ""
+}
+
+pub fn shell(mut a: session.App,command: str) {
+    if command.trim().is_empty() || !shell_issue(a).is_empty() { return }
+    if a.recap.running { cancel_recap(mut a) }
+    a.shells.push(command.clone())
+    let params = "{\"threadId\":${std.json.encode(a.thread_id)},\"command\":${std.json.encode(command)}}"
+    if a.busy {
+        // It joins the running turn and reports there.
+        request(mut a,"thread/shellCommand",params,"shell/aside")
+        return
+    }
+    // On its own it is a whole turn that nobody started with turn/start.
+    request(mut a,"thread/shellCommand",params,"shell/turn")
+    a.shell = true
+    a.busy = true
+    a.kind = .Code
+    a.turn_start = a.entries.len()
+    a.info.completed = false
+    a.info.failed = false
+    a.info.interrupted = false
+    a.following = true
+    a.version += 1
+}
+
+priv fn shell_refused(mut a: session.App,context: str,problem: str) {
+    let command = if a.shells.is_empty() { "" } else { a.shells.remove(a.shells.len()-1) ?? "" }
+    a.entries.push(session.Entry { role:.Tool,kind:.CommandExecution,shell:true,status:.Failed,
+        title:command.clone(),original:move command,text:problem.clone(),started:a.now_ms,ended:a.now_ms })
+    if context == "shell/turn" && a.shell { session.finish_turn(mut a) }
+    a.version += 1
+}
+
+// A command can outlive the turn it joined, so its events are matched by item
+// and turn and not by the active turn. Later turns can use the same item ID.
+priv fn shell_event(mut a: session.App,method: str,p: Params) -> bool {
+    let turn = value_or_empty(p.turnId)
+    if p.item is .Some(item) {
+        if value_or_empty(item.source) != "userShell" { return false }
+        let title = tool_title(item) ?? ""
+        let done = method == "item/completed"
+        let i = shell_entry(a,item.id,turn,done)
+        if i == a.entries.len() {
+            let command = if a.shells.is_empty() { "" } else { a.shells.remove(0) ?? "" }
+            a.entries.push(session.Entry { role:.Tool,id:item.id.clone(),turn:turn.clone(),original:move command })
+        }
+        let ms = item.startedAtMs ?? a.now_ms
+        project_tool(mut a.entries[i],item,move title,done,ms,a.now_ms)
+        let live = live_shell(a,item.id,turn)
+        if !done {
+            a.entries[i].ended = 0
+            if live is .None { a.live_shells.push(session.LiveShell { id:item.id.clone(),turn }) }
+        } else if live is .Some(j) { let _ = a.live_shells.remove(j) ?? { return true } }
+        // Rows before the running turn are cached.
+        if done && i < a.turn_start { a.refresh_history = true }
+        return true
+    }
+    if method != "item/commandExecution/outputDelta" { return false }
+    let id = value_or_empty(p.itemId)
+    // Without a live command there is nothing to look for in the conversation.
+    let j = live_shell(a,id,turn) ?? { return false }
+    let i = shell_entry(a,id,a.live_shells[j].turn)
+    if i == a.entries.len() { return false }
+    if p.delta is .Some(delta) { a.entries[i].text.push(delta) }
+    true
+}
+
+// One in the history that still runs, whether or not its turn does.
+priv fn resume_shell(mut a: session.App,item: Item) {
+    if value_or_empty(item.source) != "userShell" { return }
+    let turn = a.turn_id.clone()
+    let i = shell_entry(a,item.id,turn,true)
+    if i == a.entries.len() { return }
+    a.entries[i].running = true
+    a.entries[i].ended = 0
+    a.live_shells.push(session.LiveShell { id:item.id.clone(),turn })
+}
+
+// An event that names no turn has to fit exactly one command.
+priv fn live_shell(a: session.App,id: str,turn: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..a.live_shells.len() {
+        let live = a.live_shells[i]
+        if live.id != id || !turn.is_empty() && live.turn != turn { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn shell_entry(a: session.App,id: str,turn: str,finished: bool = false) -> u64 {
+    let i = a.entries.len()
+    if id.is_empty() { return i }
+    while i > 0 {
+        i -= 1
+        let e = a.entries[i]
+        if e.shell && e.id == id && (e.running || finished) && (turn.is_empty() || e.turn == turn) { return i }
+    }
+    a.entries.len()
+}

@@ -1,0 +1,577 @@
+namespace desk
+
+test "the picker offers all eleven bundled pets and Off" {
+    let names = prefs.pets()
+    let builtins = critters.names()
+    assert builtins.len() == 11 && names.len() == builtins.len()+1 && names[builtins.len()] == "Off"
+    for i in 0..builtins.len() { assert names[i] == builtins[i] }
+}
+
+test "a saved custom choice follows the bundled redraw unless the user has an import" {
+    for name in ["Boba","Luma","Poppy"] {
+        let id = std.text.lower(name)
+        let saved = "{\"version\":3,\"values\":[\"pet=custom:$id\"]}"
+        let local = prefs.load(saved)
+        assert local.value(.Pet) == name && local.pet("custom:$id") == name
+        let imported = prefs.load(saved,[id.clone()])
+        assert imported.value(.Pet) == "custom:$id" && imported.pet(id) == "custom:$id"
+        assert imported.options(.Pet).len() == local.options(.Pet).len()
+    }
+}
+
+test "pet commands are local, validate before clearing and persist across old and new preferences" {
+    let w = fixture()
+    assert w.prefs.value(.Pet) == "Codex"
+    assert prefs.load("{\"version\":1,\"values\":[\"theme=Paper\"]}").value(.Pet) == "Codex"
+    assert prefs.load("{\"version\":2,\"values\":[\"pet=missing\"]}").value(.Pet) == "Codex"
+    for removed in ["Tabby","Biscuit","Pogo","Maple","Brew","Floppy","Button","Orbit"] {
+        assert w.prefs.pet(removed).is_empty()
+        assert prefs.load("{\"version\":3,\"values\":[\"pet=$removed\"]}").value(.Pet) == "Codex"
+    }
+    w.a.offline = true
+    for name in prefs.pets() {
+        w.prompt.set_text("/pet $name")
+        submit(mut w)
+        assert w.prompt.is_empty() && w.prefs.value(.Pet) == name
+        let saved = prefs.load(prefs.serialize(w.prefs))
+        assert !saved.dirty && saved.value(.Pet) == name
+    }
+    w.prompt.set_text("/pets NULL-SIGNAL")
+    submit(mut w)
+    assert w.prefs.value(.Pet) == "Null Signal"
+    w.prompt.set_text("/pets not-a-pet")
+    submit(mut w)
+    assert w.prompt.text() == "/pets not-a-pet" && w.a.hint.contains("Usage")
+    assert w.prefs.value(.Pet) == "Null Signal"
+    for word in ["off","disable","disabled","hide","hidden","none"] {
+        w.prefs.set(.Pet,"Dewey")
+        w.prompt.set_text("/pets $word")
+        submit(mut w)
+        assert w.prefs.value(.Pet) == "Off"
+    }
+    assert w.a.outbox.is_empty()
+}
+
+test "pet picker previews without changing the draft or the selection until confirmed" {
+    let w = detailed()
+    w.a.demo = true
+    let d = Sides {}
+    w.prompt.set_text("keep my draft")
+    let s = windows(mut w,mut d,108,26,1)
+    let pet = for h in s.hits { if h.action == .Pets { break h.clone() } } else { paint.Hit {} }
+    assert s.at(pet.x,pet.y+1).action == .Pets
+    dispatch(mut w,mut d,s,terminal.Event.Mouse {kind:terminal.MOUSE_PRESS,button:0,col:(d.panes.dock_left+pet.x+2).to_u32(),row:(pet.y+1).to_u32(),mods:0,sub_x:0,sub_y:0},std.bytes.Bytes.new())
+    assert w.menu == PETS_MENU && w.selected == 0 && w.order.len() == prefs.pets().len()
+    press(mut w,terminal.KEY_DOWN)
+    let preview = windows(mut w,mut d,108,26,2)
+    assert preview.modal && has(preview,"water droplet") && w.prefs.value(.Pet) == "Codex"
+    assert pet_deadline(w) > 0
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.prompt.text() == "keep my draft" && w.prefs.value(.Pet) == "Codex"
+    palette(mut w)
+    paste(mut w,"pet")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == PETS_MENU
+    paste(mut w,"null-signal")
+    assert w.order.len() == 1 && has(frame(mut w,36,13),"reads NULL")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu.is_empty() && w.prefs.value(.Pet) == "Null Signal"
+    assert w.prompt.text() == "keep my draft"
+    execute(mut w,"pets")
+    assert w.items[w.order[w.selected]].value == "Null Signal"
+    for name in ["Boba","Luma","Poppy","Off"] {
+        press(mut w,terminal.KEY_DOWN)
+        assert w.items[w.order[w.selected]].value == name
+    }
+    let view = frame(mut w,36,13)
+    assert has(view,"Hide the terminal pet")
+    assert w.picker.top > 0 && w.selected < w.picker.top+w.picker.height
+    press(mut w,terminal.KEY_ENTER)
+    assert w.prefs.value(.Pet) == "Off" && w.a.outbox.is_empty()
+    execute(mut w,"settings")
+    paste(mut w,"terminal pet")
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_RIGHT)
+    assert w.prefs.value(.Pet) == "Codex"
+}
+
+test "pets follow working and connection state and pause in dialogs" {
+    let w = detailed()
+    let d = Sides {}
+    let _ = windows(mut w,mut d,80,24,1)
+    assert w.pet.pose == .Idle && pet_deadline(w) == 1_680_000_001
+    w.a.busy = true
+    update_pet(mut w,6_000_000_000,true)
+    assert w.pet.pose == .Work && w.pet.due == 0
+    palette(mut w)
+    let _ = windows(mut w,mut d,80,24,6_400_000_000)
+    assert w.pet.pose == .Idle && pet_deadline(w) == 0
+    dismiss(mut w)
+    w.a.inbox.push(session.Pending {id:"q",title:"Question",details:""})
+    update_pet(mut w,6_500_000_000,true)
+    assert w.pet.pose == .Waiting
+    w.a.offline = true
+    update_pet(mut w,6_600_000_000,true)
+    assert w.pet.pose == .Sleep && w.pet.due == 0
+    w.prefs.set(.Effects,"Off")
+    update_pet(mut w,6_700_000_000,true)
+    assert w.pet.pose == .Idle && w.pet.due == 0
+}
+
+test "turn results react for two seconds and an interruption stays neutral" {
+    for result in ["completed","failed","interrupted"] {
+        let w = live_composer()
+        w.a.busy = true
+        w.a.turn_id = "task"
+        engine.receive(mut w.a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"task\",\"status\":\"$result\"}}}")
+        assert !w.a.busy
+        update_pet(mut w,1,true)
+        if result == "completed" { assert w.pet.pose == .Happy }
+        else if result == "failed" { assert w.pet.pose == .Sad }
+        else { assert w.pet.pose == .Idle }
+        update_pet(mut w,1_500_000_000,true)
+        if result != "interrupted" { assert pet_deadline(w) == 2_000_000_001 }
+        update_pet(mut w,2_000_000_001,true)
+        assert w.pet.pose == .Idle
+    }
+}
+
+test "composer leaves space for one pet while preserving all control targets and transcript width" {
+    let w = detailed()
+    w.a.busy = true
+    w.a.turn_id = "active"
+    w.a.attachments.push("/tmp/pic.png")
+    w.a.queued.push(session.Queued {text:"next",kind:.Code})
+    w.prompt.set_text("a multiline draft\nsecond line")
+    for cols in [36u64,41,42,50,63,64,80,108,160] {
+        let size = if cols < 64 { 0u64 } else { 8u64 }
+        let edge = paint.sub(cols,paint.COLUMN)/2+1
+        for status in ["Full","Hidden"] {
+            w.prefs.set(.Status,status)
+            let s = frame(mut w,cols,24)
+            let hits = 0u64
+            let pets = 0u64
+            assert w.history.width == paint.min(cols,paint.COLUMN)-4
+            for h in s.hits {
+                if h.action == .Pets {
+                    pets += 1
+                    assert h.x == edge && h.w == size && h.h == 4
+                    assert s.at(h.x,h.y).action == .Pets
+                }
+                if h.action == .Send || h.action == .Stop || h.action == .Enqueue || h.action == .Queue || h.action == .Files {
+                    assert h.x+h.w <= cols-2 && (h.action != .Stop || size == 0 || h.x > edge+size) && s.at(h.x+h.w-1,h.y).action != .Pets && s.at(h.x,h.y).action == h.action
+                    hits += 1
+                }
+            }
+            assert hits == 6 && pets == (if size > 0 { 1u64 } else { 0u64 })
+        }
+    }
+    let d = Sides {visible:true}
+    let side = fixture()
+    side.a.side.serial = 1
+    d.chats.push(move side)
+    let split = windows(mut w,mut d,160,32,10)
+    assert d.divider > 0 && tile_of(split).id != 0 && tile_of(d.right).id == 0
+    assert w.history.width == d.divider-4
+    w.prefs.set(.Pet,"Off")
+    let _ = windows(mut w,mut d,160,32,20)
+    assert pet_deadline(w) == 0
+    w.prefs.set(.Pet,"Codex")
+    w.a.busy = false
+    let _ = windows(mut w,mut d,36,13,30)
+    assert pet_deadline(w) == 0
+}
+
+priv fn detailed() -> Workspace {
+    let w = live_composer()
+    w.pets.pixels = true
+    w.pets.color = true
+    w.pets.bundled = critters.names()
+    w
+}
+priv fn sample_pet() -> CustomPet {
+    let tracks: Vec<Track> = []
+    for i in 0u64..7 { tracks.push(Track { frames:[i*8,i*8+1],ms:[100,300] }) }
+    CustomPet { id:"mochi",name:"Mochi",about:"A soft cat",tracks,ready:true }
+}
+priv fn tile_of(s: paint.Scene) -> paint.Tile { for r in s.runs { if r.tile.id >= PET_IDS { return r.tile } } else { paint.Tile {} } }
+
+test "a pet's place stays empty until its art loads and goes away when it cannot" {
+    let w = detailed()
+    let d = Sides {}
+    let ready = windows(mut w,mut d,80,24,1)
+    let t = tile_of(ready)
+    assert t.id == PET_IDS && t.cols == 8 && t.rows == 4
+    let n = 0u64
+    for r in ready.runs { if r.tile.id != 0 { assert ready.at(r.x,r.y).action == .Pets; n += 1 } }
+    assert n == 4
+    let box = hit_of(ready,.Focus)
+    w.pets.bundled.clear()
+    assert wanted_bundled(w) == "Codex"
+    let loading = windows(mut w,mut d,80,24,2)
+    assert tile_of(loading).id == 0 && hit_of(loading,.Pets).w == 8 && hit_of(loading,.Focus).x == box.x
+    w.pets.missing.push("Codex")
+    let gone = windows(mut w,mut d,80,24,3)
+    assert wanted_bundled(w).is_empty() && hit_of(gone,.Pets).w == 0 && hit_of(gone,.Focus).x == 2
+    w.pets.missing.clear()
+    w.pets.bundled = critters.names()
+    // Narrow windows and terminals without pictures give the room to the composer.
+    assert hit_of(windows(mut w,mut d,50,24,4),.Pets).w == 0
+    w.pets.pixels = false
+    assert hit_of(windows(mut w,mut d,80,24,5),.Pets).w == 0 && wanted_bundled(w).is_empty()
+}
+
+test "every pet keeps a four-row target and the same composer and transcript" {
+    let w = detailed()
+    let d = Sides {}
+    let names = critters.names()
+    for draft in ["one","one\ntwo","one\ntwo\nthree\nfour"] {
+        w.prompt.set_text(draft.clone())
+        w.prefs.set(.Pet,"Codex")
+        let normal = windows(mut w,mut d,80,24,0)
+        let box = hit_of(normal,.Focus)
+        let height = w.chat_height
+        for i in 0..names.len() {
+            w.prefs.set(.Pet,names[i])
+            let s = windows(mut w,mut d,80,24,0)
+            let t = tile_of(s)
+            let pet = hit_of(s,.Pets)
+            let prompt = hit_of(s,.Focus)
+            assert pet.x == 1 && prompt.x == pet.x+pet.w+1
+            assert t.id == PET_IDS+(i*4096).to_u32() && t.cols == 8 && t.rows == 4
+            assert pet.w == 8 && pet.h == 4 && pet.y+pet.h == box.y+box.h
+            assert s.at(pet.x,pet.y).action == .Pets && s.at(pet.x+7,pet.y+3).action == .Pets
+            assert box.x == prompt.x && box.y == prompt.y && box.w == prompt.w && box.h == prompt.h
+            assert w.history.width == 76 && w.chat_height == height
+        }
+    }
+    w.prompt.set_text("a")
+    w.a.attachments.push("/tmp/file.png")
+    w.a.busy = true
+    w.a.turn_id = "busy"
+    w.a.hint = "Saving"
+    let busy = windows(mut w,mut d,80,24,1)
+    let target = hit_of(busy,.Pets)
+    assert hit_of(busy,.Files).y < target.y && has(busy,"Saving")
+    assert tile_of(windows(mut w,mut d,55,24,1)).id == 0
+}
+
+test "the bundled pets use separate action frames, short blinks and a walking row" {
+    let w = detailed()
+    let first = PET_IDS
+    update_pet(mut w,1,true)
+    assert pet_frame(w,"Codex",true) == first+128 && pet_deadline(w) == 1_680_000_001
+    update_pet(mut w,1_680_000_001,true)
+    assert pet_frame(w,"Codex",false) == first+1 && pet_deadline(w) == 1_810_000_001
+    for (mood,at) in [(critters.Mood.Idle,0u64),(.Work,56),(.Waiting,48),(.Happy,32),(.Sad,40),(.Sleep,0),
+        (.Love,24),(.Think,6),(.Read,64),(.Explore,28)] {
+        let t = track(w,"Codex",mood)
+        assert t.frames[0] == at && t.frames.len() == t.ms.len()
+        w.pet.mood = mood
+        for step in 0..t.frames.len() {
+            w.pet.step = step
+            assert t.ms[step] > 0 && t.frames[step] < 72
+            assert pet_frame(w,"Codex",false) == first+t.frames[step].to_u32()
+        }
+    }
+    w.motion.walk_ms = 121
+    assert pet_frame(w,"Codex",false) == first+17
+    w.prefs.set(.Effects,"Off")
+    update_pet(mut w,2_500_000_000,true)
+    assert pet_frame(w,"Codex",false) == first && pet_deadline(w) == 0
+}
+
+test "detailed pets animate each mood and stay still with effects off or unfocused" {
+    let w = detailed()
+    update_pet(mut w,1,true)
+    assert w.pet.step == 0 && pet_deadline(w) == 1_680_000_001
+    update_pet(mut w,1_680_000_001,true)
+    assert w.pet.step == 1 && pet_frame(w,"Codex",false) == PET_IDS+1
+    w.a.busy = true
+    update_pet(mut w,2_200_000_000,true)
+    assert w.pet.mood == .Work && w.pet.step == 0
+    update_pet(mut w,2_260_000_000,true)
+    assert w.pet.step == 1 && pet_frame(w,"Dewey",false) == PET_IDS+4096+57
+    w.focused = false
+    update_pet(mut w,2_700_000_000,true)
+    assert w.pet.step == 0 && pet_deadline(w) == 0
+    w.focused = true
+    w.prefs.set(.Effects,"Off")
+    update_pet(mut w,2_900_000_000,true)
+    assert w.pet.mood == .Idle && w.pet.step == 0 && pet_deadline(w) == 0
+}
+
+test "clicking the pet greets in the preview, then beside the composer" {
+    let w = detailed()
+    let d = Sides {}
+    let s = windows(mut w,mut d,108,26,1)
+    let pet = hit_of(s,.Pets)
+    click(mut w,pet,pet.x)
+    assert w.menu == PETS_MENU
+    let _ = windows(mut w,mut d,108,26,2)
+    assert w.pet.mood == .Love && w.pet.love == 1_400_000_002
+    dismiss(mut w)
+    let hello = windows(mut w,mut d,108,26,3)
+    assert tile_of(hello).id == PET_IDS+128+24 && has(hello,"Hi there!")
+    assert !has(windows(mut w,mut d,108,26,1_500_000_000),"Hi there!") && w.pet.pose == .Idle
+}
+
+test "the picker shows a larger animated pet where the terminal can draw one" {
+    let w = detailed()
+    let d = Sides {}
+    execute(mut w,"pets")
+    let s = windows(mut w,mut d,108,40,1)
+    let t = tile_of(s)
+    assert t.cols == 20 && t.rows == 8 && t.id == PET_IDS+128 && has(s,"blue cloud bot")
+    assert pet_deadline(w) > 1
+    let moods: Vec<critters.Mood> = []
+    let now = 1u64
+    for _ in 0..80 {
+        let _ = windows(mut w,mut d,108,40,now)
+        if !moods.contains(w.pet.mood) { moods.push(w.pet.mood) }
+        assert pet_deadline(w) > now
+        now = pet_deadline(w)
+    }
+    assert moods.len() == 7 && moods.contains(.Read) && moods.contains(.Explore) && moods.contains(.Think)
+    w.pets.pixels = false
+    assert tile_of(windows(mut w,mut d,108,40,now)).cols == 24
+    for rows in 13u64..45 { for cols in [36u64,64,108] { let _ = windows(mut w,mut d,cols,rows,now) } }
+}
+
+test "narrow pet previews keep the caption clear of the picture and filter" {
+    let w = detailed()
+    let d = Sides {}
+    w.prefs.set(.Pet,"Stacky")
+    execute(mut w,"pets")
+    for pixels in [true,false] {
+        w.pets.pixels = pixels
+        let s = windows(mut w,mut d,36,40,1)
+        assert tile_of(s).cols == (if pixels { 20u64 } else { 24u64 })
+        assert has(s,"Three little") && has(s,"tower") && has(s,"Type to filter")
+    }
+    let small = windows(mut w,mut d,36,13,2)
+    assert has(small,"Three little") && has(small,"Stacky")
+}
+
+test "the pet picker says whether the theme or the terminal hides pets" {
+    let w = detailed()
+    let d = Sides {}
+    w.pets.pixels = false
+    w.pets.color = false
+    execute(mut w,"pets")
+    assert has(windows(mut w,mut d,108,40,1),"This terminal cannot show pets")
+    w.prefs.set(.Theme,"Terminal")
+    assert has(windows(mut w,mut d,108,40,2),"The Terminal theme has no pictures")
+}
+
+test "custom pets follow stock tracks, load on demand and explain a bad sheet" {
+    let w = detailed()
+    w.prefs = prefs.load("{\"version\":2,\"values\":[\"pet=custom:mochi\"]}",["mochi"])
+    assert w.prefs.value(.Pet) == "custom:mochi" && prefs.load(prefs.serialize(w.prefs)).value(.Pet) == "Codex"
+    w.pets.custom.push(sample_pet())
+    w.pets.custom[0].ready = false
+    let d = Sides {}
+    assert tile_of(windows(mut w,mut d,80,24,1)).id == 0 && wanted_pets(w).len() == 1
+    w.pets.custom[0].ready = true
+    let base = custom_pet_id(0,0)
+    assert base == PET_IDS+critters.names().len().to_u32()*4096
+    assert tile_of(windows(mut w,mut d,80,24,2)).id == base
+    w.a.busy = true
+    update_pet(mut w,10,true)
+    update_pet(mut w,100_000_011,true)
+    assert pet_frame(w,"custom:mochi",false) == base+9
+    w.a.busy = false
+    w.prefs.set(.Pet,"Codex")
+    w.prompt.set_text("/pets mochi")
+    submit(mut w)
+    assert w.prefs.value(.Pet) == "custom:mochi"
+    execute(mut w,"pets")
+    assert w.items.len() == prefs.pets().len()+1 && has(windows(mut w,mut d,108,40,20),"A soft cat")
+    w.pets.custom[0].ready = false
+    w.pets.custom[0].issue = "Its sprite sheet is missing"
+    assert has(windows(mut w,mut d,108,40,21),"Its sprite sheet is missing")
+}
+
+test "a custom pet with the same name as a built-in keeps its own shortcut and sheet" {
+    let w = detailed()
+    w.prefs = prefs.load("",["dewey"])
+    let cat = sample_pet()
+    cat.id = "dewey"
+    w.pets.custom.push(move cat)
+    w.prompt.set_text("/pets dewey")
+    submit(mut w)
+    assert w.prefs.value(.Pet) == "Dewey"
+    let built = pet_frame(w,"Dewey",false)
+    w.prompt.set_text("/pets custom:dewey")
+    submit(mut w)
+    assert w.prefs.value(.Pet) == "custom:dewey" && pet_frame(w,"custom:dewey",false) > built
+    execute(mut w,"pets")
+    assert w.items[w.order[w.selected]].description == "/pets custom:dewey"
+}
+
+test "typing alternates paws, pauses and blinks without restarting for commands" {
+    let w = detailed()
+    w.a.busy = true
+    let now = 1u64
+    let taps = 0u64
+    let t = bundled_track(.Work)
+    for i in 0..t.frames.len() {
+        if i == 3 { w.a.entries.push(session.Entry { role:.Tool,kind:.CommandExecution,running:true }) }
+        update_pet(mut w,now,true)
+        assert w.pet.mood == .Work && w.pet.step == i
+        let at = t.frames[i]
+        if at == 58 || at == 10 { assert taps%2 == 0; taps += 1 }
+        if at == 62 || at == 14 { assert taps%2 == 1; taps += 1 }
+        for name in critters.names() { assert (pet_frame(w,name,false)-PET_IDS)%4096 == at.to_u32() }
+        now += t.ms[i]*1_000_000
+        assert pet_deadline(w) == now
+    }
+    assert taps == 8 && now == 1_950_000_001 && t.frames[t.frames.len()-1] == 12
+    update_pet(mut w,now,true)
+    assert w.pet.step == 0
+}
+
+test "the composer pet thinks before a summary arrives and resumes typing on completion" {
+    let w = detailed()
+    let d = Sides {}
+    w.a.turn_id = "u"
+    w.a.busy = true
+    w.a.entries.push(session.Entry { role:.User,turn:"u",text:"Hello" })
+    let item = "\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[]}}"
+    engine.receive(mut w.a,"{\"method\":\"item/started\",$item}")
+    let first = tile_of(windows(mut w,mut d,80,24,1))
+    assert first.id == PET_IDS+6 && first.cols == 8 && first.rows == 4
+    assert pet_deadline(w) == 350_000_001
+    assert tile_of(windows(mut w,mut d,80,24,350_000_001)).id == PET_IDS+7
+    engine.receive(mut w.a,"{\"method\":\"item/completed\",$item}")
+    assert tile_of(windows(mut w,mut d,80,24,400_000_001)).id == PET_IDS+56
+    assert tile_of(windows(mut w,mut d,80,24,460_000_001)).id == PET_IDS+57
+    assert w.a.entries.len() == 1
+}
+
+test "the working pose follows the kind of work and custom pets keep theirs" {
+    let w = detailed()
+    w.a.busy = true
+    let read = session.Entry { role:.Tool,running:true }
+    read.actions.push(session.Action { kind:"read",text:"a.ts" })
+    let cases: Vec<(session.Entry,critters.Mood)> = [(session.Entry { role:.Reasoning,text:"Done" },.Work),(move read,.Read),
+        (session.Entry { role:.Tool,kind:.WebSearch },.Explore),
+        (session.Entry { role:.Tool,actions:[session.Action { kind:"list",text:"src" }] },.Explore),
+        (session.Entry { role:.Tool,actions:[session.Action { kind:"read",text:"a" },session.Action { kind:"search",text:"b" }] },.Explore),
+        (session.Entry { role:.Tool,kind:.ImageView },.Read),
+        (session.Entry { role:.Tool,kind:.FileChange,running:true },.Work),(session.Entry { role:.Tool,kind:.CommandExecution,title:"make" },.Work),
+        (session.Entry { role:.Assistant,text:"Done" },.Work)]
+    let now = 1u64
+    for (e,mood) in cases {
+        w.a.entries.push(e.clone())
+        now += 1
+        update_pet(mut w,now,true)
+        assert w.pet.mood == mood
+        let id = pet_frame(w,"Null Signal",true)
+        let at = match mood { .Read => 64u64, .Explore => 28, .Think => 6, _ => 56 }
+        assert id == PET_IDS+(7*4096+128+at).to_u32()
+        assert pet_frame(w,"Boba",false) == PET_IDS+(8*4096+at).to_u32()
+    }
+    w.a.entries.truncate(1)
+    w.a.reasoning_id = "active"
+    w.pets.custom.push(sample_pet())
+    w.prefs = prefs.load("{\"version\":2,\"values\":[\"pet=custom:mochi\"]}",["mochi"])
+    update_pet(mut w,now+1,true)
+    assert w.pet.mood == .Work
+    w.prefs.set(.Effects,"Off")
+    update_pet(mut w,now+2,true)
+    assert w.pet.mood == .Idle && pet_deadline(w) == 0
+}
+
+test "the pet reports a finished turn once, then goes quiet without moving anything" {
+    for (result,line) in [("completed","All done"),("failed","That one failed"),("interrupted","")] {
+        let w = detailed()
+        let d = Sides {}
+        w.a.entries.push(session.Entry { role:.User,text:"go" })
+        w.a.busy = true
+        w.a.turn_id = "task"
+        let _ = windows(mut w,mut d,80,24,1)
+        engine.receive(mut w.a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"task\",\"status\":\"$result\"}}}")
+        w.a.hint = ""
+        let s = windows(mut w,mut d,80,24,2)
+        assert pet_line(w) == line && (line.is_empty() || has(s,line))
+        let height = w.chat_height
+        // A hint always wins the row.
+        w.a.hint = "Copied"
+        let busy = windows(mut w,mut d,80,24,3)
+        assert has(busy,"Copied") && (line.is_empty() || !has(busy,line))
+        w.a.hint = ""
+        let _ = windows(mut w,mut d,80,24,5_000_000_002)
+        assert pet_line(w).is_empty() && w.chat_height == height && w.pet.hush == 0
+    }
+}
+
+test "pet messages can be turned off and never appear without a pet" {
+    let w = live_composer()
+    w.a.inbox.push(session.Pending {id:"q",title:"Question",details:""})
+    update_pet(mut w,1,true)
+    assert pet_line(w).is_empty()
+    w.prefs.set(.PetMessages,"Off")
+    assert pet_line(w).is_empty()
+    w.prefs.set(.PetMessages,"On")
+    w.prefs.set(.Pet,"Off")
+    assert pet_line(w).is_empty()
+}
+
+test "an empty chat shows one large pet that moves beside the composer with the first message" {
+    let w = detailed()
+    w.prefs.set(.Panes,"Chat only")
+    let d = Sides {}
+    let s = windows(mut w,mut d,108,40,1)
+    let t = tile_of(s)
+    assert t.id == PET_IDS+128 && t.cols == 20 && t.rows == 8 && has(s,"What are we building?")
+    // The words stand below the picture and share its middle.
+    let place = hit_of(s,.Pets)
+    for r in s.runs { if r.text == "What are we building?" {
+        assert r.y == place.y+place.h+1 && 2*r.x+r.w >= 2*place.x+place.w-1 && 2*r.x+r.w <= 2*place.x+place.w+1
+    } }
+    let n = 0u64
+    for r in s.runs { if r.tile.id != 0 { assert s.at(r.x,r.y).action == .Pets; n += 1 } }
+    assert n == 8
+    w.a.entries.push(session.Entry { role:.User,text:"go" })
+    w.a.version += 1
+    assert tile_of(windows(mut w,mut d,108,40,2)).cols == 8
+    w.a.entries.clear()
+    w.a.version += 1
+    // Small windows and Off keep the words alone.
+    assert tile_of(windows(mut w,mut d,80,24,3)).cols == 8
+    w.prefs.set(.Pet,"Off")
+    assert tile_of(windows(mut w,mut d,108,40,4)).id == 0
+    for rows in 13u64..45 { for cols in [36u64,64,80,108] { w.prefs.set(.Pet,"Codex"); let _ = windows(mut w,mut d,cols,rows,5) } }
+}
+
+test "one line above the composer names the work and only one thing moves" {
+    for pet in ["Codex","Off"] {
+        let w = detailed()
+        w.prefs.set(.Pet,pet)
+        w.a.busy = true
+        w.a.turn_id = "one"
+        w.a.now_ms = 20_000
+        w.a.entries.push(session.Entry { role:.User,text:"Go",started:8_000 })
+        w.a.entries.push(session.Entry { role:.Tool,kind:.CommandExecution,title:"cat client.ts",running:true,actions:[session.Action { kind:"read",text:"client.ts" }] })
+        w.a.version += 1
+        let s = frame(mut w,100,24)
+        let line = for r in s.runs { if r.text == "Reading client.ts" { break r.clone() } } else { paint.Run { x:0,y:0,w:0 } }
+        let stop = for h in s.hits { if h.action == .Stop { break h.clone() } } else { paint.Hit {} }
+        let time = for r in s.runs { if r.text == "12s" && r.y == line.y { break r.x } } else { 0u64 }
+        assert line.w > 0 && time == line.x+line.w+2 && stop.x == time+6 && stop.y == line.y
+        let spin = for r in s.runs { if r.y == line.y && r.text == paint.RUNNING { break true } } else { false }
+        assert spin == (pet == "Off")
+        // The words start where the composer does.
+        if pet != "Off" { assert line.x == hit_of(s,.Focus).x }
+    }
+}
+
+test "an approval is announced by its prompt alone" {
+    let w = live_composer()
+    w.a.busy = true
+    w.a.requests.push(approval("1",false))
+    sync(mut w)
+    let s = frame(mut w,100,30)
+    assert !has(s,"Waiting for you") && !has(s,"Need you") && !has(s,"Working") && docked(w)
+}

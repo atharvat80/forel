@@ -1,0 +1,9 @@
+Package {
+    caps: [.Env]
+    name: "review"
+    deps: [
+        Dep { name: "transcript", caps: [.Env] }
+        Dep { name: "session" }
+        Dep { name: "paint", caps: [.Env] }
+    ]
+}

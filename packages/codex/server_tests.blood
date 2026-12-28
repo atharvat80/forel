@@ -1,0 +1,398 @@
+namespace engine
+
+// What Codex reports late, twice, in part or from another client.
+priv fn child_event(mut a: session.App,method: str,rest: str) {
+    receive(mut a,"{\"method\":\"$method\",\"params\":{\"threadId\":\"kid\",\"turnId\":\"t\",$rest}}")
+}
+priv fn latest_page(mut a: session.App,data: str,cursor: str = "") {
+    let id = for call in a.info.reads { if call.kind == "latest" { break call.id.clone() } } else { "" }
+    assert !id.is_empty()
+    receive(mut a,"{\"id\":$id,\"result\":{\"data\":[$data],\"nextCursor\":${std.json.encode(cursor)}}}")
+}
+
+test "a page that arrives late keeps an agent's newer live output" {
+    let old = "{\"turnId\":\"t\",\"item\":{\"type\":\"agentMessage\",\"id\":\"old\",\"text\":\"Old\"}}"
+    let user = "{\"turnId\":\"t\",\"item\":{\"type\":\"userMessage\",\"id\":\"u\",\"content\":[{\"type\":\"text\",\"text\":\"Go\"}]}}"
+    let stale = "{\"turnId\":\"t\",\"item\":{\"type\":\"agentMessage\",\"id\":\"m\",\"text\":\"\"}}"
+    // An empty page, an unrelated one, and one with an earlier copy of the item.
+    for page in ["",user.clone(),"$stale,$user"] {
+        let a = session.App { ready:true,thread_id:"root" }
+        let _ = agent(mut a,"kid","root")
+        inspect_agent(mut a,"kid")
+        child_event(mut a,"item/started","\"item\":{\"type\":\"agentMessage\",\"id\":\"m\",\"text\":\"\"}")
+        child_event(mut a,"item/agentMessage/delta","\"itemId\":\"m\",\"delta\":\"One \"")
+        latest_page(mut a,page)
+        child_event(mut a,"item/agentMessage/delta","\"itemId\":\"m\",\"delta\":\"two\"")
+        let n = a.info.transcript.len()
+        assert n == (if page.is_empty() { 1u64 } else { 2u64 })
+        assert a.info.transcript[n-1].id == "m" && a.info.transcript[n-1].text == "One two"
+    }
+    // A message that is still being written has no copy in the saved history,
+    // even when it began before the page was asked for.
+    let a = session.App { ready:true,thread_id:"root" }
+    let _ = agent(mut a,"kid","root")
+    inspect_agent(mut a,"kid")
+    latest_page(mut a,old)
+    child_event(mut a,"item/started","\"item\":{\"type\":\"agentMessage\",\"id\":\"m\",\"text\":\"\"}")
+    child_event(mut a,"item/agentMessage/delta","\"itemId\":\"m\",\"delta\":\"One \"")
+    child_event(mut a,"item/started","\"item\":{\"type\":\"commandExecution\",\"id\":\"x\",\"command\":\"ls\",\"status\":\"inProgress\"}")
+    child_event(mut a,"item/completed","\"item\":{\"type\":\"commandExecution\",\"id\":\"x\",\"command\":\"ls\",\"status\":\"completed\"}")
+    agent_page(mut a,false)
+    latest_page(mut a,"{\"turnId\":\"t\",\"item\":{\"type\":\"commandExecution\",\"id\":\"x\",\"command\":\"ls\",\"status\":\"completed\",\"aggregatedOutput\":\"file\"}},$old")
+    child_event(mut a,"item/agentMessage/delta","\"itemId\":\"m\",\"delta\":\"two\"")
+    assert a.info.transcript.len() == 3 && a.info.transcript[1].text == "One two" && a.info.transcript[2].text == "file"
+    // Once the turn is over, a later page alone says what belongs here.
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"kid\",\"turn\":{\"id\":\"t\",\"status\":\"interrupted\"}}}")
+    agent_page(mut a,false)
+    latest_page(mut a,user)
+    assert a.info.transcript.len() == 1 && a.info.transcript[0].id == "u"
+}
+
+priv fn asked_twice(titles: str) -> (str,str) {
+    let item = "{\"type\":\"agentMessage\",\"id\":\"ID\",\"text\":\"\",\"delivery\":\"async\",\"questions\":$titles}"
+    (item.replace("ID","one"),item.replace("ID","two"))
+}
+priv fn said(text: str) -> str { "{\"type\":\"userMessage\",\"id\":\"r\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}" }
+priv fn replayed(items: str) -> session.App {
+    let a = session.App {}
+    receive(mut a,"{\"id\":2,\"result\":{\"thread\":{\"id\":\"t\",\"turns\":[{\"id\":\"u\",\"status\":\"completed\",\"items\":[$items]}]}}}")
+    a
+}
+priv fn answers_of(a: session.App) -> str {
+    let out = ""
+    for e in a.entries { if e.role == .Questions { out.push("[${std.text.join(e.dialogue.answers,"|")}]") } }
+    out
+}
+
+test "replayed answers stay with the question they were given to" {
+    let (one,two) = asked_twice("[{\"title\":\"Which?\"},{\"title\":\"Why?\"}]")
+    for first in [0u64,1] {
+        let a = session.App { ready:true,busy:true,thread_id:"t",turn_id:"u" }
+        a.entries.push(session.Entry { role:.User,text:"Go",turn:"u" })
+        for item in [one.clone(),two.clone()] { receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":$item}}") }
+        let keys = [a.inbox[0].id.clone(),a.inbox[1].id.clone()]
+        let history = "${said("Go")},$one,$two"
+        for k in [first,1-first] {
+            open_question(mut a,keys[k])
+            for part in ["a","b"] { a.answer = "$part$k"; answer_request(mut a,.Respond) }
+            let sent = std.json.Value.parse(a.outbox[a.outbox.len()-1]) ?? .Null
+            let text = field(((sent.get("params") ?? .Null).get("input") ?? .Null).at(0) ?? .Null,"text")
+            history.push(",${said(text)}")
+            receive(mut a,"{\"id\":${field_id(sent)},\"result\":{\"turnId\":\"u\"}}")
+            let client = (sent.get("params") ?? .Null).get("clientUserMessageId") ?? .Null
+            receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":{\"type\":\"userMessage\",\"id\":\"m$k\",\"clientId\":${client.encode()},\"content\":[]}}}")
+        }
+        assert answers_of(a) == "[a0|b0][a1|b1]"
+        let b = replayed(history)
+        assert answers_of(b) == answers_of(a) && b.entries.len() == 5
+    }
+}
+priv fn field_id(v: std.json.Value) -> str { (v.get("id") ?? .Null).encode() }
+
+test "a replayed answer without a known question is not given to another one" {
+    let (one,two) = asked_twice("[{\"title\":\"Which?\"},{\"title\":\"Why?\"}]")
+    let envelope = "<send_user_message_question_reply>[{\"answer\":\"X\",\"question\":\"TITLE\",\"questionItemId\":ID}]</send_user_message_question_reply>"
+    let tuple = std.json.encode("[\"request_user_input_async\",\"one\",1]")
+    let part = envelope.replace("TITLE","Why?").replace("ID",tuple)
+    // Codex's own terminal answers one question at a time.
+    let a = replayed("${said("Go")},$one,$two,${said(part)}")
+    assert answers_of(a) == "[|X][]" && a.entries.len() == 5
+    // An older client names the message and not the question.
+    let whole = "<send_user_message_question_reply>[{\"answer\":\"A\",\"question\":\"Which?\",\"questionItemId\":\"one\"},{\"answer\":\"B\",\"question\":\"Why?\",\"questionItemId\":\"one\"}]</send_user_message_question_reply>"
+    assert answers_of(replayed("${said("Go")},$one,$two,${said(whole)}")) == "[A|B][]"
+    // Its question is not in this conversation, although one reads the same.
+    let (three,_) = asked_twice("[{\"title\":\"Which?\"}]")
+    let gone = envelope.replace("TITLE","Which?").replace("ID",std.json.encode("[\"request_user_input_async\",\"gone\",0]"))
+    let b = replayed("${said("Go")},$three,${said(gone)}")
+    assert answers_of(b) == "[]" && b.entries[b.entries.len()-1].text == "Which?  →  X"
+    // Without an ID, the words decide only when one question has them.
+    let nameless = envelope.replace("TITLE","Which?").replace("ID","\"\"")
+    assert answers_of(replayed("${said("Go")},$three,${said(nameless)}")) == "[X]"
+    let (_,four) = asked_twice("[{\"title\":\"Which?\"}]")
+    let c = replayed("${said("Go")},$three,$four,${said(nameless)}")
+    assert answers_of(c) == "[][]" && c.entries[c.entries.len()-1].text == "Which?  →  X"
+}
+
+test "a question asked twice keeps its own place when the conversation is read again" {
+    let (one,two) = asked_twice("[{\"title\":\"Which?\"}]")
+    let a = session.App { ready:true,busy:true,thread_id:"t",turn_id:"u" }
+    a.entries.push(session.Entry { role:.User,text:"Go",turn:"u" })
+    for item in [one.clone(),two.clone()] { receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":$item}}") }
+    // The first one was answered in another window.
+    let text = "<send_user_message_question_reply>[{\"answer\":\"X\",\"question\":\"Which?\",\"questionItemId\":${std.json.encode("[\"request_user_input_async\",\"one\",0]")}}]</send_user_message_question_reply>"
+    receive(mut a,"{\"method\":\"thread/reverted\",\"params\":{\"threadId\":\"t\"}}")
+    let id = a.rpc[a.rpc.len()-1].id.clone()
+    receive(mut a,"{\"id\":$id,\"result\":{\"thread\":{\"id\":\"t\",\"turns\":[{\"id\":\"u\",\"status\":\"completed\",\"items\":[${said("Go")},$one,$two,${said(text)}]}]}}}")
+    assert a.inbox.len() == 1 && a.inbox[0].id.contains("two") && answers_of(a) == "[X][]"
+    let at = a.inbox[0].entry ?? 0
+    assert a.entries[at].question_key == a.inbox[0].id
+}
+
+// One turn of a long conversation, whole or as the pages carry it.
+priv fn long_turn(i: u64) -> (str,str) {
+    let patch = "{\"type\":\"fileChange\",\"id\":\"f$i\",\"status\":\"completed\",\"changes\":[{\"path\":\"a$i\",\"diff\":\"+$i\"}]}"
+    let items = if i%5 == 4 { "" } else { "{\"type\":\"userMessage\",\"id\":\"u$i\",\"content\":[{\"type\":\"text\",\"text\":\"Ask $i \\\"x\\\"\"}]},$patch,{\"type\":\"agentMessage\",\"id\":\"a$i\",\"text\":\"Say $i\"}" }
+    ("\"id\":\"turn-$i\",\"status\":\"completed\",\"startedAt\":${i+10}",items)
+}
+priv const PAGED_USAGE: str = "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"t\",\"tokenUsage\":{\"total\":{\"totalTokens\":70},\"last\":{\"totalTokens\":60},\"modelContextWindow\":100}}}"
+priv const LONG: str = "\"model\":\"m\",\"cwd\":\"/p\",\"thread\":{\"id\":\"t\",\"name\":\"Long\",\"turns\":[TURNS]}"
+priv fn page_reply(mut a: session.App,data: str,cursor: str) {
+    let call = a.rpc[a.rpc.len()-1].id.clone()
+    receive(mut a,"{\"id\":$call,\"result\":{\"data\":[$data],\"nextCursor\":$cursor}}")
+}
+priv fn seen_as(a: session.App) -> str {
+    let out = "${a.usage.context ?? 0}/${a.token_count}/${a.tag}/${a.model}/${a.project}/${a.last_turn}/${a.catch_up.completed}"
+    for e in a.entries { out.push("\n${e.turn} ${e.id} ${e.started} ${e.status.name()} ${e.title} ${e.text}") }
+    out
+}
+
+test "a conversation read in pages is the one a single reply would have shown" {
+    let whole: Vec<str> = []
+    let bare: Vec<str> = []
+    let items: Vec<str> = []
+    for i in 0..12 {
+        let (head,body) = long_turn(i)
+        whole.push("{$head,\"items\":[$body]}")
+        bare.push("{$head,\"items\":[]}")
+        if body.is_empty() { continue }
+        for j in 0..3 {
+            let v = std.json.Value.parse("[$body]") ?? .Null
+            items.push("{\"turnId\":\"turn-$i\",\"item\":${(v.at(j) ?? .Null).encode()}}")
+        }
+    }
+    let a = session.App {}
+    receive(mut a,"{\"id\":2,\"result\":{${LONG.replace("TURNS",std.text.join(whole,","))}}}")
+    receive(mut a,PAGED_USAGE)
+    // Items of different turns arrive mixed, but in order within each turn.
+    let mixed: Vec<str> = []
+    for j in 0..3 { for i in 0..items.len()/3 { mixed.push(items[3*(items.len()/3-1-i)+j].clone()) } }
+    for list in [items,mixed] {
+        let b = session.App {}
+        receive(mut b,"{\"id\":2,\"error\":{\"code\":-32099,\"message\":\"large\",\"data\":{\"thread\":\"t\"}}}")
+        let version = b.version
+        let call = b.rpc[b.rpc.len()-1].id.clone()
+        receive(mut b,"{\"id\":$call,\"result\":{${LONG.replace("TURNS","")}}}")
+        receive(mut b,PAGED_USAGE)
+        let half = std.text.join(list[..7].to_vec(),",")
+        page_reply(mut b,half,"\"one\"")
+        page_reply(mut b,"","\"two\"")
+        page_reply(mut b,std.text.join(list[7..].to_vec(),","),"null")
+        assert b.outbox[b.outbox.len()-1].contains("thread/turns/list")
+        page_reply(mut b,std.text.join(bare[..5].to_vec(),","),"\"next\"")
+        assert b.version == version && !b.ready
+        page_reply(mut b,std.text.join(bare[5..].to_vec(),","),"null")
+        assert b.version > version
+        assert b.ready && seen_as(b) == seen_as(a)
+        assert b.entries.len() == a.entries.len() && b.entries.len() > 30
+    }
+}
+
+priv fn pages_time(n: u64) -> u64 {
+    let items: Vec<str> = []
+    let turns: Vec<str> = []
+    for i in 0..n {
+        items.push("{\"turnId\":\"turn-$i\",\"item\":{\"type\":\"agentMessage\",\"id\":\"a$i\",\"text\":\"Say\"}}")
+        turns.push("{\"id\":\"turn-$i\",\"status\":\"completed\"}")
+    }
+    let (one,two) = (std.text.join(items,","),std.text.join(turns,","))
+    // Only the best of a few runs says how much work it is.
+    let best = 0u64
+    for _ in 0..3 {
+        let a = session.App {}
+        page_history(mut a,"thread","t")
+        let call = a.rpc[a.rpc.len()-1].id.clone()
+        receive(mut a,"{\"id\":$call,\"result\":{${LONG.replace("TURNS","")}}}")
+        let start = std.perf.now_ns()
+        page_reply(mut a,one,"null")
+        page_reply(mut a,two,"null")
+        let took = std.perf.now_ns()-start
+        assert a.entries.len() == n
+        if best == 0 || took < best { best = took }
+    }
+    best
+}
+test "four times the turns take about four times as long to put together" {
+    // A search of every earlier turn for each one takes over twelve times as long.
+    let small = pages_time(4000)
+    assert pages_time(16000) < 8*small
+}
+
+priv fn elsewhere(mut a: session.App,event: str,thread: str = "root") { receive(mut a,"{\"method\":\"thread/$event\",\"params\":{\"threadId\":\"$thread\"}}") }
+priv fn reply_to(mut a: session.App,method: str,body: str) {
+    let id = for call in a.rpc { if call.method == method { break call.id.clone() } } else { "" }
+    assert !id.is_empty()
+    receive(mut a,"{\"id\":$id,$body}")
+}
+const BACK: str = "\"result\":{\"thread\":{\"id\":\"root\",\"turns\":[]},\"cwd\":\"/p\"}"
+
+test "an archive from another client stops the work and keeps what was typed" {
+    let a = session.App { ready:true,thread_id:"root" }
+    begin_turn(mut a,"Typed text",.Code)
+    a.outbox.clear()
+    elsewhere(mut a,"archived","other")
+    assert a.ready && a.away.is_empty()
+    elsewhere(mut a,"archived")
+    assert !a.ready && !a.offline && !a.busy && a.away == ARCHIVED && a.queue_paused
+    assert a.queued.len() == 1 && a.queued[0].text == "Typed text"
+    let said = a.entries.len()
+    elsewhere(mut a,"archived")
+    assert a.entries.len() == said
+    // Late replies change nothing about it.
+    receive(mut a,"{\"id\":77,\"result\":{}}")
+    a.ready = true
+    receive(mut a,"{\"id\":78,\"result\":{}}")
+    assert !a.ready
+    elsewhere(mut a,"unarchived")
+    assert a.away.is_empty() && !a.ready && a.outbox.len() == 1 && a.outbox[0].contains("thread/resume")
+    reply_to(mut a,"thread/resume",BACK)
+    assert a.ready && a.away.is_empty() && a.queue_paused && a.queued.len() == 1
+    // Nothing was archived here, so this says nothing new.
+    a.outbox.clear()
+    elsewhere(mut a,"unarchived")
+    assert a.ready && a.outbox.is_empty()
+}
+
+test "a conversation is usable again only once Codex opened it" {
+    let a = session.App { ready:true,thread_id:"root" }
+    elsewhere(mut a,"archived")
+    unarchive(mut a)
+    unarchive(mut a)
+    assert a.outbox.len() == 1 && a.outbox[0].contains("thread/unarchive")
+    reply_to(mut a,"thread/unarchive","\"error\":{\"message\":\"disk full\"}")
+    assert a.away == ARCHIVED && !a.ready && a.entries[a.entries.len()-1].text.contains("disk full")
+    a.outbox.clear()
+    unarchive(mut a)
+    // The announcement and the reply can come in either order.
+    elsewhere(mut a,"unarchived")
+    reply_to(mut a,"thread/unarchive",BACK)
+    assert a.outbox.len() == 2 && a.outbox[1].contains("thread/resume")
+    reply_to(mut a,"thread/resume","\"error\":{\"message\":\"no writer\"}")
+    assert a.away == UNOPENED && !a.ready && !a.offline && a.entries[a.entries.len()-1].text.contains("no writer")
+    open_again(mut a)
+    // Archived once more while it is being read, so the reply is out of date.
+    elsewhere(mut a,"archived")
+    reply_to(mut a,"thread/resume",BACK)
+    assert a.away == ARCHIVED && !a.ready
+    // Codex closed it and refuses to read it, because it is archived.
+    let b = session.App { ready:true,thread_id:"root" }
+    elsewhere(mut b,"closed")
+    reply_to(mut b,"thread/resume","\"error\":{\"message\":\"session root is archived. Run `codex unarchive root`\"}")
+    assert b.away == ARCHIVED && !b.offline
+}
+
+test "a deletion from another client is final, and one made here is not mistaken for it" {
+    let a = session.App { ready:true,thread_id:"root" }
+    a.requests.push(session.Pending { id:"9",title:"Run command?",details:"",approval_turn:"t" })
+    elsewhere(mut a,"deleted")
+    assert a.away == DELETED && !a.ready && a.requests.is_empty() && a.deleted.is_empty() && session.resume_command(a).is_empty()
+    a.outbox.clear()
+    elsewhere(mut a,"unarchived")
+    unarchive(mut a)
+    open_again(mut a)
+    assert a.away == DELETED && a.outbox.is_empty()
+    let b = session.App { ready:true,thread_id:"root" }
+    request(mut b,"thread/archive","{\"threadId\":\"root\"}")
+    b.ready = false
+    reply_to(mut b,"thread/archive","\"result\":{}")
+    elsewhere(mut b,"archived")
+    assert b.away.is_empty()
+    reply_to(mut b,"thread/start",BACK.replace("root","next"))
+    assert b.ready && b.thread_id == "next"
+    let c = session.App { ready:true,thread_id:"root" }
+    delete_thread(mut c)
+    elsewhere(mut c,"deleted")
+    assert c.away.is_empty()
+}
+
+test "history retries unsupported previews and rejects repeated cursors without publishing" {
+    let a = session.App { thread_id:"old",ready:true }
+    a.entries.push(session.Entry { role:.Assistant,text:"old view" })
+    page_history(mut a,"thread","t")
+    assert a.outbox[a.outbox.len()-1].contains("initialTurnsPage")
+    respond_last(mut a,"\"error\":{\"code\":-32602,\"message\":\"unsupported\"}")
+    assert !a.outbox[a.outbox.len()-1].contains("initialTurnsPage")
+    respond_last(mut a,"\"result\":{\"thread\":{\"id\":\"t\"}}")
+    page_reply(mut a,"","\"next\"")
+    page_reply(mut a,"","\"next\"")
+    assert a.thread_id == "old" && a.entries[0].text == "old view" && a.pages.thread.is_empty()
+}
+
+test "an oversized full turn falls back to item pages and ignores stale replies" {
+    let a = session.App {}
+    page_history(mut a,"thread","t")
+    let stale = a.pages.request.clone()
+    page_history(mut a,"thread","t")
+    receive(mut a,"{\"id\":$stale,\"result\":{\"thread\":{\"id\":\"wrong\"}}}")
+    assert a.pages.thread == "t" && !a.ready
+    respond_last(mut a,"\"result\":{\"thread\":{\"id\":\"t\",\"historyMode\":\"legacy\",\"status\":{\"type\":\"idle\"}},\"initialTurnsPage\":{\"data\":[]}}")
+    assert a.pages.full
+    for n in [100u64,10u64,1u64] {
+        assert a.pages.limit == n
+        respond_last(mut a,"\"error\":{\"code\":-32099,\"message\":\"large\"}")
+    }
+    assert !a.pages.full && last_call(a) == "thread/items/list"
+    page_reply(mut a,"{\"turnId\":\"u\",\"item\":{\"id\":\"m\",\"type\":\"agentMessage\",\"text\":\"ok\"}}","null")
+    page_reply(mut a,"{\"id\":\"u\",\"status\":\"completed\"}","null")
+    assert a.ready && a.entries.len() == 1 && a.entries[0].text == "ok"
+}
+
+test "active recovery applies only live deltas newer than the saved item" {
+    let a = session.App {}
+    page_history(mut a,"thread","t")
+    respond_last(mut a,"\"result\":{\"thread\":{\"id\":\"t\",\"status\":{\"type\":\"active\"}}}")
+    let update = "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"m\",\"delta\":\"X\"}}"
+    receive(mut a,update)
+    page_reply(mut a,"{\"turnId\":\"u\",\"item\":{\"type\":\"agentMessage\",\"id\":\"m\",\"text\":\"X\"}}","null")
+    receive(mut a,update)
+    receive(mut a,PAGED_USAGE)
+    page_reply(mut a,"{\"id\":\"u\",\"status\":\"inProgress\"}","null")
+    assert a.ready && a.busy && a.turn_id == "u" && a.entries[0].text == "XX" && a.token_count == 70
+}
+
+test "an old idle notification cannot end the active turn on a recovery retry" {
+    let a = session.App {}
+    page_history(mut a,"thread","t")
+    respond_last(mut a,"\"result\":{\"thread\":{\"id\":\"t\"}}")
+    receive(mut a,"{\"method\":\"thread/status/changed\",\"params\":{\"threadId\":\"t\",\"status\":{\"type\":\"idle\"}}}")
+    receive(mut a,"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\"}}}")
+    page_reply(mut a,"","null")
+    page_reply(mut a,"","null")
+    assert a.pages.restarted
+    respond_last(mut a,"\"result\":{\"thread\":{\"id\":\"t\",\"status\":{\"type\":\"active\"}}}")
+    page_reply(mut a,"","null")
+    page_reply(mut a,"{\"id\":\"u\",\"status\":\"inProgress\"}","null")
+    assert a.ready && a.busy && a.turn_id == "u"
+}
+
+test "legacy full pages preserve attachments edits and complete turn order" {
+    let (header,items) = long_turn(0)
+    let edit = "{$header,\"itemsView\":\"full\",\"items\":[$items]}"
+    let photo = "{\"id\":\"photo\",\"status\":\"completed\",\"itemsView\":\"full\",\"items\":[{\"id\":\"pic\",\"type\":\"userMessage\",\"content\":[{\"type\":\"image\",\"url\":\"data:image/png;base64,AAAA\"}]}]}"
+    let a = session.App {}
+    let b = session.App {}
+    let meta = LONG.replace("\"name\":\"Long\"","\"name\":\"Long\",\"historyMode\":\"legacy\",\"status\":{\"type\":\"idle\"}")
+    receive(mut a,"{\"id\":2,\"result\":{${meta.replace("TURNS","$edit,$photo")}}}")
+    page_history(mut b,"thread","t")
+    respond_last(mut b,"\"result\":{${meta.replace("TURNS","")},\"initialTurnsPage\":{\"data\":[$photo,$edit]}}")
+    assert b.pages.full && b.pages.preview.len() == 3 && b.entries.is_empty()
+    page_reply(mut b,edit,"\"next\"")
+    assert b.entries.is_empty() && b.pages.staged.entries.len() == 4
+    page_reply(mut b,photo,"null")
+    assert seen_as(b) == seen_as(a) && b.blobs.count == 1 && a.blobs.count == b.blobs.count
+    assert a.entries[4].images == b.entries[4].images
+}
+
+test "a live turn completing during recovery triggers a fresh authoritative read" {
+    let a = session.App {}
+    page_history(mut a,"thread","t")
+    respond_last(mut a,"\"result\":{\"thread\":{\"id\":\"t\",\"historyMode\":\"paginated\",\"status\":{\"type\":\"idle\"}},\"initialTurnsPage\":{\"data\":[]}}")
+    assert !a.pages.full
+    page_reply(mut a,"","null")
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\"}}}")
+    page_reply(mut a,"{\"id\":\"u\"}","null")
+    assert !a.ready && a.pages.restarted && last_call(a) == "thread/resume"
+    respond_last(mut a,"\"result\":{\"thread\":{\"id\":\"t\"}}")
+    page_reply(mut a,"{\"turnId\":\"u\",\"item\":{\"id\":\"m\",\"type\":\"agentMessage\",\"text\":\"finished\"}}","null")
+    page_reply(mut a,"{\"id\":\"u\",\"status\":\"completed\"}","null")
+    assert a.ready && !a.busy && a.entries.len() == 1 && a.entries[0].text == "finished"
+}

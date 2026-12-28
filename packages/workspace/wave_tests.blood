@@ -1,0 +1,71 @@
+namespace desk
+
+priv fn sounding(mut w: Workspace,mut now: u64,frames: u64) { for _ in 0..frames { now += WAVE_STEP; update_wave(mut w,now) } }
+priv fn braille(text: str) -> bool { text.len() > 2 && text.byte(0) == 226 && text.byte(1) >= 160 && text.byte(1) < 164 }
+priv fn glowing(s: paint.Scene,ink: paint.Ink) -> u64 { let n = 0u64; for r in s.runs { if braille(r.text) && r.fg == ink { n += r.w } }; n }
+
+test "the wave carries each speaker outward and rests once silence reached the edge" {
+    let w = on_call()
+    w.a.cols = 100
+    let now = 1_000_000_000u64
+    sounding(mut w,mut now,5)
+    assert wave_moment(w,0).voicing == .Open && w.wave.due > now
+    w.a.voice.mic_peak = 800
+    sounding(mut w,mut now,20)
+    assert wave_moment(w,0).voicing == .You && wave_moment(w,0).level > 700
+    w.a.voice.mic_peak = 0
+    w.a.voice.speaker_peak = 800
+    sounding(mut w,mut now,10)
+    assert wave_moment(w,0).voicing == .Codex && wave_moment(w,12).voicing == .You
+    w.a.voice.speaker_peak = 0
+    w.a.voice.muted = true
+    sounding(mut w,mut now,60)
+    assert wave_moment(w,0).level == 0 && wave_moment(w,0).voicing == .Closed && w.wave.due > 0
+    sounding(mut w,mut now,60)
+    assert w.wave.due == 0
+    // The next sound starts now, not after a jump over the silence.
+    let count = w.wave.count
+    now += 60_000_000_000
+    w.a.voice.muted = false
+    w.a.voice.mic_peak = 500
+    update_wave(mut w,now)
+    assert w.wave.count == count+1 && w.wave.due > now
+    session.voice_off(mut w.a)
+    update_wave(mut w,now+1)
+    assert w.wave.count == 0 && w.wave.due == 0
+}
+
+test "effects off and snapshots keep the plain meter" {
+    let w = on_call()
+    update_wave(mut w,0)
+    assert w.wave.count == 0
+    w.prefs.set(.Effects,"Off")
+    update_wave(mut w,1_000_000_000)
+    assert w.wave.count == 0 && has(frame(mut w,100,30),"▁")
+}
+
+test "the wave stays above the composer and inside the window at every size" {
+    let w = on_call()
+    let now = 1_000_000_000u64
+    w.a.voice.mic_peak = 1000
+    sounding(mut w,mut now,300)
+    for cols in [36u64,44,59,60,72,80,101,140,300] { for rows in [18u64,24,28,40] {
+        w.a.cols = cols
+        w.a.rows = rows
+        let s = paint.Scene { cols,rows }
+        conversation(mut s,mut w,cols,rows-1)
+        let lines = 0u64
+        for r in s.runs { if braille(r.text) {
+            assert r.x >= 2 && r.x+r.w <= cols-2 && paint.width(r.text) == r.w
+            for h in s.hits { assert h.action != .VoiceMute && h.action != .VoiceStop || h.y != r.y || r.x+r.w < h.x }
+            lines += r.w
+        } }
+        assert cols < 60 || lines > 10
+        assert rows < 28 || lines == 3*(cols-4)
+    } }
+    // Without colors for people, the shape still tells an open microphone.
+    w.prefs.set(.Colors,"Off")
+    let s = paint.Scene { cols:100,rows:30 }
+    draw_wave(mut s,w,2,2,96,3)
+    assert glowing(s,.Accent) == 0 && glowing(s,.Text) > 0
+}

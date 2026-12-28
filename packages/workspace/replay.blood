@@ -1,0 +1,153 @@
+namespace desk
+
+// The reply that the offline sample types out, and how far it has got.
+pub struct Replay {
+    at: u64 = 0
+    playing: bool = false
+    text: str = ""
+    message: u64 = 0
+    index: u64 = 0
+}
+
+// The offline sample uses the same session model, document editor and renderer.
+pub fn sample(mut w: Workspace) {
+    w.project = "relay"
+    w.a.project = "/work/relay"
+    w.a.provider = "OpenAI"
+    w.a.model = "gpt-5.4"
+    w.a.effort = "high"
+    let levels: Vec<session.Choice> = []
+    for (name,about) in [("low","Fast responses with lighter reasoning"),("medium","Balances speed and reasoning depth"),("high","Greater reasoning depth for complex problems"),
+        ("xhigh","Extra high reasoning depth"),("max","Maximum reasoning depth"),("ultra","Maximum reasoning with automatic task delegation"),("persistent","Keep working on long-running tasks")] {
+        levels.push(session.Choice { label:name.clone(),description:about.clone(),value:name.clone() })
+    }
+    w.a.catalog = session.Catalog { provider:w.a.provider.clone(),state:.Ready }
+    w.a.catalog.models.push(session.Model { name:"gpt-5.4",normal:"medium",efforts:move levels,fast:"priority",fast_note:"1.5x speed, increased usage" })
+    w.a.branch = "fix/reconnect"
+    w.a.token_count = 14726
+    w.a.thread_id = "relay"
+    w.a.tag = "Fix reconnect handling"
+    w.a.usage = session.Usage { context: .Some(12412),last_input: .Some(10300),last_cached: .Some(6400),last_output: .Some(2112),capacity: .Some(128000),total: .Some(14726),input: .Some(12520),cached: .Some(8192),output: .Some(2206),reasoning: .Some(930) }
+    w.a.growth = [2100,4300,6100,8400,8900,12412]
+    sample_usage(mut w.a)
+    // Fixed times, so the replay looks the same on every run.
+    w.a.now_ms = 300000
+    w.a.info.agents.push(session.Agent { id:"atlas",parent:"relay",name:"Atlas",role:"Explorer",assignment:"Trace reconnects",activity:"Inspecting the event cursor",state:.Running,
+        started:258000,tokens:.Some(18200),calls:6,model:"gpt-5.4-mini",effort:"medium",folder:w.a.project.clone(),growth:[5200,9600],
+        usage:session.Usage { context:.Some(14300),last_input:.Some(13100),last_cached:.Some(9600),last_output:.Some(1200),capacity:.Some(128000),total:.Some(18200),input:.Some(16100),cached:.Some(9600),output:.Some(2100),reasoning:.Some(640) },
+        recent:["Read client.ts, retry.ts","Search cursor|retry"] })
+    w.a.info.agents.push(session.Agent { id:"nova",parent:"relay",name:"Nova",role:"Tester",assignment:"Test duplicate events",result:"All three regression tests passed.",state:.Completed,
+        started:180000,ended:244000,tokens:.Some(22400),calls:4 })
+    w.a.info.agents.push(session.Agent { id:"vega",parent:"relay",name:"Vega",role:"Worker",assignment:"Run the integration suite",result:"The websocket suite needs a free port.",state:.Errored,
+        started:210000,ended:248000,tokens:.Some(31000),calls:3 })
+    w.a.ready = true
+    w.a.demo = true
+    let proposal = "### Resume interrupted streams\n\n1. Keep the last acknowledged event ID on each connection.\n2. Send `Last-Event-ID` on retry and ignore duplicates before publishing.\n3. Exercise a reconnect halfway through a UTF-8 scalar.\n4. Verify a fresh session never inherits the previous cursor.\n\n### Acceptance\n\n- [x] Reproduce the dropped event\n- [ ] Compare output byte for byte\n- [ ] Run the integration suite"
+    w.a.entries.push(session.Entry { role: .User, time: "14:32", text: "The activity list sometimes duplicates a command when I wake my Mac. Can you reproduce that in the reconnect test, keep the public API unchanged and show me the smallest safe fix?" })
+    w.a.entries.push(session.Entry { role: .Assistant, time: "14:32", text: "I’ll trace the event cursor through the retry path and replay a dropped connection before touching the client." })
+    w.a.entries.push(session.Entry { role: .Tool, status: .Completed, title: "rg -n 'cursor|retry' src/transport", text: "src/transport/client.ts:47: let cursor = 0\nsrc/transport/retry.ts:88: return connect(url)\nsrc/transport/parser.ts:15: yield decode(frame)" })
+    w.a.entries.push(session.Entry { role: .Tool, status: .Completed, title: "pnpm test reconnect --runInBand", text: "PASS reconnect.spec.ts\n  ✓ resumes from last acknowledged event\n  ✓ drops duplicate frames after sleep\n  ✓ isolates cursors between sessions\nTests: 3 passed, 3 total" })
+    let diff = "diff --git a/src/client.ts b/src/client.ts\n--- a/src/client.ts\n+++ b/src/client.ts\n@@ -42,3 +42,5 @@\n-  const stream = open(url)\n+  const stream = open(url, cursor)\n   for await (const event of stream) {\n+    if (event.id <= cursor) continue\n+    cursor = event.id\n     publish(event)\n@@ -84,2 +86,2 @@\n-  return reconnect(url)\n+  return reconnect(url, cursor)\ndiff --git a/test/reconnect.ts b/test/reconnect.ts\n@@ -11,2 +11,4 @@\n+  await disconnectAfter(41)\n+  expect(ids).toEqual([40, 41, 42])"
+    w.replay.text = "The retry path reopened the stream at event **40** after the view had already rendered **41**. I moved the cursor outside the retry loop and added a guard before `publish`.\n\n```ts\nif (event.id <= cursor) continue\ncursor = event.id\npublish(event)\n```\n\n| Scenario | Before | After |\n|---|---|---|\n| Wake from sleep | 2 duplicates | Clean |\n| New session | Clean | Clean |\n\nThe three reconnect tests pass. I still need to run the full integration suite."
+    w.a.turn_id = "sample"
+    session.update_proposal(mut w.a,"sample",proposal,true)
+    w.a.entries[4].time = "14:33"
+    let work = session.Entry { role: .Progress }
+    session.update_progress(mut work,[
+        session.ProgressStep { step:"Trace reconnects",status:"completed" },
+        session.ProgressStep { step:"Add regression coverage",status:"completed" },
+        session.ProgressStep { step:"Preserve the event cursor",status:"inProgress" },
+        session.ProgressStep { step:"Replay interrupted runs",status:"pending" }
+    ])
+    w.a.entries.push(move work)
+    let patch = "diff --git a/src/client.ts b/src/client.ts\n--- a/src/client.ts\n+++ b/src/client.ts\n@@ -42,2 +42,3 @@\n-  const stream = open(url)\n+  const stream = open(url, cursor)\n   for await (const event of stream) {\n+    if (event.id <= cursor) continue"
+    w.a.entries.push(session.Entry { role: .Reasoning, id:"why", started:200000, ended:208000, text:"**Tracing the retry path**\n\nThe cursor lives inside the loop, so a retry forgets the last event it saw." })
+    w.a.entries.push(session.Entry { role: .Tool, id:"edit", kind:.FileChange, status:.Completed, title:"File changes", text:patch })
+    w.a.entries.push(session.Entry { role: .Tool, id:"suite", kind:.CommandExecution, status:.Failed, title:"pnpm test --all", started:212000, ended:224000, text:"✓ reconnect.spec.ts\n✕ websocket.spec.ts\nError: listen EADDRINUSE 127.0.0.1:4173" })
+    w.a.entries.push(session.Entry { role: .Agents, id:"team", agents:["atlas","nova","vega"] })
+    w.replay.message = w.a.entries.len()
+    w.a.entries.push(session.Entry { role: .Assistant, time: "14:34", text: w.replay.text.clone() })
+    session.patch(mut w.a,diff)
+    w.a.turn_id = ""
+    w.replay.index = w.replay.text.len()
+    w.a.version += 1
+}
+// Made-up use of each name for the report's days, one of which is missing.
+priv fn fill_report(mut r: session.Report,names: str) {
+    for i in 0..r.span {
+        if i == 2 { continue }
+        let k = 1.0
+        for name in names.split(",") {
+            let n = ((r.end-i)*31%17).to_f64()/k
+            r.tally(r.end-i,name,if r.unit == "tokens" { n*48200.0 } else if r.unit == "credits" { n*1.35 } else { session.rounded(n).to_f64() })
+            k = k*2.5
+        }
+    }
+}
+priv fn sample_usage(mut a: session.App) {
+    let end = session.parse_day("2026-06-12") ?? 0
+    a.limits = [session.Limit { name:"5h",used:42,resets:5_700_000 },session.Limit { name:"Weekly",used:63,resets:260_000_000 }]
+    let days: Vec<session.DayTokens> = []
+    let sum = 0u64
+    let peak = 0u64
+    for i in 0..300u64 {
+        let day = end-299+i
+        // Quiet weekends and a busier spring.
+        let n = if session.weekday(day) > 4 && i%3 != 0 { 0u64 } else { (i*7919%97)*(4000+i*60) }
+        if n == 0 { continue }
+        days.push(session.DayTokens { day,tokens:n })
+        sum += n
+        peak = paint.max(peak,n)
+    }
+    a.ledger = session.Ledger { who:.Ready,signin:"chatgpt",plan:"business",totals_state:.Ready,limits_state:.Ready,cost_state:.Ready,credits:"1,240",
+        totals:session.Totals { lifetime:.Some(sum),peak:.Some(peak),longest:.Some(5460),streak:.Some(5),best:.Some(19),days:.Some(days) },
+        cost:.Some(session.Cost { credits:.Some(3.42),usd:.Some(0.14),parts:[session.CostPart { model:"gpt-5.4",effort:"high",speed:"standard",credits:.Some(2.9),tokens:.Some(12100) },
+            session.CostPart { model:"gpt-5.4",effort:"low",speed:"fast",credits:.Some(0.52),tokens:.Some(2626) }] }) }
+    a.ledger.reports.push(session.Report { kind:"insights",state:.Ready,facts:[("Chats","184"),("Fast mode","12%"),("Usual reasoning","high  61%"),("Skill runs","77")] })
+    for (kind,by,unit,names) in [("tokens","model","tokens","gpt-5.4,gpt-5.4-mini,gpt-5.3-codex,gpt-5.2,gpt-oss,o4-mini"),("tokens","type","tokens","Cached input,Input,Output"),
+        ("credits","model","credits","gpt-5.4,gpt-5.4-mini,gpt-5.3-codex"),("credits","surface","credits","CLI,Desktop app,Code review"),
+        ("plugins","","count","GitHub,Linear,Notion,Slack,Gmail,Figma,Sentry"),("skills","","count","release-notes,pdf,Google Drive")] {
+        for span in [7u64,30] {
+            let r = session.Report { kind:kind.clone(),span,by:by.clone(),state:.Ready,unit:unit.clone(),end,ways:session.report_ways(kind,"business") }
+            fill_report(mut r,names)
+            a.ledger.reports.push(move r)
+        }
+    }
+    let chats = session.Report { kind:"chats",state:.Ready }
+    let titles = ["Fix reconnect handling","Draft the release notes","Review the retry policy","Move the parser tests","Explain the event cursor","Trim the changelog","Upgrade the build image",
+        "Find the slow query","Rename the transport","Plan the next release","Sort the open issues","Check the license headers"]
+    for i in 0..titles.len() { chats.chats.push(session.ChatUse { id:if i == 0 { "relay" } else { "c$i" },title:titles[i].clone(),updated:290-i*20,known:true,credits:.Some(42.0/(i+1).to_f64()-3.2) }) }
+    chats.chats.push(session.ChatUse { id:"old",title:"Unknown",updated:10 })
+    a.ledger.reports.push(move chats)
+}
+pub fn step(mut w: Workspace) {
+    if !w.a.demo || w.replay.text.is_empty() { return }
+    if w.replay.index >= w.replay.text.len() { w.replay.index = 0 }
+    for _ in 0..9 {
+        if w.replay.index >= w.replay.text.len() { w.replay.playing = false; break }
+        w.replay.index = std.text.next_grapheme(w.replay.text,w.replay.index)
+    }
+    w.a.entries[w.replay.message].text = w.replay.text[0..w.replay.index].clone()
+    w.a.version += 1
+}
+
+priv fn sample_agent(mut a: session.App,id: str) {
+    let i = session.agent_index(a,id)
+    if i >= a.info.agents.len() { return }
+    let agent = a.info.agents[i]
+    a.info.transcript = [
+        session.Entry { key:"assignment",role:.User,text:agent.assignment.clone(),time:"14:32" },
+        session.Entry { key:"response",role:.Assistant,text:"I’ll check how the retry handles the last event ID.",time:"14:33" },
+        session.Entry { key:"probe",role:.Tool,title:"rg cursor src/transport",status:.Completed,text:"src/transport/client.ts:47: let cursor = 0" }
+    ]
+    if agent.state == .Errored {
+        a.info.transcript.push(session.Entry { key:"test",role:.Tool,title:"pnpm test --all",status:.Failed,text:"Error: listen EADDRINUSE 127.0.0.1:4173" })
+        a.info.transcript.push(session.Entry { key:"result",role:.Assistant,time:"14:34",text:agent.result.clone() })
+    } else if session.agent_finished(agent) {
+        a.info.transcript.push(session.Entry { key:"test",role:.Tool,title:"pnpm test reconnect",status:.Completed,text:"PASS reconnect.spec.ts" })
+        a.info.transcript.push(session.Entry { key:"result",role:.Assistant,time:"14:34",text:"**${agent.result}**\n\nA fresh session still starts with its own cursor." })
+    } else {
+        a.info.transcript.push(session.Entry { key:"check",role:.Tool,title:"pnpm test reconnect",status:.InProgress,running:true })
+    }
+    a.info.transcript_version += 1
+}

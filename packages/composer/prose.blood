@@ -1,0 +1,42 @@
+namespace composer
+
+// Keep the byte offsets intact so AppKit and the dictionary can share edits.
+// Mask fenced/inline code, command tokens, paths, file mentions and identifiers.
+pub fn prose(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    let code = false
+    let fence = ""
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '`' || (c == '~' && text[i..].starts_with("~~~")) {
+            let start = i
+            while i < text.len() && text.byte(i) == c { i += 1 }
+            let delimiter = text[start..i].clone()
+            if !code { fence = delimiter.clone(); code = true }
+            else if delimiter == fence { code = false }
+            out.push(paint.repeat(" ",i-start))
+            continue
+        }
+        if c == ' ' || c == '\n' || c == '\t' { out.push_byte(c); i += 1; continue }
+        let start = i
+        let plain = pass_word(text,mut i)
+        if code || !plain { out.push(paint.repeat(" ",i-start)) }
+        else { out.push(text[start..i]) }
+    }
+    out
+}
+// Moves behind the word. False when it is a name of something, not prose.
+priv fn pass_word(text: str,mut i: u64) -> bool {
+    let start = i
+    let plain = true
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '`' || b == '\n' || b == '\t' { break }
+        if (b >= '0' && b <= '9') || (i > start && b >= 'A' && b <= 'Z' && std.text.is_ascii_alnum(text.byte(i-1))) ||
+            b == '/' || b == '_' || b == '@' || b == '$' || b == '\\' ||
+            (b == '.' && i+1 < text.len() && text.byte(i+1) > 32) { plain = false }
+        i += 1
+    }
+    plain
+}

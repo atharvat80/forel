@@ -1,0 +1,450 @@
+namespace desk
+
+test "planning follow-ups include the saved baseline, while queued text keeps its mode" {
+    let w = fixture()
+    w.a.demo = false
+    w.a.thread_id = "one"
+    execute(mut w,"plan")
+    assert w.a.planning && w.a.outbox.is_empty()
+    edit(mut w)
+    w.draft.set_text("Preserve read order")
+    save(mut w)
+    close_doc(mut w)
+    w.prompt.set_text("Cover retries too")
+    submit(mut w)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("Preserve read order")
+    assert w.a.outbox[0].contains("\"mode\":\"plan\"")
+    w.prompt.set_text("Check performance")
+    press(mut w,terminal.KEY_TAB)
+    assert w.a.queued.len() == 1 && w.a.queued[0].kind == .Plan
+    execute(mut w,"code")
+    session.finish_turn(mut w.a)
+    sync(mut w)
+    assert !w.a.planning && w.a.queue_paused && w.a.outbox.len() == 1
+}
+
+test "tab never executes actions or confirms archive, arrows only adjust settings" {
+    let w = fixture()
+    w.a.demo = false
+    execute(mut w,"archive")
+    press(mut w,terminal.KEY_TAB)
+    assert w.menu == ARCHIVE_MENU && w.selected == 1 && w.a.outbox.is_empty()
+    press(mut w,terminal.KEY_TAB)
+    assert w.selected == 0
+    press(mut w,terminal.KEY_ESCAPE)
+    execute(mut w,"theme")
+    let theme = w.prefs.value(.Theme)
+    press(mut w,terminal.KEY_TAB)
+    assert w.menu == THEME_MENU && w.prefs.value(.Theme) == theme
+    press(mut w,terminal.KEY_ESCAPE)
+    execute(mut w,"settings")
+    paste(mut w,"Test notification")
+    press(mut w,terminal.KEY_LEFT)
+    press(mut w,terminal.KEY_RIGHT)
+    assert !w.asks(.Ring) && w.menu == SETTINGS_MENU
+    press(mut w,terminal.KEY_ENTER)
+    assert !w.asks(.Ring)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.asks(.Ring)
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu.is_empty()
+}
+
+test "editing can preview, undo, discard or save without losing the composer" {
+    let w = fixture()
+    w.prompt.set_text("Do this later")
+    let original = session.plan(w.a)
+    edit(mut w)
+    w.draft.set_text("# Check syntax\n- Use `git status`")
+    press(mut w,'p',terminal.MOD_CTRL)
+    let s = frame(mut w,80,24)
+    assert has(s,"Plan preview") && has(s,"Check syntax")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert !w.view.preview && w.a.focus == .Editing
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu == DISCARD_MENU
+    press(mut w,terminal.KEY_TAB)
+    assert w.a.focus == .Editing
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.focus == .Plan && session.plan(w.a) == original
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.prompt.text() == "Do this later"
+}
+
+test "Unicode plan comments track unique blocks across reflow and flag ambiguous moves" {
+    let w = fixture()
+    edit(mut w)
+    w.draft.set_text("## Notes\n\n- Keep café 界\n- Keep tests")
+    save(mut w)
+    let _ = frame(mut w,100,26)
+    w.view.cursor = 2
+    start_comment(mut w)
+    w.note.set_text("Verify")
+    save_note(mut w)
+    assert w.a.book.comments[0].quote.contains("Keep café")
+    let _ = frame(mut w,36,13)
+    assert review.matches(w.a.book.comments[0],w.view.doc,2)
+    edit(mut w)
+    w.draft.set_text("## Other\n\nSome extra context.\n\n- Keep café 界\n- Keep tests")
+    save(mut w)
+    assert !w.a.book.comments[0].outdated && w.a.book.comments[0].position > 10
+    edit(mut w)
+    w.draft.set_text("- Keep café 界\n- Keep café 界")
+    save(mut w)
+    assert w.a.book.comments[0].outdated && !w.a.book.comments[0].checked
+    feedback(mut w)
+    preview_feedback(mut w,false)
+    assert w.a.focus != .Confirm
+}
+test "diff line selection supports both sides, source changes and copying" {
+    let w = fixture()
+    w.prefs.set(.DiffLines,"Scroll")
+    execute(mut w,"diff","turn")
+    let s = frame(mut w,108,26)
+    let before = review.target(w.view.doc,2,true)
+    let after = review.target(w.view.doc,2,false)
+    assert before.position == 42 && after.position == 42
+    assert before.quote.starts_with("-") && after.quote.starts_with("+")
+    assert after.context.starts_with("@@") && after.path == "src/client.ts"
+    mouse(mut w,s,terminal.MOUSE_PRESS,0,10,4)
+    mouse(mut w,s,terminal.MOUSE_DRAG,0,43,4)
+    mouse(mut w,s,terminal.MOUSE_RELEASE,0,43,4)
+    copy(mut w)
+    assert w.copying().contains("open(url)") && !w.copying().contains("cursor")
+    w.a.book.comments.push(after.clone())
+    let at = w.view.entry
+    w.a.entries[at].text = w.a.entries[at].text.replace("url, cursor","url, new_cursor")
+    revalidate(mut w)
+    assert w.a.book.comments[0].outdated
+    let _ = frame(mut w,36,13)
+    assert !w.view.doc.split
+    press(mut w,terminal.KEY_RIGHT)
+    assert w.view.pan > 0
+    let narrow = frame(mut w,36,13)
+    assert has(narrow,"l Layout") && has(narrow,"g Files") && has(narrow,"p ‹") && has(narrow,"n ›")
+}
+
+test "feedback targets only checked comments and leaves prompt and images intact" {
+    let w = fixture()
+    w.a.demo = false
+    w.a.thread_id = "test"
+    w.a.attachments.push("/tmp/picture")
+    w.prompt.set_text("unsent")
+    execute(mut w,"diff","turn")
+    let _ = frame(mut w,108,26)
+    w.view.cursor = 2
+    start_comment(mut w)
+    w.note.set_text("Selected change")
+    save_note(mut w)
+    w.view.cursor = 3
+    start_comment(mut w)
+    w.note.set_text("Wait before sending")
+    save_note(mut w)
+    feedback(mut w)
+    annotation(mut w,"check")
+    set_extra(mut w,CODE,"More context")
+    preview_feedback(mut w,true)
+    assert w.preview_text.contains("Selected change") && !w.preview_text.contains("Wait before")
+    assert w.a.outbox.is_empty()
+    let _ = frame(mut w,108,26)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.sending && w.a.outbox.len() == 1
+    assert !w.a.outbox[0].contains("picture") && w.a.attachments.len() == 1 && w.prompt.text() == "unsent"
+    session.complete_turn(mut w.a,true)
+    session.finish_turn(mut w.a)
+    sync(mut w)
+    assert w.extras.is_empty() && session.comment_count(w.a) == 1 && !w.a.book.comments[1].resolved
+}
+test "writing settings independently filter spelling and grammar results" {
+    let w = fixture()
+    w.prompt.set_text("we was teh")
+    let report = session.Spelling { source:"Dictionary", issues: [
+        session.Typo { word:"we was", offset:0, grammar:true, message:"Subject", guesses:["we were"] },
+        session.Typo { word:"teh", offset:7, guesses:["the"] }
+    ] }
+    w.prefs.set(.Grammar,"Off")
+    schedule_spelling(mut w,1)
+    receive_spelling(mut w,w.spell.generation,report)
+    assert w.spell.issues.len() == 1 && w.spell.issues[0].word == "teh"
+    w.prefs.set(.Grammar,"On")
+    w.prefs.set(.Spelling,"Off")
+    schedule_spelling(mut w,2)
+    receive_spelling(mut w,w.spell.generation,report)
+    assert w.spell.issues.len() == 1 && w.spell.issues[0].grammar
+    w.prefs.set(.Grammar,"Off")
+    schedule_spelling(mut w,3)
+    assert w.spell.due == 0 && w.spell.issues.is_empty()
+}
+test "hidden status never reappears for hints, shortcuts or scrollback" {
+    let w = fixture()
+    w.prefs.set(.Status,"Hidden")
+    w.a.hint = "Retry"
+    w.a.following = false
+    let s = frame(mut w,108,26)
+    assert has(s,"Retry") && !has(s,"gpt-5.4")
+    press(mut w,'x',terminal.MOD_CTRL)
+    let next = frame(mut w,108,26)
+    assert !has(next,"Replay") && has(next,"? All") && has(next,"p Plan") && has(next,"d Diff")
+}
+
+test "review safety ignores modified or repeated reader actions" {
+    let w = fixture()
+    w.a.demo = false
+    w.a.thread_id = "one"
+    current_plan(mut w)
+    let _ = frame(mut w,80,24)
+    let reader: Vec<u32> = ['a','e','v','f','y']
+    for c in reader {
+        for mods in [terminal.MOD_CTRL,terminal.MOD_SUPER,terminal.MOD_ALT,terminal.MOD_SHIFT] {
+            press(mut w,c,mods)
+        }
+        key(mut w,tui.KeyEvent { code:c,kind:terminal.KEY_REPEAT })
+        assert w.a.focus == .Plan && !w.feedback.open && w.menu.is_empty() && w.a.outbox.is_empty()
+    }
+    press(mut w,'c')
+    w.note.set_text("Note")
+    press(mut w,terminal.KEY_ENTER)
+    press(mut w,'f')
+    let comments: Vec<u32> = ['e','d','r','f','p',' ']
+    for c in comments {
+        press(mut w,c,terminal.MOD_CTRL)
+        press(mut w,c,terminal.MOD_SUPER)
+        press(mut w,c,terminal.MOD_ALT)
+        key(mut w,tui.KeyEvent { code:c,kind:terminal.KEY_REPEAT })
+        assert w.feedback.open && w.feedback.writing.is_empty() && w.a.focus == .Plan && w.menu.is_empty()
+        assert w.a.book.comments[0].checked && !w.a.book.comments[0].resolved
+    }
+    press(mut w,'q')
+    press(mut w,'a')
+    // Its comment was never sent, so this asks first.
+    assert w.menu == NOTES_FIRST && w.a.outbox.is_empty()
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("Implement the following plan")
+}
+
+test "review safety discarding a preview restores the displayed implementation" {
+    let w = fixture()
+    w.a.demo = false
+    w.a.thread_id = "one"
+    current_plan(mut w)
+    let _ = frame(mut w,36,13)
+    press(mut w,'e')
+    assert w.draft.caret() == 0
+    paste(mut w,"discard me")
+    press(mut w,'p',terminal.MOD_CTRL)
+    let _ = frame(mut w,36,13)
+    assert w.view.doc.text.contains("discard me")
+    press(mut w,'c',terminal.MOD_CTRL)
+    assert w.menu == DISCARD_MENU
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_ENTER)
+    let _ = frame(mut w,36,13)
+    assert !w.view.preview && w.draft.is_empty() && w.view.doc.text == session.plan(w.a)
+    assert w.a.focus == .Plan && w.a.outbox.is_empty()
+    press(mut w,'a')
+    assert w.a.outbox.len() == 1 && w.a.pending_text == session.plan(w.a) && !w.a.outbox[0].contains("discard me")
+}
+
+test "review safety resize layout and pan preserve the exact diff side and line" {
+    let w = fixture()
+    w.prefs.set(.DiffLines,"Scroll")
+    execute(mut w,"diff","turn")
+    let _ = frame(mut w,82,24)
+    assert !w.view.doc.split
+    w.view.cursor = 3
+    let _ = frame(mut w,83,24)
+    assert !w.view.doc.split && w.view.cursor == 3
+    let _ = frame(mut w,108,24)
+    assert w.view.doc.split && w.view.cursor == 2 && !w.view.left
+    start_comment(mut w)
+    assert w.feedback.pending.position == 42 && w.feedback.pending.side == "new"
+    press(mut w,terminal.KEY_ESCAPE)
+    press(mut w,terminal.KEY_TAB)
+    let _ = frame(mut w,36,13)
+    assert w.view.cursor == 2 && w.view.left
+    press(mut w,terminal.KEY_RIGHT)
+    let screen = frame(mut w,36,13)
+    assert has(screen,"Old 42") && has(screen,"← → Pan 5")
+    start_comment(mut w)
+    assert w.feedback.pending.position == 42 && w.feedback.pending.side == "old"
+    press(mut w,terminal.KEY_ESCAPE)
+    let index = w.view.entry
+    w.a.entries[index].text = w.a.entries[index].text.replace("open(url)","open(other)")
+    let changed = frame(mut w,108,24)
+    assert has(changed,"Line changed")
+    start_comment(mut w)
+    assert w.feedback.writing.is_empty()
+    press(mut w,terminal.KEY_HOME)
+    start_comment(mut w)
+    assert w.feedback.writing.is_empty() && w.view.cursor == 0
+}
+
+test "review safety saved historical feedback references the chosen version only" {
+    let w = fixture()
+    current_plan(mut w)
+    let original = w.view.text.clone()
+    let at = w.view.entry
+    edit(mut w)
+    w.draft.set_text("Changed proposal")
+    save(mut w)
+    open_plan(mut w,at,true)
+    start_comment(mut w)
+    w.note.set_text("Original note")
+    save_note(mut w)
+    feedback(mut w)
+    assert !w.a.book.comments[0].outdated && w.a.book.comments[0].pinned
+    preview_feedback(mut w,false)
+    assert w.preview_text.contains(original) && !w.preview_text.contains("Changed proposal")
+    press(mut w,terminal.KEY_ESCAPE)
+    press(mut w,'q')
+    open_plan(mut w,at)
+    start_comment(mut w)
+    w.note.set_text("Updated note")
+    save_note(mut w)
+    feedback(mut w)
+    assert feedback_scope(w).mixed
+    preview_feedback(mut w,false)
+    assert w.a.focus != .Confirm
+    press(mut w,'s')
+    assert !w.a.book.comments[0].checked && w.a.book.comments[1].checked
+    preview_feedback(mut w,false)
+    assert w.preview_text.contains("Changed proposal") && !w.preview_text.contains("Original note")
+}
+
+test "review safety comparison and rename identities survive duplicate paths" {
+    let patch = "diff --git a/旧 file b/new file\nrename from 旧 file\nrename to new file\n--- a/旧 file\t\n+++ b/new file\t\n@@ -1 +1 @@\n-before\n+after\n"
+    let w = fixture()
+    open_diff(mut w,0,true)
+    w.load.diff = false
+    w.a.working_diff = "comparison Unstaged\n${patch}comparison Staged\n$patch"
+    let s = frame(mut w,108,26)
+    assert has(s,"Unstaged") && has(s,"Staged") && w.view.doc.files.len() == 2
+    let i = w.view.doc.hunks[0]+1
+    let j = w.view.doc.hunks[1]+1
+    let before = review.target(w.view.doc,i,true)
+    let after = review.target(w.view.doc,i,false)
+    assert before.path == "旧 file" && after.path == "new file" && after.comparison == "Unstaged"
+    assert review.matches(after,w.view.doc,i) && !review.matches(after,w.view.doc,j)
+    let staged = review.target(w.view.doc,j,false)
+    assert location(w.a,staged) == "Staged  new file:1 (new)"
+    w.a.book.comments.push(after.clone())
+    w.a.book.comments.push(staged.clone())
+    w.a.working_diff = "comparison Staged\n$patch"
+    revalidate(mut w)
+    assert w.a.book.comments[0].outdated && !w.a.book.comments[1].outdated
+}
+
+test "review safety empty comments have navigation and Escape clears reader selection first" {
+    let w = fixture()
+    feedback(mut w)
+    let empty = frame(mut w,36,13)
+    assert has(empty,"No comments yet") && has(empty,"Open plan") && has(empty,"Open diff")
+    assert !has(empty,"Delete") && !has(empty,"Resolve")
+    press(mut w,'p')
+    let screen = frame(mut w,36,13)
+    mouse(mut w,screen,terminal.MOUSE_PRESS,0,10,2)
+    mouse(mut w,screen,terminal.MOUSE_DRAG,0,4,2)
+    mouse(mut w,screen,terminal.MOUSE_RELEASE,0,4,2)
+    assert w.doc_select.selected
+    answer_copy(mut w,false)
+    assert w.doc_select.selected
+    press(mut w,terminal.KEY_ESCAPE)
+    assert !w.doc_select.selected && w.a.focus == .Plan
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.a.focus == .Chat
+}
+
+test "review safety reader selection supports word row keyboard and timed drag" {
+    let w = fixture()
+    w.prefs.set(.Select,"Off")
+    current_plan(mut w)
+    let s = frame(mut w,36,13)
+    for _ in 0..2 {
+        mouse(mut w,s,terminal.MOUSE_PRESS,0,6,2)
+        mouse(mut w,s,terminal.MOUSE_RELEASE,0,6,2)
+    }
+    assert w.doc_select.selected && w.copying().is_empty()
+    let (word,_) = selected(w,0,true)
+    assert word == "Resume"
+    mouse(mut w,s,terminal.MOUSE_PRESS,0,6,2)
+    mouse(mut w,s,terminal.MOUSE_RELEASE,0,6,2)
+    let (line,_) = selected(w,0,true)
+    assert line == paint.row_text(w.view.doc.rows[0])
+    press(mut w,terminal.KEY_DOWN,terminal.MOD_SHIFT)
+    assert w.doc_select.selected && w.doc_select.end_row == 1
+    press(mut w,terminal.KEY_ESCAPE)
+    assert !w.doc_select.selected && w.a.focus == .Plan
+    mouse(mut w,s,terminal.MOUSE_PRESS,0,5,2)
+    mouse(mut w,s,terminal.MOUSE_DRAG,0,5,12)
+    let top = w.view.top
+    assert top > 0 && w.gesture.due > 0
+    assert tick_editor(mut w,w.gesture.due)
+    assert w.view.top > top
+    mouse(mut w,s,terminal.MOUSE_RELEASE,0,5,12)
+    assert !w.gesture.down && w.gesture.due == 0 && w.copying().is_empty()
+}
+
+test "review safety edits track a middle or last source row through preview save and cancel" {
+    let w = fixture()
+    current_plan(mut w)
+    let _ = frame(mut w,36,13)
+    for i in [2u64,w.view.doc.rows.len()-1] {
+        w.view.cursor = i
+        let at = review.offset(w.view.doc,i)
+        assert at > 0
+        press(mut w,'e')
+        assert w.draft.caret() == at
+        toggle_preview(mut w)
+        let _ = frame(mut w,36,13)
+        assert w.view.cursor == i
+        toggle_preview(mut w)
+        cancel_edit(mut w)
+        let _ = frame(mut w,36,13)
+        assert w.view.cursor == i
+    }
+    press(mut w,'e')
+    press(mut w,terminal.KEY_END)
+    paste(mut w," now")
+    save(mut w)
+    let _ = frame(mut w,36,13)
+    assert w.view.cursor+1 == w.view.doc.rows.len()
+}
+
+test "review safety code and plan require separate previews even in a single read" {
+    let w = fixture()
+    let _ = frame(mut w,108,26)
+    current_plan(mut w)
+    press(mut w,'c')
+    w.note.set_text("Plan note")
+    save_note(mut w)
+    press(mut w,'q')
+    press(mut w,'x',terminal.MOD_CTRL)
+    press(mut w,'d')
+    press(mut w,'j')
+    press(mut w,'j')
+    press(mut w,'c')
+    assert w.feedback.pending.side == "new" && w.feedback.pending.position == 42
+    w.note.set_text("Code note")
+    save_note(mut w)
+    press(mut w,'f')
+    let s = frame(mut w,80,24)
+    assert has(s,"1 code  1 plan") && has(s,"Keep only this group")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.focus != .Confirm && w.a.outbox.is_empty()
+    press(mut w,'s')
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.focus == .Confirm && w.confirming == "Fix"
+    assert w.preview_text.contains("Code note") && !w.preview_text.contains("Plan note")
+}
+
+test "review safety legacy comments retain fields and a wide glyph never copies partially" {
+    let json = "{\"key\":\"plan/k\",\"body\":\"Review\",\"side\":\"plan\",\"version\":1,\"position\":0,\"quote\":\"Hi\",\"path\":\"\",\"context\":\"\",\"checked\":true,\"resolved\":false,\"outdated\":false}"
+    let c = std.json.decode<session.Comment>(json) ?? session.Comment {}
+    assert c.body == "Review" && c.revision == 0 && !c.pinned && c.comparison.is_empty()
+    let rows: Vec<paint.Row> = [paint.line("a東京")]
+    let (first,_) = range_text(rows,0,0,0,1,1)
+    let (second,_) = range_text(rows,0,0,0,2,2)
+    assert first == "東" && second == first
+}

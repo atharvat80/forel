@@ -1,0 +1,278 @@
+namespace engine
+
+// Every way to open a thread in a folder that is not in use yet goes through
+// here: the first one, a saved session or a branch of it, and another folder.
+//
+// Codex saves a folder as trusted by itself when a client starts a thread there
+// with write access. From then on the folder's own settings and hooks run.
+// That is for the user to decide, so ask before such a request is sent.
+
+pub fn enter(mut a: session.App,move gate: session.Gate) {
+    if a.busy || !a.steering.is_empty() || !a.queued.is_empty() { a.hint = "Finish the current turn and queue first"; return }
+    if !a.ready || a.demo { a.hint = "Requires a live Codex connection"; return }
+    a.start_method = gate.method.clone()
+    a.ready = false
+    gate.stage = .Find
+    a.gate = move gate
+}
+
+// The first conversation, in the folder Forel was started in. The host looks
+// that up while Codex starts, so a trusted folder costs next to no time.
+pub fn enter_first(mut a: session.App,browsing: bool) {
+    if a.began.is_empty() { return }
+    a.gate = session.Gate { stage:.Find,method:a.start_method.clone(),params:a.start_params.clone(),cwd:a.began.clone(),bare:true,opens:true,quiet:browsing,early:true }
+}
+// Codex can answer now.
+priv fn gate_ready(mut a: session.App) {
+    a.gate.early = false
+    if a.gate.stage != .Check { return }
+    let keys = a.gate.keys.clone()
+    let path = if keys.is_empty() { "" } else { a.gate.cwd.clone() }
+    folder_found(mut a,path,keys,true)
+}
+// A saved session, a branch of it, or a new thread instead. `params` is the whole request.
+priv fn open_in(mut a: session.App,method: str,params: str,cwd: str) {
+    if cwd.is_empty() { not_opened(mut a,NO_FOLDER); return }
+    a.gate = session.Gate { stage:.Find,method:method.clone(),params:params.clone(),cwd:cwd.clone(),bare:true,opens:true }
+}
+
+// The host has looked the folder up. The path is empty if there is none, and
+// `launched` says that Forel was started there, whatever name it had then.
+pub fn folder_found(mut a: session.App,path: str,keys: Vec<str>,launched: bool = false) {
+    if a.gate.early {
+        a.gate.keys = keys.clone()
+        if !path.is_empty() { a.gate.cwd = path.clone() }
+        a.gate.stage = .Check
+        return
+    }
+    if path.is_empty() { gate_closed(mut a,"There is no folder ${a.gate.cwd}, or it cannot be opened"); return }
+    a.gate.began = launched
+    if launched && a.gate.home && !a.launched.is_empty() { gate_open(mut a); return }
+    a.gate.cwd = path.clone()
+    a.gate.keys = keys.clone()
+    a.gate.stage = .Check
+    if a.gate.from.is_empty() { read_trust(mut a) }
+    else { ask(mut a,"thread/backgroundTerminals/list","{\"threadId\":${std.json.encode(a.gate.from)},\"limit\":1}","gate") }
+}
+// It does not exist. Then it has no settings to trust either, and a session
+// that worked there can still be read.
+pub fn folder_gone(mut a: session.App) {
+    if a.gate.bare && !a.gate.early { gate_open(mut a) } else { folder_found(mut a,"",[]) }
+}
+priv fn read_trust(mut a: session.App) {
+    let cwd = std.json.encode(a.gate.cwd)
+    ask(mut a,"config/read","{\"includeLayers\":false,\"cwd\":$cwd}","gate")
+}
+
+priv fn gate_reply(mut a: session.App,method: str,result: std.json.Value,err: std.json.Value) {
+    if a.gate.stage != .Check { return }
+    let why = field(err,"message")
+    if method == "thread/backgroundTerminals/list" {
+        let data = result.get("data") ?? .Null
+        if !err.is_null() || !data.is_array() { gate_closed(mut a,"Could not check for background terminals") }
+        else if data.len() > 0 { gate_closed(mut a,"A background terminal is still running. Use /stop first") }
+        else { read_trust(mut a) }
+        return
+    }
+    if method == "config/value/write" {
+        if err.is_null() { gate_open(mut a) } else { gate_closed(mut a,if why.is_empty() { "Codex did not save the decision" } else { why.clone() }) }
+        return
+    }
+    let config = result.get("config") ?? .Null
+    if !err.is_null() || config.is_null() {
+        gate_closed(mut a,if why.is_empty() { "Codex did not read the settings of this folder" } else { why.clone() })
+        return
+    }
+    let projects = config.get("projects") ?? .Null
+    let level = ""
+    // The folder itself comes last, and what is said of it counts most.
+    for key in a.gate.keys {
+        let one = field(projects.get(key) ?? .Null,"trust_level")
+        if !one.is_empty() { level = move one }
+    }
+    if level.is_empty() && a.gate.quiet { gate_closed(mut a,""); return }
+    a.gate.restricted = level == "untrusted" && a.gate.opens && !a.gate.quiet
+    if level.is_empty() || a.gate.restricted { a.gate.stage = .Ask } else { gate_open(mut a) }
+}
+
+pub fn trust_folder(mut a: session.App,yes: bool) {
+    if a.gate.stage != .Ask { return }
+    if !yes { gate_closed(mut a,if a.gate.opens || a.vacant { "The folder was not opened" } else { "Codex stays in the folder it was in" }); return }
+    if a.gate.restricted { gate_open(mut a); return }
+    a.gate.stage = .Check
+    ask(mut a,"config/value/write","{\"keyPath\":${std.json.encode("projects.${std.json.encode(a.gate.keys[0])}.trust_level")},\"value\":\"trusted\",\"mergeStrategy\":\"replace\"}","gate")
+}
+
+priv fn gate_open(mut a: session.App) {
+    let gate = std.mem.replace(mut a.gate,session.Gate {})
+    if gate.began && a.launched.is_empty() { a.launched = a.began.clone() }
+    if gate.bare || gate.home && gate.began { a.placed = false; ask(mut a,gate.method,gate.params,"thread"); return }
+    let cwd = "\"cwd\":${std.json.encode(gate.cwd)}"
+    a.moved_from = gate.from.clone()
+    a.moved_to = gate.cwd.clone()
+    a.placed = true
+    ask(mut a,gate.method,if gate.params == "{}" { "{$cwd}" } else { "{$cwd,${gate.params[1..]}" },"thread")
+}
+priv fn gate_closed(mut a: session.App,why: str) {
+    let gate = std.mem.replace(mut a.gate,session.Gate {})
+    let first = a.client == 0 && a.thread_id.is_empty() && !a.vacant
+    if first {
+        // Nothing is open yet, and any folder can still be chosen.
+        a.vacant = true
+        a.start_method = "thread/start"
+        a.seek = session.Seek {}
+        a.project = a.began.clone()
+    }
+    if gate.quiet && why.is_empty() { a.ready = true; return }
+    if first || a.thread_id.is_empty() && !a.vacant || gate.began || !a.began.is_empty() && gate.cwd == a.began { not_opened(mut a,why); return }
+    // The thread on screen was just archived. Start over where Forel began.
+    a.ready = true
+    if a.launched.is_empty() && !a.began.is_empty() { let began = a.began.clone(); enter(mut a,session.Gate { method:"thread/start",params:gate.params,cwd:move began,home:true }) }
+    else { switch_thread(mut a,"thread/start",gate.params) }
+    a.hint = why.clone()
+}
+
+// What a copy of this conversation goes on with. Codex takes its own settings
+// for whatever is left out, and then the history could go to another provider.
+// `thread_params` adds the model and speed that were chosen here.
+pub fn copy_of(from: session.App) -> str {
+    let parts: Vec<str> = ["\"threadId\":${std.json.encode(from.thread_id)}"]
+    if !from.provider.is_empty() { parts.push("\"modelProvider\":${std.json.encode(from.provider)}") }
+    if from.picks.model.is_empty() && !from.model.is_empty() { parts.push("\"model\":${std.json.encode(from.model)}") }
+    if from.picks.tier.is_empty() && !from.tier.is_empty() { parts.push("\"serviceTier\":${std.json.encode(from.tier)}") }
+    let effort = if from.effort.is_empty() && model_info(from) is .Some(m) { m.normal.clone() } else { from.effort.clone() }
+    if !effort.is_empty() { parts.push("\"config\":{\"model_reasoning_effort\":${std.json.encode(effort)}}") }
+    std.text.join(parts,",")
+}
+
+// Continues the conversation of `from` in another folder.
+pub fn move_to(mut a: session.App,from: session.App,cwd: str,blank: bool) {
+    let reviewer = from.reviewers.selected.clone()
+    a.picks = from.picks.clone()
+    a.reviewers.selected = reviewer.clone()
+    if blank {
+        let base = if from.picks.model.is_empty() || from.provider.is_empty() { "" } else { "\"modelProvider\":${std.json.encode(from.provider)}" }
+        let params = thread_params(a.picks,reviewer,base)
+        enter(mut a,session.Gate { method:"thread/start",params,cwd:cwd.clone(),from:from.thread_id.clone() })
+        return
+    }
+    // The copy keeps the access and approvals of the original. Its goal comes
+    // along, and goes on with the next message instead of by itself.
+    let params = thread_params(a.picks,"","${copy_of(from)},\"deferGoalContinuation\":true")
+    enter(mut a,session.Gate { method:"thread/fork",params,cwd:cwd.clone(),from:from.thread_id.clone() })
+}
+
+// Codex answers with what it did, which need not be what was asked for. A copy
+// has the access of the original, and a new thread the choices made so far.
+// Empty when the original can be let go.
+pub fn move_issue(a: session.App,from: session.App) -> str {
+    let forked = a.start_method == "thread/fork"
+    if a.thread_id == from.thread_id { return "Codex answered with the same conversation" }
+    if trimmed(a.project) != trimmed(a.moved_to) { return "Codex works in ${if a.project.is_empty() { "an unknown folder" } else { a.project.clone() }} instead" }
+    let roots = std.json.Value.parse(a.guard.roots) ?? .Null
+    let had = std.json.Value.parse(from.guard.roots) ?? .Null
+    if forked && had.len() > 0 && roots.len() == 0 { return "Codex did not say which folders it works in" }
+    if roots.len() > 0 {
+        let issue = roots_issue(a.moved_to,from.project,roots,had,forked)
+        if !issue.is_empty() { return issue }
+    }
+    terms_issue(a,from,a.moved_to)
+}
+// A copy may keep the folders its original had, except the one it moved from.
+priv fn roots_issue(folder: str,old: str,roots: std.json.Value,had: std.json.Value,forked: bool) -> str {
+    let here = false
+    for i in 0..roots.len() {
+        let entry = roots.at(i) ?? .Null
+        let root = entry.as_str() ?? ""
+        if root == folder { here = true; continue }
+        if !forked { continue }
+        let kept = root != old && (for j in 0..had.len() { if (had.at(j) ?? .Null) == entry { break true } } else { false })
+        if !kept { return "Codex would also work in $root" }
+    }
+    if here { "" } else { "Codex would not work in the new folder" }
+}
+// The same for a branch, which stays in the folder of its original.
+pub fn branch_issue(a: session.App,from: session.App) -> str {
+    if a.thread_id == from.thread_id { return "Codex answered with the same conversation" }
+    if !from.project.is_empty() && trimmed(a.project) != trimmed(from.project) { return "Codex works in ${if a.project.is_empty() { "an unknown folder" } else { a.project.clone() }} instead" }
+    let had = paths_in(std.json.Value.parse(from.guard.roots) ?? .Null)
+    let now = paths_in(std.json.Value.parse(a.guard.roots) ?? .Null)
+    let same = had.len() == now.len() && (for path in now { if !had.contains(path) { break false } } else { true })
+    if !same { return "Codex would work in other folders" }
+    terms_issue(a,from,from.project)
+}
+priv fn terms_issue(a: session.App,from: session.App,folder: str) -> str {
+    let forked = a.start_method == "thread/fork"
+    let preset = !forked && !from.reviewers.selected.is_empty()
+    let had = session.access_profile(from.guard)
+    let access = if !from.picks.permission.is_empty() { from.picks.permission.clone() } else if preset { ":workspace" } else if forked { had.clone() } else { "" }
+    let now = session.access_profile(a.guard)
+    if !access.is_empty() && now != access { return "Codex could change: ${if now.is_empty() { "Unknown" } else { session.access_name(now) }}" }
+    // Other access that was chosen here says nothing about the one before.
+    if forked && access == had {
+        let more = more_access(a.guard,from.guard,folder,from.project)
+        if !more.is_empty() { return more }
+    }
+    let policy = if !from.picks.policy.is_empty() { std.json.encode(from.picks.policy) } else if preset { "\"on-request\"" } else if forked { from.guard.policy.clone() } else { "" }
+    if !policy.is_empty() && a.guard.policy != policy { return "Codex would ask for approval differently" }
+    let reviewer = if forked { from.guard.reviewer.clone() } else { from.reviewers.selected.clone() }
+    if !reviewer.is_empty() && a.guard.reviewer != reviewer { return "Approvals would go to another reviewer" }
+    ""
+}
+// A profile keeps its name while what it stands for grows. Says what was added.
+priv fn more_access(now: session.Guard,had: session.Guard,folder: str,old: str) -> str {
+    if online(now) && !online(had) { return "Codex could use the network there" }
+    let after = std.json.Value.parse(now.sandbox) ?? .Null
+    let before = std.json.Value.parse(had.sandbox) ?? .Null
+    let (kind,was) = (field(after,"type"),field(before,"type"))
+    if was.is_empty() { return "" }
+    if kind.is_empty() { return "Codex did not say what it could change" }
+    if was != "readOnly" && was != "workspaceWrite" || kind == "readOnly" { return "" }
+    if kind != was { return "Codex could change more than before" }
+    let mine = paths_in(before.get("writableRoots") ?? .Null)
+    let theirs = paths_in(after.get("writableRoots") ?? .Null)
+    for path in theirs { if path != trimmed(folder) && !mine.contains(path) { return "Codex could also change $path" } }
+    for key in ["excludeSlashTmp","excludeTmpdirEnvVar"] { if flag(before,key) && !flag(after,key) { return "Codex could also change temporary files" } }
+    // Codex protects .git and its own settings only at the top of what it may
+    // change. Inside a wider folder they are files like any other.
+    mine.push(trimmed(old))
+    for path in paths_in(std.json.Value.parse(had.roots) ?? .Null) { mine.push(path.clone()) }
+    for path in paths_in(std.json.Value.parse(now.roots) ?? .Null) { theirs.push(path.clone()) }
+    let top = if folder == "/" { "/" } else { "${trimmed(folder)}/" }
+    for path in mine { if path != folder && path.starts_with(top) && !theirs.contains(path) { return "Codex could change protected files such as .git in $path" } }
+    ""
+}
+priv fn flag(value: std.json.Value,key: str) -> bool { let v = value.get(key) ?? .Null; v.as_bool() ?? false }
+priv fn paths_in(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() { let entry = list.at(i) ?? .Null; if entry.as_str() is .Some(path) { out.push(trimmed(path)) } }
+    out
+}
+priv fn trimmed(path: str) -> str { if path.len() > 1 && path.ends_with("/") { path[..path.len()-1].clone() } else { path.clone() } }
+priv fn online(guard: session.Guard) -> bool {
+    let sandbox = std.json.Value.parse(guard.sandbox) ?? .Null
+    let network = sandbox.get("networkAccess") ?? .Null
+    (network.as_bool() ?? false) || network.as_str() is .Some("enabled")
+}
+// The original stays. A copy of it that nobody will use goes to the archive.
+pub fn not_moved(mut a: session.App,copy: session.App) {
+    if copy.thread_id == a.thread_id { return }
+    let id = std.json.encode(copy.thread_id)
+    ask(mut a,"thread/unsubscribe","{\"threadId\":$id}","moved")
+    if copy.start_method == "thread/fork" { ask(mut a,"thread/archive","{\"threadId\":$id}","moved") }
+}
+
+priv fn reach(profile: str) -> u64 { match profile { ":read-only" => 0, ":workspace" => 1, _ => 2 } }
+// The conversation is in its new folder. Let go of the thread it came from.
+pub fn moved(mut a: session.App,from: session.App) {
+    ask(mut a,"thread/unsubscribe","{\"threadId\":${std.json.encode(from.thread_id)}}","moved")
+    let now = session.access_profile(a.guard)
+    let before = session.access_profile(from.guard)
+    let parts: Vec<str> = []
+    for part in a.project.split("/") { if !part.is_empty() { parts.push(part.clone()) } }
+    a.hint = "Working in ${if parts.is_empty() { "/" } else { parts[parts.len()-1].clone() }} now"
+    // A new thread takes the usual access of its folder. More than before is for the user to choose.
+    if !a.picks.permission.is_empty() || before.is_empty() || now.is_empty() || reach(now) <= reach(before) { return }
+    pick_permission(mut a,before)
+    a.hint.push(". Can still change: ${session.access_name(before)}")
+}

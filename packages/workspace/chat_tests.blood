@@ -1,0 +1,315 @@
+namespace desk
+
+test "approval shortcut updates only this task and one click decides only the visible request" {
+    let w = connected_dialog()
+    w.a.busy = true
+    w.a.turn_id = "u"
+    w.a.guard = session.Guard { reviewer:"user", profile:"limited", policy:"\"untrusted\"" }
+    w.a.permission = "custom"
+    w.a.policy = "on-request"
+    for id in ["4","5"] {
+        engine.receive(mut w.a,"{\"id\":$id,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"command\":\"echo $id\"}}")
+    }
+    sync(mut w)
+    press(mut w,'m')
+    assert has(frame(mut w,36,13),"This task only")
+    let before = frame(mut w,100,30)
+    assert has(before,"This task only")
+    press(mut w,'v')
+    engine.receive(mut w.a,"{\"id\":3,\"result\":{\"data\":[{\"name\":\"guardian_approval\",\"enabled\":true}]}}")
+    engine.receive(mut w.a,"{\"id\":4,\"result\":{\"requirements\":{\"allowedApprovalPolicies\":[\"untrusted\"]}}}")
+    sync(mut w)
+    let menu = frame(mut w,100,30)
+    assert w.menu == engine.TASK_APPROVALS && has(menu,"Ask for approval") && has(menu,"Pending requests stay open")
+    assert !has(menu,":workspace") && !has(menu,"next turn")
+    press(mut w,terminal.KEY_UP)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.len() == 3
+    assert w.a.outbox[2] == "{\"id\":5,\"method\":\"turn/settings/update\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"approvalsReviewer\":\"auto_review\"}}"
+    assert w.a.reviewers.turn_reviewer.is_empty() && w.a.reviewers.updating
+    engine.receive(mut w.a,"{\"id\":5,\"result\":{\"status\":\"applied\"}}")
+    assert w.a.reviewers.turn_reviewer == "auto_review" && w.a.requests.len() == 2
+    assert w.a.guard.reviewer == "user" && w.a.guard.profile == "limited" && w.a.guard.policy == "\"untrusted\""
+    assert w.a.permission == "custom" && w.a.policy == "on-request" && w.a.reviewers.selected.is_empty()
+    let after = frame(mut w,100,30)
+    assert has(after,"Codex reviews new steps")
+    for hit in after.hits {
+        if hit.action == .Allow { click(mut w,hit,hit.x); click(mut w,hit,hit.x) }
+    }
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.requests.len() == 1 && w.a.outbox.len() == 4
+    assert w.a.outbox[3] == "{\"id\":4,\"result\":{\"decision\":\"accept\"}}"
+    sync(mut w)
+    press(mut w,'v')
+    engine.receive(mut w.a,"{\"id\":6,\"result\":{\"data\":[{\"name\":\"guardian_approval\",\"enabled\":true}]}}")
+    engine.receive(mut w.a,"{\"id\":7,\"result\":{\"requirements\":null}}")
+    sync(mut w)
+    assert has(frame(mut w,100,30),"Approve for me ✓")
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox[6].contains("turn/settings/update") && w.a.outbox[6].contains("\"approvalsReviewer\":\"user\"")
+    engine.receive(mut w.a,"{\"id\":8,\"result\":{\"status\":\"applied\"}}")
+    assert w.a.reviewers.turn_reviewer == "user" && w.a.requests.len() == 1
+    session.finish_turn(mut w.a)
+    assert w.a.reviewers.turn_reviewer.is_empty()
+}
+
+test "task reviewer replies follow the originating thread and expire with the task" {
+    let w = connected_dialog()
+    let d = Sides {}
+    w.a.busy = true
+    w.a.turn_id = "u"
+    w.a.requests.push(session.Pending { id:"42", title:"Run command?",details:"echo hello",approval_turn:"u" })
+    w.a.reviewers.request = "42"
+    engine.set_reviewer(mut w.a,"auto_review",true)
+    w.navigation = "new"
+    change_thread(mut w,mut d)
+    assert w.a.outbox[0].contains("thread/start") && !w.a.outbox[0].contains("approvalsReviewer")
+    route(mut w,mut d,"{\"id\":3,\"result\":{\"status\":\"applied\"}}")
+    assert d.mains[0].a.reviewers.turn_reviewer == "auto_review" && w.a.reviewers.turn_reviewer.is_empty()
+    switch_open(mut w,mut d,0)
+    engine.set_reviewer(mut w.a,"user",true)
+    session.finish_turn(mut w.a)
+    assert !w.a.reviewers.updating && w.a.rpc.is_empty()
+    engine.begin_turn(mut w.a,"another task",.Code)
+    engine.receive(mut w.a,"{\"id\":4,\"result\":{\"status\":\"applied\"}}")
+    assert w.a.reviewers.turn_reviewer.is_empty() && !w.a.outbox[2].contains("approvalsReviewer")
+}
+
+test "failed live reviewer changes leave the pending request and defaults intact" {
+    let a = session.App { thread_id:"t",turn_id:"u",ready:true,busy:true }
+    a.requests.push(session.Pending { id:"42",title:"Run command?",details:"echo hello",approval_turn:"u" })
+    a.reviewers.request = "42"
+    a.guard.reviewer = "user"
+    a.reviewers.selected = "user"
+    engine.set_reviewer(mut a,"auto_review",true)
+    engine.receive(mut a,"{\"id\":3,\"result\":{\"status\":\"targetUnavailable\"}}")
+    assert !a.reviewers.updating && a.hint.contains("no longer active")
+    engine.set_reviewer(mut a,"auto_review",true)
+    engine.receive(mut a,"{\"id\":4,\"error\":{\"message\":\"Restricted\"}}")
+    assert a.hint == "Restricted"
+    engine.set_reviewer(mut a,"auto_review",true)
+    engine.receive(mut a,"{\"id\":5,\"result\":{}}")
+    assert a.hint.contains("unconfirmed") && a.reviewers.turn_reviewer.is_empty()
+    assert a.guard.reviewer == "user" && a.reviewers.selected == "user" && a.requests.len() == 1
+    a.reviewers.request = "stale"
+    engine.set_reviewer(mut a,"auto_review",true)
+    assert a.outbox.len() == 3
+    for rpc in a.outbox { assert rpc.contains("turn/settings/update") }
+}
+
+test "approval policy and permission profile menus still save thread presets" {
+    for menu in [engine.PERMISSIONS] {
+        let w = connected_dialog()
+        remote(mut w,"reviewers","",menu)
+        engine.receive(mut w.a,"{\"id\":3,\"result\":{\"data\":[{\"name\":\"guardian_approval\",\"enabled\":true}]}}")
+        engine.receive(mut w.a,"{\"id\":4,\"result\":{\"requirements\":null}}")
+        engine.receive(mut w.a,"{\"id\":5,\"result\":{\"data\":[{\"id\":\":workspace\",\"allowed\":true}]}}")
+        sync(mut w)
+        press(mut w,terminal.KEY_ENTER)
+        assert w.a.outbox.len() == 4 && w.a.outbox[3].contains("thread/settings/update")
+        engine.receive(mut w.a,"{\"id\":6,\"result\":{}}")
+        assert w.a.guard.reviewer == "auto_review" && w.a.reviewers.selected == "auto_review"
+        assert w.a.guard.profile == ":workspace" && w.a.guard.policy == "\"on-request\""
+    }
+}
+
+test "managed restrictions disable automatic review even with the feature on" {
+    let a = session.App { thread_id:"t",ready:true }
+    engine.reviewer_menu(mut a,engine.PERMISSIONS)
+    engine.receive(mut a,"{\"id\":3,\"result\":{\"data\":[{\"name\":\"guardian_approval\",\"enabled\":true}]}}")
+    engine.receive(mut a,"{\"id\":4,\"result\":{\"requirements\":{\"allowedApprovalsReviewers\":[\"user\"]}}}")
+    engine.receive(mut a,"{\"id\":5,\"result\":{\"data\":[{\"id\":\":workspace\",\"allowed\":true}]}}")
+    engine.set_reviewer(mut a,"auto_review")
+    assert a.hint.contains("Restricted") && a.outbox.len() == 3
+    engine.set_reviewer(mut a,"user")
+    assert a.outbox.len() == 4
+    engine.receive(mut a,"{\"id\":6,\"error\":{\"message\":\"denied\"}}")
+    assert a.guard.reviewer.is_empty() && a.hint == "denied"
+}
+
+test "this task only honors reviewer restrictions without needing a workspace preset" {
+    let w = connected_dialog()
+    w.a.busy = true
+    w.a.turn_id = "u"
+    w.a.model = "managed"
+    engine.receive(mut w.a,"{\"id\":7,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"command\":\"echo test\"}}")
+    sync(mut w)
+    press(mut w,'v')
+    engine.receive(mut w.a,"{\"id\":3,\"result\":{\"data\":[{\"name\":\"guardian_approval\",\"enabled\":false}]}}")
+    engine.receive(mut w.a,"{\"id\":4,\"result\":{\"requirements\":null}}")
+    sync(mut w)
+    press(mut w,terminal.KEY_UP)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.hint.contains("unavailable") && w.a.outbox.len() == 2
+    press(mut w,'v')
+    engine.receive(mut w.a,"{\"id\":5,\"result\":{\"data\":[{\"name\":\"guardian_approval\",\"enabled\":true}]}}")
+    engine.receive(mut w.a,"{\"id\":6,\"result\":{\"requirements\":{\"autoReview\":{\"requiredOnModels\":[\"managed\"]}}}}")
+    sync(mut w)
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.hint.contains("Restricted") && w.a.outbox.len() == 4 && w.a.requests.len() == 1
+}
+
+test "late steering rejection saves input with images and leaves another draft alone" {
+    let w = create(prefs.defaults(),false)
+    w.a.ready = true
+    w.a.busy = true
+    w.a.thread_id = "t"
+    w.a.turn_id = "u"
+    w.prompt.set_text("next")
+    w.a.attachments.push("one.png")
+    press(mut w,terminal.KEY_TAB)
+    assert w.a.attachments.is_empty() && w.a.outbox.is_empty()
+    w.prompt.set_text("draft")
+    w.a.attachments.push("two.png")
+    let s = frame(mut w,100,24)
+    for hit in s.hits { if hit.action == .QueueSend { click(mut w,hit,hit.x) } }
+    assert w.a.queued.is_empty() && w.a.steering.len() == 1
+    assert w.a.outbox[0].contains("one.png") && !w.a.outbox[0].contains("two.png")
+    session.finish_turn(mut w.a)
+    engine.receive(mut w.a,"{\"id\":3,\"error\":{\"message\":\"turn closed\"}}")
+    sync(mut w)
+    assert w.a.queue_paused && w.a.queued.len() == 1 && w.a.outbox.len() == 1
+    assert w.prompt.text() == "draft" && w.a.attachments[0] == "two.png"
+    w.prompt.clear()
+    w.a.attachments.clear()
+    queue_action(mut w,0,.QueueEdit)
+    assert w.prompt.text() == "next" && w.a.attachments[0] == "one.png"
+}
+
+test "a running review leaves Enter recoverable and Tab completes before it queues" {
+    let w = fixture()
+    w.a.demo = false
+    w.a.busy = true
+    w.a.reviewing = true
+    w.a.kind = .Review
+    press(mut w,'/')
+    press(mut w,'s')
+    press(mut w,'e')
+    press(mut w,terminal.KEY_TAB)
+    assert w.prompt.text() == "/settings " && w.a.queued.is_empty()
+    w.prompt.set_text("for later")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.prompt.text() == "for later" && w.a.outbox.is_empty() && w.a.queued.is_empty()
+    press(mut w,terminal.KEY_TAB)
+    assert w.a.queued.len() == 1
+    queue_action(mut w,0,.QueueRemove)
+    assert w.a.queued.is_empty() && w.a.outbox.is_empty()
+}
+
+test "agent messages split tools even when the earlier call finishes later" {
+    let w = create(prefs.defaults(),false)
+    w.a.entries.push(session.Entry { role:.Tool,title:"before",running:true })
+    w.a.entries.push(session.Entry { role:.Assistant,text:"Progress report" })
+    w.a.entries.push(session.Entry { role:.Tool,title:"after",status:.Completed })
+    {
+        w.a.activity = .Compact
+        fold_all(mut w,false)
+        let closed = frame(mut w,86,24)
+        assert has(closed,"1 running") && !has(closed,"before")
+        fold_summary(mut w,0)
+        let opened = frame(mut w,80,26)
+        assert has(opened,"before") && !has(opened,"after")
+    }
+    w.a.entries[0].running = false
+    w.a.entries[0].status = .Failed
+    w.a.version += 1
+    let final = frame(mut w,100,22)
+    assert has(final,"before") && has(final,"1 failed") && !has(final,"after")
+}
+
+test "streaming and completed previews lead to a single full revision submission" {
+    let w = create(prefs.defaults(),false)
+    w.a.ready = true
+    w.a.thread_id = "t"
+    w.a.turn_id = "u"
+    w.a.busy = true
+    let text = paint.repeat("- one step\n",14)
+    text.push("- hidden conclusion")
+    session.update_proposal(mut w.a,"p",text,false)
+    let draft = frame(mut w,100,40)
+    assert !has(draft,"hidden conclusion") && has(draft,"Drafting…")
+    session.update_proposal(mut w.a,"p",text,true)
+    w.a.version += 1
+    session.finish_turn(mut w.a)
+    let preview = frame(mut w,100,40)
+    assert !has(preview,"hidden conclusion") && has(preview,"Read full plan") && !has(preview,"Implement")
+    for hit in preview.hits { if hit.action == .OpenPlan { click(mut w,hit,hit.x); break } }
+    assert w.view.text == text
+    press(mut w,'a')
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("hidden conclusion")
+    assert w.a.focus == .Chat && !w.a.entries[0].submitted
+}
+
+test "a preset chosen during a task switches the task, its agents and those it starts later" {
+    let w = connected_dialog()
+    w.a.busy = true
+    w.a.turn_id = "u"
+    w.a.guard.reviewer = "user"
+    for id in ["old","done"] { w.a.info.agents.push(session.Agent { id:id.clone(),parent:"t",name:id.clone(),turn:"$id-turn",live:id == "old" }) }
+    engine.set_reviewer(mut w.a,"auto_review")
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("thread/settings/update")
+    engine.receive(mut w.a,"{\"id\":3,\"result\":{}}")
+    assert w.a.outbox.len() == 2 && w.a.reviewers.updating
+    assert w.a.outbox[1].contains("turn/settings/update") && w.a.outbox[1].contains("\"threadId\":\"t\",\"turnId\":\"u\",\"approvalsReviewer\":\"auto_review\"")
+    engine.receive(mut w.a,"{\"id\":4,\"result\":{\"status\":\"applied\"}}")
+    assert !w.a.reviewers.updating && w.a.reviewers.turn_reviewer == "auto_review" && w.a.hint == engine.REVIEW_ON
+    // Only the agent that is still running has a turn to change.
+    assert w.a.outbox.len() == 3 && w.a.outbox[2].contains("\"threadId\":\"old\",\"turnId\":\"old-turn\"")
+    engine.receive(mut w.a,"{\"id\":5,\"error\":{\"message\":\"not allowed\"}}")
+    assert w.a.hint == "1 running agent can’t switch and will still ask you" && w.a.info.agents[0].refused == "auto_review"
+    // An agent begins with the task's first reviewer, whenever it starts.
+    engine.receive(mut w.a,"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"done\",\"turn\":{\"id\":\"again\",\"status\":\"inProgress\"}}}")
+    assert w.a.outbox.len() == 4 && w.a.outbox[3].contains("\"threadId\":\"done\",\"turnId\":\"again\",\"approvalsReviewer\":\"auto_review\"")
+    engine.receive(mut w.a,"{\"id\":6,\"result\":{\"status\":\"applied\"}}")
+    assert w.a.info.agents[1].reviewer == "auto_review"
+    // Nothing is ever approved here, whoever Codex lets review.
+    for id in ["old","done"] {
+        let turn = if id == "old" { "old-turn" } else { "again" }
+        engine.receive(mut w.a,"{\"id\":\"ask-$id\",\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"$id\",\"turnId\":\"$turn\",\"command\":\"echo $id\"}}")
+    }
+    assert w.a.requests.len() == 2 && w.a.outbox.len() == 4
+    w.a.hint = ""
+    sync(mut w)
+    assert has(frame(mut w,110,34),"Codex can’t switch this agent, so it still asks you")
+    engine.set_reviewer(mut w.a,"user")
+    engine.receive(mut w.a,"{\"id\":7,\"result\":{}}")
+    engine.receive(mut w.a,"{\"id\":8,\"result\":{\"status\":\"applied\"}}")
+    assert w.a.reviewers.turn_reviewer == "user" && w.a.outbox.len() == 8
+}
+
+test "a preset chosen before Codex names the turn waits for it, and an idle one sends nothing more" {
+    let a = session.App { thread_id:"t",ready:true,busy:true }
+    engine.set_reviewer(mut a,"auto_review")
+    engine.receive(mut a,"{\"id\":3,\"result\":{}}")
+    assert a.outbox.len() == 1 && a.reviewers.wanted == "auto_review"
+    engine.receive(mut a,"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\",\"status\":\"inProgress\"}}}")
+    assert a.outbox.len() == 2 && a.outbox[1].contains("\"turnId\":\"u\"") && a.reviewers.wanted.is_empty()
+    engine.receive(mut a,"{\"id\":4,\"error\":{\"message\":\"unknown method\"}}")
+    assert a.hint.contains("This task still asks you") && a.guard.reviewer == "auto_review" && a.reviewers.turn_reviewer.is_empty()
+    let idle = session.App { thread_id:"t",ready:true }
+    engine.set_reviewer(mut idle,"auto_review")
+    engine.receive(mut idle,"{\"id\":3,\"result\":{}}")
+    assert idle.outbox.len() == 1 && idle.hint.contains("next turn")
+}
+
+test "one permissions menu groups who approves, what may change and when Codex asks" {
+    let w = connected_dialog()
+    w.a.guard = session.Guard { reviewer:"user",sandbox:"{\"type\":\"workspaceWrite\"}",policy:"\"on-request\"" }
+    remote(mut w,"reviewers","",engine.PERMISSIONS)
+    engine.receive(mut w.a,"{\"id\":3,\"result\":{\"data\":[]}}")
+    engine.receive(mut w.a,"{\"id\":4,\"result\":{\"requirements\":null}}")
+    engine.receive(mut w.a,"{\"id\":5,\"result\":{\"data\":[{\"id\":\":read-only\",\"allowed\":true},{\"id\":\":workspace\",\"allowed\":true},{\"id\":\":danger-full-access\",\"allowed\":false}]}}")
+    sync(mut w)
+    let s = frame(mut w,100,34)
+    for text in ["Who approves","Can change","Asks first","This folder ✓","When needed ✓","Ask for approval ✓","Reads files, changes none"] { assert has(s,text) }
+    // A profile the administrator blocks is not offered.
+    assert !has(s,"Everything") && !has(s,"Keep as now")
+    // It opens on the choice in use, the second one here.
+    assert w.selected == 1
+    for _ in 0..4 { press(mut w,terminal.KEY_DOWN) }
+    assert has(frame(mut w,100,34),"Codex calls this untrusted")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.policy == "untrusted" && w.a.permission.is_empty() && w.a.hint.contains("Unless safe")
+}

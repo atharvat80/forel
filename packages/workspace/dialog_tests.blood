@@ -1,0 +1,327 @@
+namespace desk
+
+priv fn connected_dialog() -> Workspace {
+    let w = create(prefs.defaults(),false)
+    w.a.thread_id = "t"
+    w.a.ready = true
+    w
+}
+
+test "dialog keeps the answer editor through completion, Enter defers and only explicit follow-up starts a turn" {
+    let w = connected_dialog()
+    w.a.busy = true
+    w.a.turn_id = "u"
+    w.prompt.set_text("unrelated draft")
+    w.a.attachments = ["draft.png"]
+    let q = session.Question { id:"id",question:"Question?",isSecret:.None,options:.None }
+    w.a.requests.push(session.Pending { id:"async/1",title:"",details:"",questions:[move q],message_turn:"u",deferred:true })
+    sync(mut w)
+    paste(mut w,"my")
+    engine.receive(mut w.a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\",\"status\":\"completed\"}}}")
+    sync(mut w)
+    assert has(frame(mut w,36,13),"Turn ended")
+    paste(mut w," answer")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.is_empty() && w.a.inbox.len() == 1 && w.a.inbox[0].draft == "my answer"
+    sync(mut w)
+    show_question(mut w,"async/1")
+    paste(mut w,"!")
+    press(mut w,'f',terminal.MOD_CTRL)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("turn/start") && w.a.outbox[0].contains("my answer!")
+    assert !w.a.outbox[0].contains("draft") && w.prompt.text() == "unrelated draft" && w.a.attachments.len() == 1
+}
+
+test "dialog Back and cancel Skip all preserve the entire answer batch" {
+    let w = connected_dialog()
+    w.a.busy = true
+    let q = session.Question { id:"one",question:"One?",isSecret:.None,options:.None }
+    let r = session.Question { id:"two",question:"Two?",isSecret:.None,options:.None }
+    w.a.requests.push(session.Pending { id:"1",title:"",details:"",questions:[move q,move r] })
+    sync(mut w)
+    paste(mut w,"first")
+    press(mut w,terminal.KEY_ENTER)
+    paste(mut w,"second")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.skip_confirm && w.a.outbox.is_empty() && has(frame(mut w,36,13),"Skip all 2")
+    press(mut w,terminal.KEY_ENTER)
+    press(mut w,'b',terminal.MOD_CTRL)
+    assert !w.skip_confirm && w.answer.text() == "first"
+    paste(mut w,"!")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.answer.text() == "second" && w.a.outbox.is_empty()
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("first!") && w.a.outbox[0].contains("second")
+}
+
+test "dialog keeps expired answers editable without forwarding them to the composer" {
+    let w = connected_dialog()
+    w.a.busy = true
+    let q = session.Question { id:"x",question:"Why?",isSecret:.None,options:.None }
+    w.a.requests.push(session.Pending { id:"42",title:"",details:"",questions:[move q] })
+    w.prompt.set_text("other")
+    sync(mut w)
+    paste(mut w,"hello")
+    engine.receive(mut w.a,"{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"t\",\"requestId\":42}}")
+    sync(mut w)
+    press(mut w,'!')
+    press(mut w,terminal.KEY_ENTER)
+    assert has(frame(mut w,36,13),"Expired") && w.answer.text() == "hello!"
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.a.outbox.is_empty() && w.a.requests.is_empty() && w.prompt.text() == "other"
+}
+
+test "dialog pending lists are cancellable, retryable, isolated across later dialogs and capped honestly" {
+    for command in ["model","provider","resume","skills"] {
+        let w = connected_dialog()
+        execute(mut w,command)
+        assert has(frame(mut w,80,24),"Loading")
+        press(mut w,terminal.KEY_ESCAPE)
+        execute(mut w,command)
+        engine.receive(mut w.a,"{\"id\":3,\"result\":{\"data\":[{\"id\":\"old\"}]}}")
+        sync(mut w)
+        assert w.a.listing.id == "4" && w.items.is_empty()
+        assert !engine.check_picker(mut w.a,1) && engine.check_picker(mut w.a,13_000_000_000)
+        assert has(frame(mut w,80,24),"timed out")
+        press(mut w,'r',terminal.MOD_CTRL)
+        engine.receive(mut w.a,"{\"id\":5,\"error\":{\"message\":\"Refused\"}}")
+        assert has(frame(mut w,80,24),"Refused")
+        press(mut w,'r',terminal.MOD_CTRL)
+        execute(mut w,"settings")
+        engine.receive(mut w.a,"{\"id\":6,\"result\":{\"data\":[]}}")
+        sync(mut w)
+        assert w.menu == SETTINGS_MENU && w.a.listing.id.is_empty()
+    }
+    let w = connected_dialog()
+    let files: Vec<session.Choice> = []
+    for i in 0..201 { files.push(session.Choice { label:"file-$i",description:"" }) }
+    open(mut w,FILES_MENU,move files)
+    assert w.order.len() == 200 && has(frame(mut w,36,13),"First 200")
+    paste(mut w,"file-200")
+    assert w.order.len() == 1 && !w.picker.limited
+    paste(mut w,"-missing")
+    assert has(frame(mut w,80,24),"No results")
+}
+
+test "dialog settings search moves the caret, requires ready config, preserves search across shortcut help" {
+    let w = connected_dialog()
+    execute(mut w,"settings")
+    paste(mut w,"summary")
+    press(mut w,terminal.KEY_LEFT)
+    assert w.query.caret() == 6 && w.a.outbox.len() == 1 && has(frame(mut w,36,13),"Loading")
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_RIGHT)
+    assert w.a.outbox.len() == 1 && !w.a.writing
+    engine.receive(mut w.a,"{\"id\":3,\"result\":{\"config\":{},\"layers\":[{\"name\":{\"type\":\"user\"},\"version\":\"v1\"}]}}")
+    sync(mut w)
+    press(mut w,terminal.KEY_RIGHT)
+    assert w.a.writing && w.a.outbox.len() == 2 && has(frame(mut w,36,13),"Saving")
+    engine.receive(mut w.a,"{\"id\":4,\"error\":{\"message\":\"conflict\"}}")
+    engine.receive(mut w.a,"{\"id\":5,\"result\":{\"config\":{},\"layers\":[{\"name\":{\"type\":\"user\"},\"version\":\"v2\"}]}}")
+    sync(mut w)
+    assert has(frame(mut w,36,13),"Unsaved")
+    press(mut w,'r',terminal.MOD_CTRL)
+    assert w.a.outbox.len() == 4 && w.a.outbox[3].contains("v2")
+    engine.receive(mut w.a,"{\"id\":6,\"result\":{\"version\":\"v3\"}}")
+    sync(mut w)
+    assert w.prefs.value(.Summary) == "concise" && has(frame(mut w,36,13),"Saved")
+    let replay = fixture()
+    execute(mut replay,"settings")
+    paste(mut replay,"summary")
+    assert has(frame(mut replay,36,13),"Replay only")
+    press(mut replay,terminal.KEY_ENTER)
+    assert replay.a.outbox.is_empty()
+    dismiss(mut replay)
+    execute(mut replay,"settings")
+    category(mut replay,1)
+    paste(mut replay,"keyboard")
+    // The first Enter goes to the result, the second opens it.
+    press(mut replay,terminal.KEY_ENTER)
+    assert replay.menu == SETTINGS_MENU
+    // A replay has no Codex to ask for the keys.
+    press(mut replay,terminal.KEY_ENTER)
+    assert replay.menu == SETTINGS_MENU && replay.a.hint.contains("live Codex")
+    replay.a.demo = false
+    replay.a.ready = true
+    press(mut replay,terminal.KEY_ENTER)
+    assert replay.menu == SETTINGS_MENU && replay.keys_wanted
+    replay.a.rpc.clear()
+    replay.a.keys_changed = true
+    let _ = sync_keys(mut replay)
+    assert replay.menu == KEYS && has(frame(mut replay,80,24),"Send")
+    press(mut replay,terminal.KEY_ESCAPE)
+    assert replay.menu == SETTINGS_MENU && replay.picker.category == 1 && replay.query.text() == "keyboard"
+}
+
+test "dialog MCP tool details wrap and return through both filtered lists" {
+    let w = connected_dialog()
+    execute(mut w,"mcp")
+    let t = session.Choice { label:"my-long-tool-name",description:paint.repeat("A long description ",30) }
+    w.a.inventory.rows.push(session.Registration { name:"server-one",status:"OAuth",tools:[move t] })
+    w.a.inventory.id = ""
+    inventory_ready(mut w)
+    paste(mut w,"one")
+    press(mut w,terminal.KEY_ENTER)
+    paste(mut w,"tool")
+    press(mut w,terminal.KEY_ENTER)
+    let page = frame(mut w,36,13)
+    assert has(page,"OAuth") && has(page,"my-long-tool-name") && w.browser.end > 0
+    press(mut w,terminal.KEY_PAGE_DOWN)
+    assert w.browser.scroll > 0
+    press(mut w,terminal.KEY_ESCAPE)
+    assert !w.browser.tool && w.browser.detail && w.query.text() == "tool"
+    press(mut w,terminal.KEY_ESCAPE)
+    assert !w.browser.detail && w.query.text() == "one"
+}
+
+test "approval shortcuts become prominent only after the typing guard" {
+    let b = bench(80,24)
+    b.write("w")
+    b.ask(RUN)
+    let waiting = b.draw()
+    let hit = hit_of(waiting,.Allow)
+    let faint = false
+    for r in waiting.runs {
+        if r.x == hit.x && r.y == hit.y && r.text == "y" { faint = r.fg == .Muted && !r.bold }
+    }
+    assert faint
+    b.wait(1000)
+    let shown = b.draw()
+    let capped = false
+    for r in shown.runs {
+        if r.x == hit.x && r.y == hit.y && r.text == "y" { capped = r.bold && r.bg == .Chip && r.fg == .Green }
+    }
+    assert capped && shown.at(hit.x,hit.y).action == .Allow && b.w.a.outbox.is_empty()
+}
+
+test "dialog approvals lead with escaped command, keep raw details and cannot change via stale picker" {
+    let w = connected_dialog()
+    w.a.busy = true
+    w.a.turn_id = "u"
+    engine.receive(mut w.a,"{\"method\":\"item/commandExecution/requestApproval\",\"id\":77,\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"command\":\"echo example\",\"cwd\":\"/tmp\",\"reason\":\"Check files before the release build starts on this machine tonight\",\"additionalPermissions\":{\"network\":true}}}")
+    sync(mut w)
+    let s = frame(mut w,36,13)
+    assert reads(s,"echo example") && has(s,"Decline") && has(s,"More") && !has(s,"This task only")
+    assert !has(s,"requestApproval") && w.a.request_end > 0
+    press(mut w,'y')
+    assert w.a.outbox.is_empty()
+    press(mut w,'r')
+    let raw = frame(mut w,100,40)
+    assert has(raw,"requestApproval") && !has(raw,"Allow once")
+    press(mut w,'y')
+    assert w.a.outbox.is_empty()
+    press(mut w,terminal.KEY_ESCAPE)
+    assert !w.raw_approval && !has(frame(mut w,36,13),"Allow once")
+    let wide = frame(mut w,100,30)
+    assert has(wide,"Check files") && has(wide,"in /tmp") && !has(wide,"Directory") && has(wide,"Requested access")
+    assert has(wide,"Network") && has(wide,"Enabled") && !has(wide,"additionalPermissions")
+    assert !has(wide,"requestApproval") && has(wide,"Allow once")
+    press(mut w,'m')
+    let more = frame(mut w,100,30)
+    assert has(more,"This task only") && has(more,"Raw request") && !has(more,"Allow once")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.a.requests.len() == 1 && has(frame(mut w,100,30),"Allow once")
+    press(mut w,'v')
+    assert w.menu == engine.TASK_APPROVALS
+    press(mut w,terminal.KEY_ESCAPE)
+    engine.receive(mut w.a,"{\"id\":3,\"result\":{\"data\":[]}}")
+    sync(mut w)
+    assert w.menu.is_empty() && w.a.outbox.len() == 1 && w.a.requests.len() == 1
+    press(mut w,'n')
+    assert w.a.outbox.len() == 2 && w.a.outbox[1].contains("decline")
+}
+
+test "approval presents literal command, network destination and unique file access without JSON" {
+    let w = connected_dialog()
+    w.a.busy = true
+    w.a.turn_id = "u"
+    let files = "{\"write\":[\"/tmp/one\"],\"entries\":[{\"access\":\"write\",\"path\":{\"type\":\"path\",\"path\":\"/tmp/one\"}},{\"access\":\"read\",\"path\":{\"type\":\"glob_pattern\",\"pattern\":\"*.txt\"}}]}"
+    let net = "{\"host\":\"example.com\",\"protocol\":\"https\"}"
+    engine.receive(mut w.a,"{\"id\":7,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"command\":\"echo \\\"quoted\\\"\\necho \\u001b[31mtest\",\"networkApprovalContext\":$net,\"additionalPermissions\":{\"fileSystem\":$files,\"futureGrant\":\"special access\"}}}")
+    sync(mut w)
+    let s = frame(mut w,96,30)
+    assert reads(s,"echo \"quoted\"") && reads(s,"\\e[31mtest")
+    assert has(s,"Destination") && has(s,"example.com  (https)") && has(s,"Write") && has(s,"/tmp/one")
+    assert has(s,"Read glob") && has(s,"*.txt") && has(s,"special access") && !has(s,"fileSystem")
+    let copies = 0u64
+    for r in s.runs { if r.text.contains("/tmp/one") { copies += 1 } }
+    assert copies == 1
+    click(mut w,hit_of(s,.MoreOffers),0)
+    let more = frame(mut w,96,30)
+    click(mut w,hit_of(more,.ApprovalRaw),0)
+    assert w.raw_approval
+    press(mut w,'n')
+    engine.receive(mut w.a,"{\"id\":8,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"networkApprovalContext\":$net}}")
+    sync(mut w)
+    let network = frame(mut w,96,30)
+    assert !w.raw_approval && has(network,"Allow network access?") && has(network,"example.com  (https)") && !has(network,"$$")
+}
+
+test "file approval highlights the whole patch and identifies a requested session grant" {
+    let w = connected_dialog()
+    w.a.busy = true
+    w.a.turn_id = "u"
+    w.a.entries.push(session.Entry { role:.Tool,id:"change",text:"── ui.blood\n-old\n+new\n" })
+    engine.receive(mut w.a,"{\"id\":2,\"method\":\"item/fileChange/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"change\",\"grantRoot\":\"/tmp/project\"}}")
+    sync(mut w)
+    let s = frame(mut w,96,30)
+    assert has(s,"ui.blood") && has(s,"Session write access") && has(s,"/tmp/project")
+    let colors = 0u64
+    for r in s.runs {
+        if r.text == "-old" && r.bg == .Removed || r.text == "+new" && r.bg == .Added { colors += 1 }
+    }
+    assert colors == 2 && !has(s,"grantRoot")
+}
+
+test "dialog local failures expose explicit retry and respect replay-only settings" {
+    let w = fixture()
+    w.prefs_failed = true
+    w.review_failed = true
+    execute(mut w,"settings")
+    assert has(frame(mut w,36,13),"Unsaved")
+    press(mut w,'r',terminal.MOD_CTRL)
+    assert w.prefs.dirty && w.a.dirty
+    assert w.prefs_failed && w.review_failed
+}
+
+test "dialog choices send only a resolved option and leave numeric free text alone" {
+    let w = connected_dialog()
+    w.a.busy = true
+    w.a.turn_id = "t1"
+    let options = "[{\"label\":\"Import\",\"description\":\"Use local images\"},{\"label\":\"2\",\"description\":\"Eight built-ins\"}]"
+    let questions = "[{\"id\":\"pets\",\"question\":\"Which pets?\",\"options\":$options},{\"id\":\"count\",\"question\":\"How many?\"}]"
+    engine.receive(mut w.a,"{\"method\":\"item/tool/requestUserInput\",\"id\":77,\"params\":{\"threadId\":\"t\",\"turnId\":\"t1\",\"questions\":$questions}}")
+    sync(mut w)
+    press(mut w,'9')
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.is_empty() && w.a.answers.is_empty() && has(frame(mut w,36,13),"Choose 1–2")
+    press(mut w,'2')
+    assert w.answer.text() == "2 — Eight built-ins" && w.a.outbox.is_empty()
+    press(mut w,terminal.KEY_ENTER)
+    press(mut w,'2')
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("\"pets\":{\"answers\":[\"2\"]}")
+    assert w.a.outbox[0].contains("\"count\":{\"answers\":[\"2\"]}")
+    assert w.a.book.dialogues.len() == 1 && w.a.book.dialogues[0].questions[0] == "Which pets?"
+    assert w.a.book.dialogues[0].answers[1] == "2"
+}
+
+test "dialog skips never store partial answers and secret requests never enter chat" {
+    let w = connected_dialog()
+    w.a.busy = true
+    w.a.turn_id = "t1"
+    let start = "{\"method\":\"item/tool/requestUserInput\",\"id\":9,\"params\":{\"threadId\":\"t\",\"turnId\":\"t1\",\"questions\":"
+    engine.receive(mut w.a,"${start}[{\"id\":\"a\",\"question\":\"First?\"},{\"id\":\"b\",\"question\":\"Second?\"}]}}")
+    sync(mut w)
+    paste(mut w,"draft only")
+    press(mut w,terminal.KEY_ENTER)
+    press(mut w,terminal.KEY_ESCAPE)
+    press(mut w,'y')
+    assert w.a.book.dialogues.len() == 1 && w.a.book.dialogues[0].skipped
+    assert !std.json.encode(w.a.book).contains("draft only")
+    let n = w.a.entries.len()
+    engine.receive(mut w.a,"${start}[{\"id\":\"q\",\"isSecret\":true,\"question\":\"Secret?\"}]}}")
+    assert w.a.requests.is_empty() && w.a.book.dialogues.len() == 1
+    for i in n..w.a.entries.len() { assert w.a.entries[i].role != .Questions }
+    assert !std.json.encode(w.a.book).contains("Secret?")
+}
+

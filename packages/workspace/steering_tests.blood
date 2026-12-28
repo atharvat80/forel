@@ -1,0 +1,247 @@
+namespace desk
+
+// A message sent into a running turn: accepted, read and interrupted, in any order.
+priv fn steer_bench(texts: Vec<str>) -> Workspace {
+    let w = live_composer()
+    w.a.busy = true
+    w.a.turn_id = "u"
+    for text in texts {
+        let skill = session.Choice { label:text.clone(),description:"",value:"/skills/$text" }
+        assert engine.steer(mut w.a,session.Queued { text:text.clone(),kind:.Code,images:["$text.png"],skills:[move skill] })
+    }
+    w
+}
+priv fn steer_client(line: str) -> str {
+    let sent = std.json.Value.parse(line) ?? .Null
+    let id = (sent.get("params") ?? .Null).get("clientUserMessageId") ?? .Null
+    (id.as_str() ?? "").clone()
+}
+priv fn steer_reply(mut w: Workspace,line: str,body: str) { engine.receive(mut w.a,"{\"id\":${rpc_id(line)},$body}"); sync(mut w) }
+priv fn steer_read(mut w: Workspace,line: str) {
+    let item = "{\"type\":\"userMessage\",\"id\":\"m\",\"clientId\":${std.json.encode(steer_client(line))},\"content\":[]}"
+    for step in ["started","completed"] { engine.receive(mut w.a,"{\"method\":\"item/$step\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"item\":$item}}") }
+    sync(mut w)
+}
+priv fn end_steered(mut w: Workspace,status: str) {
+    engine.receive(mut w.a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\",\"status\":\"$status\"}}}")
+    sync(mut w)
+}
+priv const TOOK: str = "\"result\":{\"turnId\":\"u\"}"
+priv fn shown_as(w: Workspace,text: str) -> u64 {
+    let n = 0u64
+    for e in w.a.entries { if e.role == .User && e.text == text && e.status == .None { n += 1 } }
+    n
+}
+
+test "an accepted message is delivered or comes back once, whatever arrives first" {
+    for order in ["a r i","a i","a i r","i a","i a r","i r a","r a i","r i a","a c","r c a","c a"] {
+        let w = steer_bench(["one"])
+        let line = w.a.outbox[0].clone()
+        for step in order.split(" ") {
+            if step == "a" { steer_reply(mut w,line,TOOK) }
+            else if step == "r" { steer_read(mut w,line) }
+            else { end_steered(mut w,if step == "c" { "completed" } else { "interrupted" }) }
+        }
+        let read = order.contains("r") || order.contains("c")
+        assert w.a.steering.is_empty() && w.a.outbox.len() == 1
+        assert w.a.queued.len() == (if read { 0u64 } else { 1u64 }) && shown_as(w,"one") == (if read { 1u64 } else { 0u64 })
+        if !read {
+            assert w.a.queue_paused && w.a.queued[0].images[0] == "one.png" && w.a.queued[0].skills[0].value == "/skills/one"
+            queue_action(mut w,0,.QueueEdit)
+            assert w.prompt.text() == "one" && w.a.attachments.len() == 1 && w.a.mentioned.len() == 1
+        }
+    }
+}
+
+test "messages that come back keep their order before what was queued for later" {
+    let w = steer_bench(["one","two","three"])
+    w.a.queued.push(session.Queued { text:"later",kind:.Code })
+    let lines = w.a.outbox.clone()
+    for line in lines { steer_reply(mut w,line,TOOK) }
+    // Codex read the first one before the stop.
+    steer_read(mut w,lines[0])
+    end_steered(mut w,"interrupted")
+    assert w.a.queued.len() == 3 && w.a.queued[0].text == "two" && w.a.queued[1].text == "three" && w.a.queued[2].text == "later"
+    steer_read(mut w,lines[2])
+    assert w.a.queued.len() == 2 && w.a.queued[0].text == "two" && w.a.queued[1].text == "later"
+    assert w.a.queue_paused && shown_as(w,"one") == 1 && shown_as(w,"two") == 0 && shown_as(w,"three") == 1
+    // Sent into the next turn, it starts over.
+    w.a.busy = true
+    w.a.turn_id = "v"
+    queue_action(mut w,0,.QueueSend)
+    let again = w.a.outbox[w.a.outbox.len()-1].clone()
+    steer_reply(mut w,again,TOOK.replace("\"u\"","\"v\""))
+    assert w.a.steering.len() == 1 && w.a.steering[0].accepted && w.a.queued.len() == 1
+    steer_read(mut w,again)
+    assert w.a.steering.is_empty() && shown_as(w,"two") == 1
+}
+
+test "an answer that Codex took but never read returns to its question" {
+    for order in ["a i","i a","a i r","a r i"] {
+        let w = live_composer()
+        w.a.busy = true
+        w.a.turn_id = "u"
+        w.a.inbox.push(two_questions(w))
+        reply_twice(mut w,.Respond)
+        let line = w.a.outbox[0].clone()
+        for step in order.split(" ") {
+            if step == "a" { steer_reply(mut w,line,TOOK) } else if step == "r" { steer_read(mut w,line) } else { end_steered(mut w,"interrupted") }
+        }
+        assert w.a.replying.is_empty() && w.a.queued.is_empty() && w.a.outbox.len() == 1
+        assert w.a.inbox.len() == (if order.contains("r") { 0u64 } else { 1u64 })
+        if !order.contains("r") { assert w.a.inbox[0].partial.len() == 1 && w.a.inbox[0].partial[0] == "TOML" && w.a.inbox[0].draft == "Comments" }
+    }
+}
+
+test "a message Codex took but never read is kept after a disconnect" {
+    let w = steer_bench(["one"])
+    w.a.queued.push(session.Queued { text:"later",kind:.Code })
+    let line = w.a.outbox[0].clone()
+    steer_reply(mut w,line,TOOK)
+    session.disconnected(mut w.a)
+    assert w.a.queued.len() == 2 && w.a.queued[0].text == "one" && w.a.queued[1].text == "later" && w.a.queue_paused
+}
+
+test "a refused message goes out before what was queued for later" {
+    let gone = "\"error\":{\"code\":-32600,\"message\":\"no active turn to steer\"}"
+    let review = "\"error\":{\"code\":-32600,\"message\":\"cannot steer a review turn\",\"data\":{\"message\":\"cannot steer a review turn\",\"codexErrorInfo\":{\"activeTurnNotSteerable\":{\"turnKind\":\"review\"}}}}"
+    for reply in [gone.clone(),review] {
+        let w = steer_bench(["one","two"])
+        w.a.queued.push(session.Queued { text:"later",kind:.Code })
+        let lines = w.a.outbox.clone()
+        for line in lines { steer_reply(mut w,line,reply) }
+        assert !w.a.queue_paused && w.a.queued.len() == 3 && w.a.outbox.len() == 2
+        assert w.a.queued[0].text == "one" && w.a.queued[1].text == "two" && w.a.queued[2].text == "later"
+        end_steered(mut w,"completed")
+        assert w.a.outbox.len() == 3 && w.a.outbox[2].contains("turn/start") && w.a.outbox[2].contains("one.png") && w.a.outbox[2].contains("/skills/one")
+        assert w.a.queued.len() == 2 && w.a.queued[0].text == "two"
+    }
+    // A pause the user chose stays.
+    let p = steer_bench(["one"])
+    p.a.queued.push(session.Queued { text:"later",kind:.Code })
+    session.pause_queue(mut p.a,"Paused manually")
+    let line = p.a.outbox[0].clone()
+    steer_reply(mut p,line,gone)
+    end_steered(mut p,"completed")
+    assert p.a.queue_paused && p.a.pause_reason == "Paused manually" && p.a.queued.len() == 2 && p.a.outbox.len() == 1
+}
+
+test "a message for a turn that was replaced is tried once more with the new one" {
+    let w = steer_bench(["one"])
+    w.a.queued.push(session.Queued { text:"later",kind:.Code })
+    let first = w.a.outbox[0].clone()
+    steer_reply(mut w,first,"\"error\":{\"code\":-32600,\"message\":\"expected active turn id `u` but found `v`\"}")
+    assert w.a.outbox.len() == 2 && w.a.steering.len() == 1 && w.a.queued.len() == 1
+    let again = w.a.outbox[1].clone()
+    assert again.contains("\"expectedTurnId\":\"v\"") && steer_client(again) == steer_client(first)
+    steer_reply(mut w,again,"\"error\":{\"code\":-32600,\"message\":\"expected active turn id `v` but found `x`\"}")
+    assert w.a.outbox.len() == 2 && w.a.steering.is_empty() && !w.a.queue_paused
+    assert w.a.queued.len() == 2 && w.a.queued[0].text == "one" && w.a.queued[1].text == "later"
+}
+
+test "a message with an unclear answer waits in front of a paused queue" {
+    for reply in ["\"error\":{\"code\":-32603,\"message\":\"failed to steer turn\"}","\"result\":{}"] {
+        let w = steer_bench(["one"])
+        w.a.queued.push(session.Queued { text:"later",kind:.Code })
+        let line = w.a.outbox[0].clone()
+        steer_reply(mut w,line,reply)
+        end_steered(mut w,"completed")
+        assert w.a.queue_paused && w.a.outbox.len() == 1 && w.a.queued.len() == 2 && w.a.queued[0].text == "one"
+    }
+}
+
+priv fn stop_and_send(mut w: Workspace) {
+    escape_chat(mut w,false)
+    assert w.a.stopping && w.a.outbox[w.a.outbox.len()-1].contains("turn/interrupt")
+}
+priv fn turns_sent(w: Workspace) -> u64 {
+    let n = 0u64
+    for line in w.a.outbox { if line.contains("\"turn/start\"") { n += 1 } }
+    n
+}
+
+test "Esc stops the turn and sends the unread messages as one, before what was queued" {
+    for order in ["a b i","a i b","i a b","b i a"] {
+        let w = steer_bench(["one","two"])
+        w.a.queued.push(session.Queued { text:"later",kind:.Code })
+        let lines = w.a.outbox.clone()
+        stop_and_send(mut w)
+        for step in order.split(" ") {
+            assert turns_sent(w) == 0
+            if step == "a" { steer_reply(mut w,lines[0],TOOK) }
+            else if step == "b" { steer_reply(mut w,lines[1],TOOK) }
+            else { end_steered(mut w,"interrupted") }
+        }
+        let sent = w.a.outbox[w.a.outbox.len()-1].clone()
+        assert turns_sent(w) == 1 && sent.contains("one\\n\\ntwo") && sent.contains("one.png") && sent.contains("two.png")
+        assert sent.contains("/skills/one") && sent.contains("/skills/two") && !sent.contains("later")
+        // What was queued for later goes on after that turn.
+        assert w.a.busy && !w.a.queue_paused && !w.a.resend && w.a.steering.is_empty()
+        assert w.a.queued.len() == 1 && w.a.queued[0].text == "later" && !w.a.queued[0].resend
+    }
+}
+
+test "Esc sends nothing twice when Codex read the message in time" {
+    for (order,status) in [("a r i","interrupted"),("r a i","interrupted"),("r i a","interrupted"),("a c","completed"),("c a","completed")] {
+        let w = steer_bench(["one"])
+        w.a.queued.push(session.Queued { text:"later",kind:.Code })
+        let line = w.a.outbox[0].clone()
+        stop_and_send(mut w)
+        for step in order.split(" ") {
+            if step == "a" { steer_reply(mut w,line,TOOK) } else if step == "r" { steer_read(mut w,line) } else { end_steered(mut w,status) }
+        }
+        assert turns_sent(w) == 0 && shown_as(w,"one") == 1 && w.a.queue_paused && !w.a.resend
+        assert w.a.queued.len() == 1 && w.a.queued[0].text == "later"
+    }
+}
+
+test "Ctrl-C and Stop keep an unread message in the paused queue, also after Esc" {
+    for first in [false,true] {
+        let w = steer_bench(["one"])
+        let line = w.a.outbox[0].clone()
+        steer_reply(mut w,line,TOOK)
+        if first { stop_and_send(mut w) }
+        stop(mut w)
+        end_steered(mut w,"interrupted")
+        assert turns_sent(w) == 0 && w.a.queue_paused && w.a.queued.len() == 1 && w.a.queued[0].text == "one" && !w.a.queued[0].resend
+    }
+}
+
+test "Esc sends past a queue you paused and leaves it paused" {
+    let w = steer_bench(["one"])
+    w.a.queued.push(session.Queued { text:"later",kind:.Code })
+    session.pause_queue(mut w.a,"Paused manually")
+    let line = w.a.outbox[0].clone()
+    steer_reply(mut w,line,TOOK)
+    stop_and_send(mut w)
+    end_steered(mut w,"interrupted")
+    assert turns_sent(w) == 1 && w.a.queued.len() == 1 && w.a.queue_paused && w.a.pause_reason == "Paused manually"
+}
+
+test "a message that may have arrived is not sent again by Esc" {
+    let unclear = "\"error\":{\"code\":-32603,\"message\":\"failed to steer turn\"}"
+    for order in ["a b i","b a i","i b a"] {
+        let w = steer_bench(["one","two"])
+        let lines = w.a.outbox.clone()
+        stop_and_send(mut w)
+        for step in order.split(" ") {
+            if step == "a" { steer_reply(mut w,lines[0],unclear) } else if step == "b" { steer_reply(mut w,lines[1],TOOK) } else { end_steered(mut w,"interrupted") }
+        }
+        assert turns_sent(w) == 0 && w.a.queue_paused && !w.a.resend && w.a.queued.len() == 2 && w.a.queued[0].text == "one"
+    }
+    let w = steer_bench(["one"])
+    stop_and_send(mut w)
+    session.disconnected(mut w.a)
+    assert w.a.queue_paused && !w.a.resend && w.a.queued.len() == 1 && !w.a.queued[0].resend
+}
+
+test "a waiting message names the key that sends it now" {
+    let b = bench()
+    b.write("go on")
+    b.tap(terminal.KEY_ENTER)
+    let line = b.w.a.outbox[b.w.a.outbox.len()-1].clone()
+    steer_reply(mut b.w,line,TOOK)
+    assert has(b.draw(),"Waiting…  Esc to send now")
+    b.tap(terminal.KEY_ESCAPE)
+    assert b.w.a.resend && has(b.draw(),"Waiting…") && !has(b.draw(),"to send now")
+}

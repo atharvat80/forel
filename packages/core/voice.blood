@@ -1,0 +1,132 @@
+namespace session
+
+@derive(Copy, std.Eq)
+pub enum VoiceStage { Off, Starting, Live, Stopping }
+
+// A spoken conversation. The runtime owns the helper that has the microphone,
+// Codex owns the call, and this is what the two and the screen agree on.
+pub struct Voice {
+    stage: VoiceStage = .Off
+    // Counts calls, so nothing from an earlier one is taken for this one.
+    serial: u64 = 0
+    // Codex was asked for a call, and then confirmed it.
+    asked: bool = false
+    begun: bool = false
+    // Codex's half of the connection, until the helper takes it.
+    answer: str = ""
+    // What you asked for. `open` says what is known: the microphone may be on
+    // from the moment the helper is told so, until it confirms that it is off.
+    muted: bool = false
+    open: bool = false
+    // Typing makes the spoken answer stale. It stays silent until you speak.
+    quiet: bool = false
+    // Loudness in steps from 0 to 5, and who was heard within the last moment.
+    mic: u64 = 0
+    speaker: u64 = 0
+    // The same in thousandths, for the wave.
+    mic_peak: u64 = 0
+    speaker_peak: u64 = 0
+    hearing: bool = false
+    speaking: bool = false
+    retried: bool = false
+    again: bool = false
+    stop_at: u64 = 0
+    // The entries that captions are still being added to.
+    said: str = ""
+    reply: str = ""
+    captions: u64 = 0
+    // What Settings offers. Filled on request.
+    voices: Vec<Choice> = []
+    voice: str = ""
+    want_devices: bool = false
+    inputs: Vec<str> = []
+    outputs: Vec<str> = []
+    listed: bool = false
+    issue: str = ""
+    updated: bool = false
+}
+
+pub fn voice_on(a: App) -> bool { a.voice.stage == .Starting || a.voice.stage == .Live }
+
+// Forgets the call and keeps what Settings learned.
+pub fn voice_off(mut a: App) {
+    a.voice.stage = .Off
+    a.voice.serial += 1
+    a.voice.asked = false
+    a.voice.begun = false
+    a.voice.answer = ""
+    a.voice.muted = false
+    a.voice.quiet = false
+    a.voice.mic = 0
+    a.voice.speaker = 0
+    a.voice.mic_peak = 0
+    a.voice.speaker_peak = 0
+    a.voice.hearing = false
+    a.voice.speaking = false
+    a.voice.retried = false
+    a.voice.again = false
+    a.voice.stop_at = 0
+    a.voice.said = ""
+    a.voice.reply = ""
+}
+
+const DELEGATION: str = "<realtime_delegation>"
+
+// What you said, taken out of the wrapper that a spoken request arrives in.
+// A list of sessions can cut the wrapper short.
+pub fn spoken_text(raw: str) -> Option<str> {
+    let text = raw.trim()
+    if !text.starts_with(DELEGATION) { return .None }
+    let start = text.find("<input>") ?? { return .Some("") }
+    let rest = text[start+7..].clone()
+    let end = rest.find("</input>") ?? rest.len()
+    .Some(rest[0..end].trim().replace("&lt;","<").replace("&gt;",">").replace("&amp;","&"))
+}
+pub fn plain_text(raw: str) -> str { spoken_text(raw) ?? raw.clone() }
+
+// Adds to the caption one speaker has open, or finishes it. You and Codex can
+// talk at the same time, so each has its own.
+pub fn caption(mut a: App,speaker: Role,text: str,done: bool) {
+    let mine = speaker == .User
+    let id = if mine { a.voice.said.clone() } else { a.voice.reply.clone() }
+    if id.is_empty() && text.trim().is_empty() { return }
+    let at = a.entries.len()
+    if !id.is_empty() {
+        let i = a.entries.len()
+        while i > 0 {
+            i -= 1
+            if a.entries[i].spoken && a.entries[i].id == id { at = i; break }
+        }
+    }
+    if at == a.entries.len() {
+        a.voice.captions += 1
+        id = "voice-${a.voice.serial}-${a.voice.captions}"
+        // While Codex works, what you say joins the running turn.
+        a.entries.push(Entry { role:speaker,id:id.clone(),spoken:true,steered:mine && a.busy,
+            started:a.now_ms,turn:if a.busy && !mine { a.turn_id.clone() } else { "" } })
+    }
+    if done {
+        if !text.trim().is_empty() { a.entries[at].text = text.trim().clone() }
+        id = ""
+        // Later entries may already have settled the rows above them.
+        a.refresh_history = true
+    } else if a.entries[at].text.len() < 32768 { a.entries[at].text.push(text) }
+    if mine { a.voice.said = move id } else { a.voice.reply = move id }
+}
+
+// A spoken request starts a turn of Codex's own. Tie it to the words that
+// asked for it, so its time and Rewind belong to them.
+pub fn claim_words(mut a: App) -> bool {
+    let i = if a.turn_start < a.entries.len() { a.turn_start } else { a.entries.len() }
+    while i > 0 {
+        i -= 1
+        if !a.entries[i].spoken || !a.entries[i].turn.is_empty() { return false }
+        if a.entries[i].role == .User {
+            if a.entries[i].steered { return false }
+            a.entries[i].turn = a.turn_id.clone()
+            a.turn_start = i
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,45 @@
+namespace forel
+
+// What the terminal of a snapshot can do. It is named, never read from the
+// environment, so a snapshot is the same wherever it is taken. "mono" has no
+// colors and "pixels" can show pictures.
+priv fn snapshot_caps(profile: str) -> Option<terminal.Caps> {
+    match profile {
+        "" => .Some(terminal.caps_for_env("xterm-256color","truecolor",.None,.None,false))
+        "mono" => .Some(terminal.caps_for_env("xterm-256color","truecolor",.None,.None,true))
+        "pixels" => .Some(terminal.caps_for_env("xterm-kitty","truecolor",.None,.Some("kitty"),false))
+        _ => .None
+    }
+}
+
+// A reply with a picture that has already been read.
+priv fn snapshot_pictures(mut w: desk.Workspace,caps: terminal.Caps) -> paint.Gallery {
+    let gallery = paint.Gallery { pixels:draws_pixels(caps) }
+    if !gallery.pixels { return gallery }
+    w.a.entries.push(session.Entry { role:.Assistant,time:"14:35",text:"The trace shows the repeated event.\n\n![Trace](/work/relay/trace.png)" })
+    w.a.version += 1
+    w.diagrams.images.shown = true
+    let _ = transcript.shot(mut w.diagrams.images,"/work/relay/trace.png","message/${w.a.entries.len()-1}","Trace")
+    w.diagrams.images.shots[0].id = 1
+    w.diagrams.images.shots[0].w = 160
+    w.diagrams.images.shots[0].h = 96
+    gallery
+}
+
+// Text alone can't show what a terminal without colors relies on. One letter
+// for each cell: r reversed, R reversed and bold, b bold, d dim, u underlined.
+priv fn snapshot_marks(g: terminal.Grid) -> str {
+    let out = ""
+    for y in 0..g.rows {
+        let line = ""
+        for x in 0..g.cols {
+            let bits = terminal.cell_style(g,x,y).attr.bits
+            let bold = bits & terminal.ATTR_BOLD.bits != 0
+            line.push(if bits & terminal.ATTR_REVERSE.bits != 0 { if bold { "R" } else { "r" } }
+                else if bits & terminal.ATTR_UNDERLINE.bits != 0 { "u" }
+                else if bold { "b" } else if bits & terminal.ATTR_DIM.bits != 0 { "d" } else { "." })
+        }
+        out.push("$line\n")
+    }
+    out
+}

@@ -1,0 +1,38 @@
+namespace engine
+
+test "a wire keeps lines whole and reports an oversized one once" {
+    let wire = Wire {}
+    let got = Arrival {}
+    wire.input.push_str("{\"one\":1}\n{\"tw")
+    split(mut wire,mut got)
+    assert got.lines.len() == 1 && got.lines[0] == "{\"one\":1}" && due(wire,5) == 1
+    wire.input.push_str("o\":2}\n")
+    split(mut wire,mut got)
+    assert got.lines.len() == 2 && got.lines[1] == "{\"two\":2}" && due(wire,5) == 0
+    wire.input.push_str(std.text.repeat("x",OVERSIZED_LINE+1))
+    split(mut wire,mut got)
+    assert got.skipped == 1 && wire.discarding && wire.input.len() == 0
+    wire.input.push_str("still the same line")
+    split(mut wire,mut got)
+    wire.input.push_str(" and its end\n{\"three\":3}\n")
+    split(mut wire,mut got)
+    assert got.skipped == 1 && got.lines.len() == 3 && got.lines[2] == "{\"three\":3}"
+    assert !wire.discarding && due(wire,5) == 0
+}
+
+test "a wire that is stuck is asked less and less often" {
+    let wire = Wire {}
+    let a = live()
+    a.outbox = ["one","two"]
+    send(mut wire,mut a)
+    assert a.outbox.is_empty() && (wire.output.to_str_range(0,wire.output.len()) ?? "") == "one\ntwo\n"
+    assert due(wire,0) == 1
+    let last = 0u64
+    for n in 1u64..12 {
+        wire.stalls = n
+        let next = due(wire,0)
+        assert next >= last && next >= 1_000_000 && next <= 16_000_000
+        last = next
+    }
+    assert last == 16_000_000
+}

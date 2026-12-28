@@ -1,0 +1,32 @@
+
+  relay                    Fix reconnect handling                                                                  Inspector
+  fix/reconnect            › The activity list sometimes duplicates a command when I wake my Mac. Can you re…
+                             ├ ✓ Nova   Tester    All three regression tests passed.    1m 04s   22.4k   Open      Context            10% ▌
+  Open               1       └ ✗ Vega   Worker    The websocket suite needs a free port.   38s     31k   Open      ██▏███████████████████ ▌
+  ◐ Fix reconnect                                                                                                  12.4k/128k   Details › ▌
+    handling                 The retry path reopened the stream at event 40 after the view had already             Thread total     14.7k ▌
+  + New thread               rendered 41. I moved the cursor outside the retry loop and added a guard before                              ▌
+                             publish.                                                                              Agents               3 ▌
+  ⌕ Search sessions                                                                                                ○ Main                 ▌
+                               ts                                                                                  ● Atlas  Explorer  42s ▌
+  Recent                       if (event.id <= cursor) continue                                                    ✗ Vega  Worker     38s ▌
+    Offline replay             cursor = event.id                                                                   ✓ Nova  Tester  1m 04s ▌
+                               publish(event)                                                                                             ▌
+                                                                                                                   Permissions            ▌
+                             Scenario          Before         After                                                Codex defaults         ▌
+                             ──────────────────────────────────────                                                                       ▌
+                             Wake from sleep   2 duplicates   Clean                                           ▌    ▸ Session              ▌
+                             New session       Clean          Clean                                           ▌                           ▌
+                                                                                                              ▌    Steps  ━━━━━━━━━━  2/4 ▌
+                             The three reconnect tests pass. I still need to run the full integration suite.  ▌    ✓ Trace reconnects     ▌
+                                                                                                              ▌    ✓ Add regression       ▌
+                           ▪ Changed 2 files  +6  −2                                                View diff ▌      coverage             ▌
+                               src/client.ts      ■■■■■  +4  −2                                               ▌    ◐ Preserve the event   ▌
+                               test/reconnect.ts  ■■■■■  +2                                                   ▌      cursor               ▌
+                                                                                                                   ○ Replay interrupted   ▌
+                                                                                                                     runs                 ▌
+                           › Ask Codex or type / for commands                                                                             ▌
+                                                                                                                   Changed files        2 ▌
+                                                                                                                   src/client.ts    +4 −2
+  Settings   Shortcuts     Code   ▷ Replay   gpt-5.4 high                     Shift-Tab mode   Ctrl-P commands
+

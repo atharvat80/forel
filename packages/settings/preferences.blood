@@ -1,0 +1,431 @@
+namespace prefs
+
+// Every setting, by the name it is saved under. A name that no version of
+// this program knows is not a key, so a line with one is passed over.
+@derive(Copy,std.Eq)
+pub enum Key {
+    Theme, Density, Effects, Tips, Colors, Status, Title, Activity, Timestamps, Diff, DiffLines, Images, Pet,
+    PetMessages, Notify, When, Progress, Test, Spell, Spelling, Grammar, Language, WordUpdates, Keys, Vim,
+    Paste, Speed, Mouse, Select, Deselect, Right, Finder, Close, OpenFiles, Editor, Voice, Microphone, Speaker,
+    VoiceStart, Recaps, AutoRecap, Names, Layout, Scope, ResumeFolder, Provider, Summary, Panes, SessionsWidth,
+    InspectorWidth, Recent, FinishedAgents
+}
+// The name in the settings file. These never change.
+pub fn Key.name(k: Key) -> str {
+    match k {
+        .Theme => "theme"
+        .Density => "density"
+        .Effects => "effects"
+        .Tips => "tips"
+        .Colors => "colors"
+        .Status => "status"
+        .Title => "title"
+        .Activity => "activity"
+        .Timestamps => "timestamps"
+        .Diff => "diff"
+        .DiffLines => "diffLines"
+        .Images => "images"
+        .Pet => "pet"
+        .PetMessages => "petMessages"
+        .Notify => "notify"
+        .When => "when"
+        .Progress => "progress"
+        .Test => "test"
+        .Spell => "spell"
+        .Spelling => "spelling"
+        .Grammar => "grammar"
+        .Language => "language"
+        .WordUpdates => "wordUpdates"
+        .Keys => "keys"
+        .Vim => "vim"
+        .Paste => "paste"
+        .Speed => "speed"
+        .Mouse => "mouse"
+        .Select => "select"
+        .Deselect => "deselect"
+        .Right => "right"
+        .Finder => "finder"
+        .Close => "close"
+        .OpenFiles => "openFiles"
+        .Editor => "editor"
+        .Voice => "voice"
+        .Microphone => "microphone"
+        .Speaker => "speaker"
+        .VoiceStart => "voiceStart"
+        .Recaps => "recaps"
+        .AutoRecap => "auto_recap"
+        .Names => "names"
+        .Layout => "layout"
+        .Scope => "scope"
+        .ResumeFolder => "resumeFolder"
+        .Provider => "provider"
+        .Summary => "summary"
+        .Panes => "panes"
+        .SessionsWidth => "sessionsWidth"
+        .InspectorWidth => "inspectorWidth"
+        .Recent => "recent"
+        .FinishedAgents => "finishedAgents"
+    }
+}
+pub fn key_of(name: str) -> Option<Key> {
+    match name {
+        "theme" => .Some(.Theme)
+        "density" => .Some(.Density)
+        "effects" => .Some(.Effects)
+        "tips" => .Some(.Tips)
+        "colors" => .Some(.Colors)
+        "status" => .Some(.Status)
+        "title" => .Some(.Title)
+        "activity" => .Some(.Activity)
+        "timestamps" => .Some(.Timestamps)
+        "diff" => .Some(.Diff)
+        "diffLines" => .Some(.DiffLines)
+        "images" => .Some(.Images)
+        "pet" => .Some(.Pet)
+        "petMessages" => .Some(.PetMessages)
+        "notify" => .Some(.Notify)
+        "when" => .Some(.When)
+        "progress" => .Some(.Progress)
+        "test" => .Some(.Test)
+        "spell" => .Some(.Spell)
+        "spelling" => .Some(.Spelling)
+        "grammar" => .Some(.Grammar)
+        "language" => .Some(.Language)
+        "wordUpdates" => .Some(.WordUpdates)
+        "keys" => .Some(.Keys)
+        "vim" => .Some(.Vim)
+        "paste" => .Some(.Paste)
+        "speed" => .Some(.Speed)
+        "mouse" => .Some(.Mouse)
+        "select" => .Some(.Select)
+        "deselect" => .Some(.Deselect)
+        "right" => .Some(.Right)
+        "finder" => .Some(.Finder)
+        "close" => .Some(.Close)
+        "openFiles" => .Some(.OpenFiles)
+        "editor" => .Some(.Editor)
+        "voice" => .Some(.Voice)
+        "microphone" => .Some(.Microphone)
+        "speaker" => .Some(.Speaker)
+        "voiceStart" => .Some(.VoiceStart)
+        "recaps" => .Some(.Recaps)
+        "auto_recap" => .Some(.AutoRecap)
+        "names" => .Some(.Names)
+        "layout" => .Some(.Layout)
+        "scope" => .Some(.Scope)
+        "resumeFolder" => .Some(.ResumeFolder)
+        "provider" => .Some(.Provider)
+        "summary" => .Some(.Summary)
+        "panes" => .Some(.Panes)
+        "sessionsWidth" => .Some(.SessionsWidth)
+        "inspectorWidth" => .Some(.InspectorWidth)
+        "recent" => .Some(.Recent)
+        "finishedAgents" => .Some(.FinishedAgents)
+        _ => .None
+    }
+}
+
+// UI values belong to this frontend. A shared key is written only via Codex.
+pub struct Setting {
+    group: str, name: str, key: Key, options: Vec<str>
+    selected: u64 = 0
+    shared: str = ""
+    action: str = ""
+    // Holds any text, such as the name of a device, as its only option.
+    free: bool = false
+    // Starts a new subject within its group, so a gap goes above it.
+    apart: bool = false
+}
+pub struct Preferences {
+    rows: Vec<Setting> = []
+    dirty: bool = false
+    file: session.Local = session.Local {}
+    // From Codex's own settings, and kept there.
+    keys: Vec<session.Remap> = []
+}
+
+pub fn pets() -> Vec<str> {
+    let names = critters.names()
+    names.push("Off")
+    names
+}
+
+// These three used to ship as custom pets. Keep their saved choices and
+// let a same-named import keep its shortcut.
+priv fn former_custom(id: str) -> str {
+    match std.text.lower(id) { "boba" => "Boba", "luma" => "Luma", "poppy" => "Poppy", _ => "" }
+}
+
+// Custom pets have a stored value of custom:ID, like stock Codex.
+pub fn Preferences.pet(p: Preferences,arg: str) -> str {
+    let key = std.text.lower(arg.trim())
+    match key {
+        "disable" | "disabled" | "hide" | "hidden" | "none" => return "Off"
+        "null-signal" => return "Null Signal"
+        _ => ()
+    }
+    for pet in p.options(.Pet) {
+        let low = std.text.lower(pet)
+        if low == key || low == "custom:$key" { return pet.clone() }
+    }
+    if key.starts_with("custom:") { return former_custom(key[7..]) }
+    ""
+}
+
+pub fn defaults() -> Preferences {
+    let p = Preferences {}
+    p.rows.push(Setting { group: "Appearance", name: "Theme", key: .Theme, options: ["Auto", "Monokai", "Midnight", "Umber", "Rose", "Harbor", "Blood", "Paper", "Linen", "Terminal"] })
+    p.rows.push(Setting { group: "Appearance", name: "Reading density", key: .Density, options: ["Comfortable", "Spacious", "Compact"] })
+    p.rows.push(Setting { group: "Appearance", name: "Effects", key: .Effects, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Appearance", name: "Tips", key: .Tips, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Appearance", name: "Status line colors", key: .Colors, options: ["On", "Off"], apart: true })
+    p.rows.push(Setting { group: "Appearance", name: "Status line display", key: .Status, options: ["Full", "Compact", "Hidden"] })
+    p.rows.push(Setting { group: "Appearance", name: "Terminal title display", key: .Title, options: ["Project", "Session", "Off"] })
+    p.rows.push(Setting { group: "Appearance", name: "Tool activity", key: .Activity, options: ["Summary", "One line each", "Full"], apart: true })
+    p.rows.push(Setting { group: "Appearance", name: "Timestamps", key: .Timestamps, options: ["On","Off"] })
+    p.rows.push(Setting { group: "Appearance", name: "Diff layout", key: .Diff, options: ["Auto", "Unified", "Split"] })
+    p.rows.push(Setting { group: "Appearance", name: "Long diff lines", key: .DiffLines, options: ["Wrap", "Scroll"] })
+    p.rows.push(Setting { group: "Appearance", name: "Inline images", key: .Images, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Appearance", name: "Terminal pet", key: .Pet, options: pets(), apart: true })
+    p.rows.push(Setting { group: "Appearance", name: "Pet messages", key: .PetMessages, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Notifications", name: "Notifications", key: .Notify, options: ["Off", "Bell", "Desktop"] })
+    p.rows.push(Setting { group: "Notifications", name: "Notify when", key: .When, options: ["Unfocused", "Always"] })
+    p.rows.push(Setting { group: "Notifications", name: "Turn status in tab", key: .Progress, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Notifications", name: "Test notification", key: .Test, options: ["Play"], action: "test" })
+    p.rows.push(Setting { group: "Input", name: "Writing assistance", key: .Spell, options: ["Live", "Manual", "Off"] })
+    p.rows.push(Setting { group: "Input", name: "Spelling", key: .Spelling, options: ["On","Off"] })
+    p.rows.push(Setting { group: "Input", name: "Grammar", key: .Grammar, options: ["On","Off"] })
+    p.rows.push(Setting { group: "Input", name: "Writing language", key: .Language, options: ["Automatic"], action: "Writing language", free: true })
+    p.rows.push(Setting { group: "Input", name: "Update word lists", key: .WordUpdates, options: ["Automatic","Off"] })
+    p.rows.push(Setting { group: "Input", name: "Keyboard shortcuts", key: .Keys, options: ["Change"], action: "keymap", apart: true })
+    p.rows.push(Setting { group: "Input", name: "Start in Vim mode", key: .Vim, options: ["Off", "On"] })
+    p.rows.push(Setting { group: "Input", name: "Show large paste notice", key: .Paste, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Input", name: "Mouse scroll speed", key: .Speed, options: ["3", "1", "2", "5", "8"] })
+    p.rows.push(Setting { group: "Input", name: "Mouse tracking", key: .Mouse, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Input", name: "Copy on select", key: .Select, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Input", name: "Deselect after copy", key: .Deselect, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Input", name: "Right-click paste", key: .Right, options: ["Off", "On"] })
+    p.rows.push(Setting { group: "Input", name: "File finder", key: .Finder, options: ["Auto", "Blood", "Git", "Tracked"], apart: true })
+    p.rows.push(Setting { group: "Input", name: "Close Commands after selection", key: .Close, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Input", name: "Open files", key: .OpenFiles, options: ["Preview", "Editor"], apart: true })
+    p.rows.push(Setting { group: "Input", name: "Editor command", key: .Editor, options: ["Automatic"], action: "Editor command", free: true })
+    p.rows.push(Setting { group: "Input", name: "Voice", key: .Voice, options: ["Choose"], action: "Voice", apart: true })
+    p.rows.push(Setting { group: "Input", name: "Voice microphone", key: .Microphone, options: ["Default"], action: "Voice microphone", free: true })
+    p.rows.push(Setting { group: "Input", name: "Voice speaker", key: .Speaker, options: ["Default"], action: "Voice speaker", free: true })
+    p.rows.push(Setting { group: "Input", name: "Voice starts", key: .VoiceStart, options: ["Listening", "Muted"] })
+    p.rows.push(Setting { group: "Sessions", name: "Show thread load summary", key: .Recaps, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Sessions", name: "Automatic recaps", key: .AutoRecap, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Sessions", name: "Automatic names", key: .Names, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Sessions", name: "Session picker layout", key: .Layout, options: ["Preview", "List"], apart: true })
+    p.rows.push(Setting { group: "Sessions", name: "Resume directory", key: .Scope, options: ["Project", "All"] })
+    p.rows.push(Setting { group: "Sessions", name: "Folder of an opened session", key: .ResumeFolder, options: ["Ask", "Session", "Current"] })
+    p.rows.push(Setting { group: "Sessions", name: "Model providers", key: .Provider, options: ["Open"], action: "provider", apart: true })
+    p.rows.push(Setting { group: "Sessions", name: "Reasoning summary", key: .Summary, options: ["auto", "concise", "detailed", "none"], shared: "model_reasoning_summary" })
+    p.rows.push(Setting { group: "Workspace",name: "Panes",key: .Panes,options: ["Auto","Chat only","Sessions","Inspector","Both"] })
+    p.rows.push(Setting { group: "Workspace",name: "Sessions width",key: .SessionsWidth,options: ["Auto","24","27","30","32","36","40","42","48","56"] })
+    p.rows.push(Setting { group: "Workspace",name: "Inspector width",key: .InspectorWidth,options: ["Auto","26","28","31","34","38","42","48","56","64","72"] })
+    p.rows.push(Setting { group: "Workspace",name: "Show recent sessions",key: .Recent,options: ["On","Off"], apart: true })
+    p.rows.push(Setting { group: "Workspace",name: "Show completed agents",key: .FinishedAgents,options: ["On","Off"] })
+    p
+}
+
+pub fn Preferences.value(p: Preferences, key: Key) -> str {
+    for r in p.rows { if r.key == key { return r.options[r.selected].clone() } }
+    ""
+}
+pub fn Preferences.options(p: Preferences,key: Key) -> Vec<str> {
+    for r in p.rows { if r.key == key { return r.options.clone() } }
+    []
+}
+pub fn Preferences.on(p: Preferences, key: Key) -> bool { p.value(key) == "On" }
+// Whether calls start as one line each.
+pub fn Preferences.folded(p: Preferences) -> bool { p.value(.Activity) != "Full" }
+pub fn Preferences.set(mut p: Preferences, key: Key, value: str) {
+    for i in 0..p.rows.len() {
+        if p.rows[i].key != key { continue }
+        if p.rows[i].free { p.rows[i].options = [value.clone()]; p.dirty = true; return }
+        for j in 0..p.rows[i].options.len() {
+            if std.text.lower(p.rows[i].options[j]) == std.text.lower(value) {
+                p.rows[i].selected = j
+                p.dirty = true
+                return
+            }
+        }
+    }
+}
+// Shows a value that is stored elsewhere.
+pub fn Preferences.show(mut p: Preferences,key: Key,value: str) {
+    for r in mut p.rows { if r.key == key && !value.is_empty() { r.options = [value.clone()]; r.selected = 0 } }
+}
+// One plain sentence for each setting.
+pub fn about(key: Key) -> str {
+    match key {
+        .Theme => "Colors for the whole window. Auto follows the terminal's background."
+        .Density => "Space around messages, tools and the composer."
+        .Effects => "The spinner, pet movement, the voice wave and short transitions."
+        .Tips => "Suggestions on the welcome screen."
+        .Colors => "Color the mode and warnings in the status line."
+        .Status => "Full adds the provider and tokens. Hidden gives the row to the chat."
+        .Title => "What your terminal shows as the name of this tab."
+        .Activity => "Summary puts finished tools on one line. Full also shows output and edits."
+        .Timestamps => "The time beside each message."
+        .Diff => "Side by side or in one column when you open a diff."
+        .DiffLines => "Wrap shows all of a line. Scroll cuts it and moves sideways."
+        .Images => "Show attached images as pictures where the terminal can."
+        .Pet => "Who keeps you company beside the composer."
+        .PetMessages => "Short remarks from the pet when a turn ends."
+        .Notify => "How to tell you that a turn ended or needs an answer."
+        .When => "Only while you are in another window, or every time."
+        .Progress => "Show working and done in the terminal's own tab."
+        .Test => "Send one now to check that it reaches you."
+        .Spell => "Check your writing as you type, on request or never."
+        .Spelling => "Mark misspelled words."
+        .Grammar => "Mark grammar mistakes."
+        .Language => "The dictionary for your writing. Automatic goes by what you write."
+        .WordUpdates => "Get new developer terms from GitHub weekly. Sends none of your text."
+        .Keys => "Change what a key does, here and in stock Codex."
+        .Vim => "Start the composer in Vim's normal mode."
+        .Paste => "Say how large a paste was. Over 1,000 characters it shows as one label either way."
+        .Speed => "Lines for each step of the wheel."
+        .Mouse => "Click, scroll and drag here. Off leaves the mouse to the terminal."
+        .Finder => "What lists the files you can add with @."
+        .Voice => "Who you hear when you talk with Codex. Saved to your account."
+        .Microphone => "What listens to you during a voice conversation."
+        .Speaker => "Where you hear Codex during a voice conversation."
+        .VoiceStart => "Muted waits for you. Hold F9 while you talk, or tap it to stay on."
+        .Recaps => "Say how much was loaded when an earlier session opens."
+        .AutoRecap => "Summarize a conversation left alone for half an hour. Uses a small model request."
+        .Names => "Name a thread after your first message and suggest names in Rename. Uses Terra at low effort when available, otherwise local text."
+        .Layout => "Preview shows details beside each session. List shows more of them."
+        .Scope => "Offer sessions from this project or from everywhere."
+        .ResumeFolder => "Where Codex works when a session began in another folder."
+        .Provider => "Start a thread with another provider."
+        .Summary => "How much of its reasoning Codex summarizes."
+        .Close => "Close the command list once a command has run."
+        .OpenFiles => "Where a linked file opens. Preview reads it here. Files too large to preview, and files that are not text, go to the editor either way."
+        .Editor => "The editor for linked files and drafts. Automatic uses VISUAL or EDITOR. Write {file}, {line} and {column} where your editor wants them."
+        .Select => "Copy as soon as you finish selecting."
+        .Deselect => "Clear the selection once it is copied."
+        .Right => "Paste with the right mouse button."
+        .Panes => "Which side panes to show when there is room."
+        .SessionsWidth => "Columns for the sessions pane."
+        .InspectorWidth => "Columns for the inspector."
+        .Recent => "List earlier sessions in the sessions pane."
+        .FinishedAgents => "Keep finished agents in the inspector."
+    }
+}
+pub fn display(v: str) -> str {
+    match v {
+        "auto" => "Auto"
+        "low" => "Low"
+        "medium" => "Medium"
+        "high" => "High"
+        "xhigh" => "Extra High"
+        "max" => "Max"
+        "ultra" => "Ultra"
+        "persistent" => "Persistent"
+        "concise" => "Concise"
+        "detailed" => "Detailed"
+        "none" => "None"
+        "inherit" => "Inherit"
+        "untrusted" => "Untrusted"
+        "on-request" => "On Request"
+        "never" => "Never"
+        _ => if v.starts_with("custom:") { v[7..].clone() } else { v.clone() }
+    }
+}
+pub fn choices(p: Preferences) -> Vec<session.Choice> {
+    let out: Vec<session.Choice> = []
+    for r in p.rows {
+        out.push(session.Choice { label: r.name.clone(), description: r.group.clone(), value: r.options[r.selected].clone() })
+    }
+    out
+}
+
+pub const UNREADABLE: str = "Can’t read your settings. ${session.KEPT}"
+@derive(Copy,std.Json)
+struct Stamp { version: u64 }
+@derive(std.Json)
+struct Saved { version: u64, values: Vec<str> }
+
+pub fn serialize(p: Preferences) -> str {
+    let values: Vec<str> = []
+    for r in p.rows {
+        if r.shared.is_empty() && (r.action.is_empty() || r.free) { values.push("${r.key.name()}=${r.options[r.selected]}") }
+    }
+    std.json.encode(Saved { version: 3, values: move values })
+}
+
+pub fn load(text: str,pets: Vec<str> = []) -> Preferences {
+    let p = defaults()
+    for r in mut p.rows {
+        if r.key != .Pet { continue }
+        let off = r.options.pop() ?? "Off"
+        for id in pets {
+            let old = former_custom(id)
+            let slot = for i in 0..r.options.len() { if r.options[i] == old { break i } } else { r.options.len() }
+            if slot < r.options.len() { r.options[slot] = "custom:$id" }
+            else { r.options.push("custom:$id") }
+        }
+        r.options.push(off)
+    }
+    let result = try std.json.decode<Saved>(text)
+    let stamp = try std.json.decode<Stamp>(text)
+    if stamp is .Ok(s) && s.version > 3 { p.file.issue = "Your settings are from a newer Forel. ${session.KEPT}" }
+    else if !text.trim().is_empty() && !(result is .Ok(_)) { p.file.issue = UNREADABLE.clone() }
+    if result is .Ok(saved) && saved.version >= 1 && saved.version <= 3 { take_saved(mut p,saved) }
+    p.dirty = false
+    p.file.base = serialize(p)
+    p.file.seen = text.clone()
+    p
+}
+priv fn take_saved(mut p: Preferences,saved: Saved) {
+    // Auto is for new installs. Settings from before it keep their look.
+    p.set(.Theme,"Monokai")
+    for pair in saved.values {
+        let cut = pair.find("=") ?? { continue }
+        // A setting that is no longer there, or one from a newer version.
+        let key = key_of(pair[0..cut]) ?? { continue }
+        let old = pair[cut+1..].clone()
+        if old.is_empty() { continue }
+        if key == .Pet { p.set(key,p.pet(old)); continue }
+        let v = if key == .Activity { activity_value(old,saved.values) } else { old }
+        // Older files store the default widths too. Those now adapt.
+        if saved.version < 3 && (key == .SessionsWidth && v == "27" || key == .InspectorWidth && v == "31") { continue }
+        p.set(key,v)
+    }
+}
+// The layout and what it folds were two settings.
+priv fn activity_value(old: str,values: Vec<str>) -> str {
+    match old {
+        "Separate" | "Compact" => "Summary"
+        "Detailed" => if values.contains("collapse=Off") { "Full" } else { "One line each" }
+        _ => old.clone()
+    }
+}
+
+// What to save when the file has `theirs`. Only settings changed in this window
+// since it last matched the file go in, so another window keeps the rest. For
+// one that both changed, the last save counts.
+pub fn merge(p: Preferences,theirs: str,pets: Vec<str>) -> str {
+    let mine = std.json.decode<Saved>(serialize(p)) ?? Saved { version:3,values:[] }
+    let old = std.json.decode<Saved>(p.file.base) ?? Saved { version:3,values:[] }
+    if theirs.trim().is_empty() { return std.json.encode(mine) }
+    let into = std.json.decode<Saved>(theirs) ?? Saved { version:0,values:[] }
+    if into.version != 3 { into = std.json.decode<Saved>(serialize(load(theirs,pets))) ?? into }
+    for pair in mine.values {
+        if old.values.contains(pair) { continue }
+        let key = pair[0..(pair.find("=") ?? { continue })+1].clone()
+        let at = for i in 0..into.values.len() { if into.values[i].starts_with(key) { break i } } else { into.values.len() }
+        if at < into.values.len() { into.values[at] = pair.clone() } else { into.values.push(pair.clone()) }
+    }
+    std.json.encode(into)
+}
+
+// Takes over the settings in a file. Those kept by Codex stay.
+pub fn Preferences.adopt(mut p: Preferences,text: str,pets: Vec<str>) {
+    let next = load(text,pets)
+    for i in 0..next.rows.len() { if !next.rows[i].shared.is_empty() && i < p.rows.len() { next.rows[i] = p.rows[i].clone() } }
+    next.keys = p.keys.clone()
+    p = move next
+}

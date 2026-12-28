@@ -1,0 +1,188 @@
+namespace desk
+
+// A linked file read in the window: opening, leaving and handing it to the editor.
+priv fn numbered(n: u64) -> str {
+    let text = ""
+    for i in 1..n+1 { text.push("let line$i = $i // the ${i}th\n") }
+    text
+}
+priv fn link_bench(cols: u64 = 108,rows: u64 = 30) -> Bench {
+    let b = idle_bench(cols,rows)
+    b.w.a.project = "/work/relay"
+    b.w.a.entries.push(session.Entry { role:.Assistant,text:"The retry is in src/client.ts:47, as you said.",turn:"u" })
+    b.w.a.version += 1
+    let _ = b.draw()
+    b
+}
+// The link that waits goes to the editor, although files open here.
+priv fn to_editor(w: Workspace) -> bool {
+    for e in w.effects { if e is .Open { editor,.. } { return editor } }
+    false
+}
+// What the runtime does with a link once it has read the file.
+priv fn deliver(mut b: Bench,text: str) -> bool {
+    let t = paint.target(b.w.link())
+    let _ = b.w.take_link()
+    let path = "/work/relay/${t.path}"
+    let shown = show_file(mut b.w,Linked { link:t.path.clone(),path:path.clone(),label:file_label(path,b.w.a.project,"/home/me"),line:t.line,col:t.col },text)
+    let _ = b.draw()
+    shown
+}
+priv fn click_link(mut b: Bench) {
+    let s = b.draw()
+    let (x,y) = for one in s.spots { if paint.is_file_link(one.link) { break (one.x,one.y) } } else { (0u64,0u64) }
+    assert y > 0
+    mouse(mut b.w,s,terminal.MOUSE_PRESS,0,x+1,y)
+    mouse(mut b.w,s,terminal.MOUSE_RELEASE,0,x+1,y)
+}
+
+test "a click on a file link opens the file here, at its line" {
+    let b = link_bench()
+    click_link(mut b)
+    let t = paint.target(b.w.link())
+    assert t.path == "src/client.ts" && t.line == 47 && !to_editor(b.w)
+    assert deliver(mut b,numbered(300))
+    let s = b.draw()
+    assert b.w.a.focus == .File && b.w.view.kind == .File
+    assert has(s,"src/client.ts") && has(s,"47 / 300") && reads(s,"let line47 = 47") && reads(s,"Open in editor")
+    // The linked line is where the cursor is, with some of what comes before it.
+    assert file_line(b.w,b.w.view.cursor) == 47 && b.w.view.top < b.w.view.cursor && b.w.view.top+b.w.view.height > b.w.view.cursor
+    assert reads(s,"let line40 = 40") && !reads(s,"let line1 = 1 ")
+    // Its number stands out from the others.
+    let marked = false
+    for r in s.runs { if r.text == "47" && r.fg == .Accent && r.bold { marked = true } }
+    assert marked
+}
+
+test "Esc leaves a preview for the same place in the conversation" {
+    let b = link_bench(108,16)
+    for i in 0..40 { b.w.a.entries.push(session.Entry { role:.Assistant,text:"Paragraph $i of a long answer.",turn:"u" }) }
+    b.w.a.version += 1
+    let _ = b.draw()
+    b.w.a.following = false
+    b.w.a.scroll = 9
+    let _ = b.draw()
+    let before = b.draw()
+    b.w.ask(.Open { link:paint.file_link("src/client.ts",12),editor:false })
+    assert deliver(mut b,numbered(60)) && b.w.a.focus == .File
+    b.tap(terminal.KEY_PAGE_DOWN)
+    b.tap('j')
+    assert file_line(b.w,b.w.view.cursor) > 12
+    b.tap(terminal.KEY_ESCAPE)
+    let after = b.draw()
+    assert b.w.a.focus == .Chat && b.w.view.kind == .Chat && b.w.a.scroll == 9 && !b.w.a.following
+    assert before.runs.len() == after.runs.len()
+    for i in 0..before.runs.len() { assert before.runs[i].text == after.runs[i].text && before.runs[i].y == after.runs[i].y }
+}
+
+test "a preview opened over a plan leads back to the plan as it was" {
+    let b = doc_bench()
+    page(mut b)
+    b.tap('j')
+    b.tap('j')
+    let (cursor,top,key) = (b.w.view.cursor,b.w.view.top,b.w.view.key.clone())
+    b.w.ask(.Open { link:paint.file_link("src/client.ts",3),editor:false })
+    assert deliver(mut b,numbered(20))
+    // A second file leads back to the same place, not to the first.
+    b.w.ask(.Open { link:paint.file_link("src/other.ts",0),editor:false })
+    assert deliver(mut b,numbered(5)) && has(b.draw(),"src/other.ts") && has(b.draw(),"1 / 5")
+    b.click(.BackDoc)
+    assert b.w.a.focus == .Plan && b.w.view.kind == .Plan && b.w.view.key == key && b.w.view.cursor == cursor && b.w.view.top == top
+}
+
+test "a preview hands its file to the editor at the line the cursor is on" {
+    let b = link_bench()
+    b.w.ask(.Open { link:paint.file_link("src/client.ts",47,9),editor:false })
+    assert deliver(mut b,numbered(300))
+    b.tap('e')
+    let t = paint.target(b.w.link())
+    assert to_editor(b.w) && t.path == "src/client.ts" && t.line == 47 && t.col == 9 && b.w.a.focus == .File
+    let _ = b.w.take_link()
+    b.tap('j')
+    b.tap('j')
+    b.click(.EditFile)
+    t = paint.target(b.w.link())
+    // The column belonged to the linked line.
+    assert to_editor(b.w) && t.line == 49 && t.col == 0
+    let _ = b.w.take_link()
+    // g goes back to the line of the link.
+    b.tap(terminal.KEY_END)
+    assert file_line(b.w,b.w.view.cursor) == 300
+    b.tap('g')
+    b.tap(terminal.KEY_ENTER)
+    assert paint.target(b.w.link()).line == 47
+}
+
+test "a long line wraps without taking a number, and the cursor keeps its line when the width changes" {
+    let b = link_bench(108,30)
+    b.w.ask(.Open { link:paint.file_link("notes.txt",3),editor:false })
+    let long = paint.repeat("word ",60)
+    assert deliver(mut b,"one\n$long\nthree\nfour\n")
+    assert b.w.file.count == 4 && b.w.view.doc.rows.len() > 4 && file_line(b.w,b.w.view.cursor) == 3
+    b.cols = 60
+    let s = b.draw()
+    assert file_line(b.w,b.w.view.cursor) == 3 && has(s,"3 / 4") && reads(s,"Open in editor")
+    // Selecting and copying work as in the other readers, without the numbers.
+    b.w.doc_select.start_row = line_row(b.w,3)
+    b.w.doc_select.end_row = line_row(b.w,4)
+    b.w.doc_select.start_col = 0
+    b.w.doc_select.end_col = 500
+    b.w.doc_select.selected = true
+    b.tap('y')
+    assert b.w.copying() == "three\nfour"
+}
+
+test "an empty file says so and a file is text only without NULs and with valid UTF-8" {
+    let b = link_bench()
+    b.w.ask(.Open { link:paint.file_link("empty.txt",4),editor:false })
+    assert deliver(mut b,"")
+    assert has(b.draw(),"This file is empty")
+    b.tap('e')
+    assert paint.target(b.w.link()).line == 0 && to_editor(b.w)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("a\r\nb\r\n")
+    assert file_text(bytes) is .Some(text) && text == "a\nb\n"
+    bytes.push_bytes([0u8])
+    assert file_text(bytes) is .None
+    let odd = std.bytes.Bytes.new()
+    odd.push_bytes([104u8,105,255,254])
+    assert file_text(odd) is .None
+}
+
+test "a file is named from its project or from the home folder" {
+    assert file_label("/work/relay/src/a.ts","/work/relay","/home/me") == "src/a.ts"
+    assert file_label("/home/me/notes/a.md","/work/relay","/home/me") == "~/notes/a.md"
+    assert file_label("/etc/hosts","/work/relay","/home/me") == "/etc/hosts" && file_label("/work/relay2/a","/work/relay","") == "/work/relay2/a"
+}
+
+test "what holds the keyboard keeps it, so the file goes to the editor" {
+    let b = doc_bench()
+    page(mut b)
+    b.tap('e')
+    assert b.w.a.focus == .Editing
+    b.w.ask(.Open { link:paint.file_link("src/client.ts",3),editor:false })
+    assert !deliver(mut b,numbered(20)) && b.w.a.focus == .Editing && b.w.view.kind == .Plan
+}
+
+test "files open here unless the setting sends them to the editor, and the editor can be named" {
+    let b = link_bench()
+    assert previews(b.w) && editor_command(b.w) == ""
+    b.w.prefs.set(.OpenFiles,"Editor")
+    assert !previews(b.w)
+    ask_editor(mut b.w)
+    assert b.w.menu == EDITOR_MENU && reads(b.draw(),"{file} {line} {column}")
+    b.paste("code --wait")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.menu.is_empty() && editor_command(b.w) == "code --wait" && b.w.prefs.dirty
+    let saved = prefs.serialize(b.w.prefs)
+    assert saved.contains("editor=code --wait") && saved.contains("openFiles=Editor")
+    let again = prefs.load(saved)
+    assert again.value(.Editor) == "code --wait" && again.value(.OpenFiles) == "Editor"
+    // What is set is there to change, and nothing gives the choice back.
+    ask_editor(mut b.w)
+    assert b.w.query.text() == "code --wait"
+    b.w.query.clear()
+    b.tap(terminal.KEY_ENTER)
+    assert editor_command(b.w) == "" && b.w.prefs.value(.Editor) == "Automatic"
+    assert prefs.load("").value(.OpenFiles) == "Preview"
+}

@@ -1,0 +1,89 @@
+namespace desk
+
+priv fn pick_setting(mut w: Workspace,key: prefs.Key) {
+    open(mut w,SETTINGS_MENU,prefs.choices(w.prefs))
+    for i in 0..w.prefs.rows.len() { if w.prefs.rows[i].key == key { w.order = [i]; w.selected = 0 } }
+    choose(mut w,false)
+    dismiss(mut w)
+}
+// The conversation in front, another one that is open, and a side chat.
+priv fn three() -> (Workspace,Sides) {
+    let w = live_composer()
+    let d = Sides { parent:w.a.thread_id.clone() }
+    let other = live_composer()
+    other.a.thread_id = "other"
+    let chat = live_composer()
+    chat.a.side.serial = 1
+    chat.a.side.parent = w.a.thread_id.clone()
+    d.mains.push(move other)
+    d.chats.push(move chat)
+    (w,d)
+}
+
+test "leaving Vim in one conversation leaves it in all of them" {
+    let (w,d) = three()
+    execute(mut w,"vim")
+    after(mut w,mut d)
+    assert w.vim_normal && d.mains[0].vim_normal && d.chats[0].vim_normal
+    d.chats[0].vim_normal = false
+    let _ = d.mains[0].prompt.insert("draft")
+    pick_setting(mut w,.Vim)
+    after(mut w,mut d)
+    for other in d.mains { assert !other.vim_normal && other.prompt.text() == "draft" }
+    press(mut d.chats[0],'x')
+    press(mut d.mains[0],'x')
+    assert d.chats[0].prompt.text() == "x" && d.mains[0].prompt.text() == "draftx"
+}
+
+test "another preference leaves the mode and the folds of a conversation alone" {
+    let (w,d) = three()
+    execute(mut w,"vim")
+    after(mut w,mut d)
+    d.mains[0].vim_normal = false
+    d.mains[0].files.list = [session.Choice { label:"a",description:"" }]
+    d.mains[0].files.loaded = true
+    d.mains[0].a.entries.push(session.Entry { role:.Tool,text:"",fold:1 })
+    d.chats[0].prefs.set(.Activity,"One line each")
+    sync_prefs(mut d.chats[0])
+    pick_setting(mut w,.Timestamps)
+    after(mut w,mut d)
+    assert !d.mains[0].vim_normal && d.mains[0].files.loaded && d.mains[0].files.list.len() == 1
+    assert d.mains[0].a.entries[d.mains[0].a.entries.len()-1].fold == 1 && d.chats[0].a.activity == .Detailed
+    // Only what starts open or folded for everyone undoes what was opened here.
+    pick_setting(mut w,.Activity)
+    after(mut w,mut d)
+    assert w.prefs.value(.Activity) == "One line each" && d.mains[0].a.entries[d.mains[0].a.entries.len()-1].fold == 1
+    pick_setting(mut w,.Activity)
+    after(mut w,mut d)
+    assert d.mains[0].a.entries[d.mains[0].a.entries.len()-1].fold == 0 && d.mains[0].files.loaded
+    // Once everyone's layout changes, the side chat follows.
+    execute(mut w,"activity","detailed")
+    after(mut w,mut d)
+    execute(mut w,"activity","compact")
+    after(mut w,mut d)
+    assert d.chats[0].a.activity == .Compact
+}
+
+test "another finder replaces the files that a conversation already had" {
+    let (w,d) = three()
+    for name in ["files","draft"] {
+        d.mains[0].files.list = [session.Choice { label:"old.txt",description:"" }]
+        d.mains[0].files.loaded = true
+        if name == "files" { d.mains[0].menu = FILES_MENU; d.mains[0].items = d.mains[0].files.list.clone(); refilter(mut d.mains[0]) }
+        else { d.mains[0].menu = ""; let _ = d.mains[0].prompt.insert("@o"); completion(mut d.mains[0]); assert d.mains[0].order.len() == 1 }
+        pick_setting(mut w,.Finder)
+        after(mut w,mut d)
+        assert d.mains[0].files.list.is_empty() && !d.mains[0].files.loaded && d.mains[0].load.files && d.mains[0].order.is_empty()
+    }
+}
+
+test "every setting is saved under the name it always had" {
+    let names = "theme density effects tips colors status title activity timestamps diff diffLines images pet petMessages notify when progress test spell spelling grammar language wordUpdates keys vim paste speed mouse select deselect right finder close openFiles editor voice microphone speaker voiceStart recaps auto_recap names layout scope resumeFolder provider summary panes sessionsWidth inspectorWidth recent finishedAgents".split(" ")
+    let rows = prefs.defaults().rows
+    assert rows.len() == names.len()
+    for i in 0..rows.len() {
+        assert rows[i].key.name() == names[i]
+        assert prefs.key_of(names[i]) is .Some(key) && key == rows[i].key
+    }
+    assert prefs.key_of("startup") is .None && prefs.key_of("") is .None && prefs.key_of("Theme") is .None
+}

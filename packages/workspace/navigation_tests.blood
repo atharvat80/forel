@@ -1,0 +1,290 @@
+namespace desk
+
+// Panes, agents, the session list and Settings.
+priv fn other_thread(name: str,busy: bool = false) -> Workspace {
+    let w = live_composer()
+    w.a.thread_id = "id-$name"
+    w.a.busy = busy
+    w.a.entries.push(session.Entry { role:.User,text:name.clone() })
+    w
+}
+priv fn quiet_bench(cols: u64 = 104,rows: u64 = 30) -> Bench {
+    let b = idle_bench(cols,rows)
+    b.w.prefs.set(.Pet,"Off")
+    b.w.a.catalog = session.Catalog { provider:b.w.a.provider.clone(),state:.Ready }
+    b.w.a.keys_asked = true
+    b
+}
+priv fn chord(mut b: Bench,code: u32) { b.tap('x',CTRL); b.tap(code) }
+priv fn earlier(mut b: Bench,count: u64) {
+    b.w.a.now_ms = 1_000_000_000
+    b.w.a.info.recent_loaded = true
+    b.w.a.info.recent_scope = b.w.prefs.value(.Scope)
+    for i in 0..count { b.w.a.info.recent.push(session.Choice { label:"Investigate the flaky websocket reconnect test $i",description:"/p",value:"old-$i",updated:900_000-i }) }
+}
+priv fn reply_list(mut b: Bench,data: str) {
+    let id = rpc_id(b.w.a.outbox[b.w.a.outbox.len()-1])
+    b.ask("{\"id\":$id,\"result\":$data}")
+}
+
+test "the highlight leaves the colors of the context bar alone" {
+    let b = quiet_bench(160,48)
+    b.w.a.usage.context = .Some(10_000)
+    b.w.a.usage.capacity = .Some(100_000)
+    b.w.a.usage.last_input = .Some(9_000)
+    b.w.a.usage.last_cached = .Some(6_000)
+    b.w.a.usage.last_output = .Some(1_000)
+    b.d.panes.focus = "right"
+    b.d.panes.right.seek = "tokens"
+    let _ = b.draw()
+    let swatches = 0u64
+    for r in b.draw().runs { if r.text.starts_with("█") && r.x > 120 { swatches += 1; assert r.bg == .Panel } }
+    assert swatches >= 3 && b.d.panes.right.lines[b.d.panes.right.cursor].value == "tokens"
+}
+
+test "toggling a pane twice keeps the automatic layout" {
+    for cols in [120u64,140] {
+        let keys: Vec<u32> = [']','[']
+        for code in keys {
+            let b = quiet_bench(cols)
+            let (left,right) = (b.d.panes.dock_left,b.d.panes.dock_right)
+            chord(mut b,code)
+            assert b.d.panes.dock_left != left || b.d.panes.dock_right != right
+            chord(mut b,code)
+            assert b.d.panes.dock_left == left && b.d.panes.dock_right == right
+            assert b.w.prefs.value(.Panes) == "Auto"
+        }
+    }
+    // One change is a choice and stays.
+    let b = quiet_bench(140)
+    chord(mut b,'[')
+    assert b.w.prefs.value(.Panes) == "Inspector"
+}
+
+test "dragging a divider stops where the pane stops growing" {
+    let b = quiet_bench(108)
+    b.d.panes.resize = "left"
+    adjust_width(mut b.w,mut b.d,60,108)
+    assert b.w.prefs.value(.SessionsWidth) == "Auto" && b.w.prefs.value(.Panes) == "Auto"
+    let c = quiet_bench(120)
+    c.d.panes.resize = "left"
+    adjust_width(mut c.w,mut c.d,60,120)
+    let _ = c.draw()
+    assert c.d.panes.dock_left == 30 && c.w.prefs.value(.SessionsWidth) == "30" && c.w.prefs.value(.Panes) == "Auto"
+    let d = quiet_bench(160)
+    let right = d.d.panes.dock_right
+    d.d.panes.resize = "left"
+    adjust_width(mut d.w,mut d.d,70,160)
+    let _ = d.draw()
+    assert d.d.panes.dock_right == right && d.d.panes.dock_left > 30
+    assert d.w.prefs.value(.SessionsWidth) == "${d.d.panes.dock_left-1}"
+}
+
+test "another thread that waits for you shows at every size" {
+    for rows in [14u64,17,30] {
+        let b = quiet_bench(80,rows)
+        let other = other_thread("Ship it",true)
+        engine.receive(mut other.a,RUN.replace("\"threadId\":\"t\"","\"threadId\":\"id-Ship it\""))
+        b.d.mains.push(move other)
+        sync_threads(mut b.w,mut b.d)
+        assert reads(b.draw(),"Needs input")
+        assert turn_state(b.w).0 == .Waiting
+        let panel = sessions_panel(b.w,b.d,40)
+        for row in panel.lines { assert !row.label.contains("Working") && !paint.row_text(row.visual).contains("Working") }
+    }
+}
+
+priv fn stored(i: u64) -> str { "{\"id\":\"s$i\",\"name\":\"Session $i\",\"cwd\":\"/work\",\"updatedAt\":${1_000_000-3600*(i+1)}}" }
+test "resume loads more and searches every session" {
+    let b = quiet_bench()
+    b.w.a.now_ms = 1_000_000_000
+    b.write("/resume")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.menu == engine.RESUME_MENU
+    reply_list(mut b,"{\"data\":[${stored(0)},${stored(1)}],\"nextCursor\":\"c1\"}")
+    let s = b.draw()
+    assert has(s,"Load more…") && has(s,"1h") && !has(s,"/work") && reads(s,"Resume    1 / 2+")
+    b.tap(terminal.KEY_DOWN)
+    b.tap(terminal.KEY_DOWN)
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.menu == engine.RESUME_MENU && b.w.a.outbox[b.w.a.outbox.len()-1].contains("\"cursor\":\"c1\"")
+    reply_list(mut b,"{\"data\":[${stored(2)}],\"nextCursor\":\"c2\"}")
+    assert b.w.order.len() == 4 && b.w.items[b.w.order[b.w.selected]].label == "Session 2"
+    // Older sessions are found by asking Codex once you pause.
+    let sent = b.w.a.outbox.len()
+    b.write("ancient")
+    assert b.w.a.outbox.len() == sent
+    let _ = tick_panes(mut b.w,mut b.d,b.now)
+    b.wait(250)
+    let _ = tick_panes(mut b.w,mut b.d,b.now)
+    assert b.w.a.outbox.len() == sent+1 && b.w.a.outbox[sent].contains("\"searchTerm\":\"ancient\"")
+    reply_list(mut b,"{\"data\":[{\"id\":\"01a14e18-3338-7042-9283-db218d68faa5\",\"name\":\"The ancient one\",\"cwd\":\"/work\",\"updatedAt\":5}],\"nextCursor\":null}")
+    assert b.w.order.len() == 1 && has(b.draw(),"The ancient one")
+    b.tap(terminal.KEY_ENTER)
+    let last = b.w.a.outbox[b.w.a.outbox.len()-1].clone()
+    // Its folder comes first, in case it is not the one in use.
+    assert last.contains("thread/read") && last.contains("01a14e18-3338")
+    let id = b.w.a.rpc[0].id.clone()
+    engine.receive(mut b.w.a,"{\"id\":$id,\"result\":{\"thread\":{\"id\":\"01a14e18-3338-7042-9283-db218d68faa5\",\"cwd\":\"/work\"}}}")
+    engine.folder_found(mut b.w.a,"/work",["/work"])
+    engine.receive(mut b.w.a,"{\"id\":${b.w.a.rpc[0].id},\"result\":{\"config\":{\"projects\":{\"/work\":{\"trust_level\":\"trusted\"}}}}}")
+    last = b.w.a.outbox[b.w.a.outbox.len()-1].clone()
+    assert last.contains("thread/resume") && !last.contains("cwd")
+}
+
+test "Settings shows what a test notification did" {
+    let b = quiet_bench()
+    b.write("/settings")
+    b.tap(terminal.KEY_ENTER)
+    b.write("test notif")
+    b.tap(terminal.KEY_ENTER)
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.asks(.Ring)
+    b.w.a.hint = "No desktop notifications here. Rang the bell."
+    // In the dialog, not in the conversation behind it.
+    let title = 0u64
+    let told = 0u64
+    let s = b.draw()
+    for i in 0..s.runs.len() {
+        if s.runs[i].text == " Settings " { title = i }
+        if s.runs[i].text.contains("No desktop notifications here. Rang the bell.") { told = i }
+    }
+    assert title > 0 && told > title
+}
+
+test "an agent's row keeps its controls apart at every width and drops them when narrow" {
+    for cols in 36u64..80 {
+        let b = team_bench(.Running,cols)
+        b.w.pane_action = "agents"
+        pane_actions(mut b.w,mut b.d)
+        let s = b.draw()
+        let stop = hit_of(s,.Team(.Stop))
+        assert b.w.team.open && reads(s,"Scout") && (stop.action == .None || stop.x+stop.w < hit_of(s,.Team(.Message)).x)
+        b.tap('i')
+        assert b.w.team.confirm == "one" && has(b.draw(),"n Keep")
+    }
+}
+
+test "a list that goes on says how much is below" {
+    let b = quiet_bench(80,18)
+    b.write("/settings")
+    b.tap(terminal.KEY_ENTER)
+    assert has(b.draw()," more ")
+    b.tap(terminal.KEY_END)
+    assert !has(b.draw()," more ")
+}
+
+test "open threads are listed by title" {
+    let b = quiet_bench()
+    b.d.mains.push(other_thread("Fix the login"))
+    chord(mut b,'b')
+    let s = b.draw()
+    assert has(s,"Fix the login") && !has(s,"id-Fix the login")
+}
+
+test "a drawer shows messages while it is open" {
+    let b = quiet_bench(80)
+    chord(mut b,'i')
+    assert b.d.panes.drawer
+    b.w.a.hint = "Copied"
+    assert reads(b.draw(),"Copied")
+    b.tap(terminal.KEY_DOWN)
+    assert !reads(b.draw(),"Copied")
+    let c = quiet_bench(80)
+    chord(mut c,'q')
+    assert reads(c.draw(),"No pending questions") && c.d.panes.focus.is_empty()
+}
+
+test "the session list shows whole names and keeps your place" {
+    let b = quiet_bench(120,30)
+    earlier(mut b,40)
+    b.w.a.info.recent_cursor = "c"
+    chord(mut b,'b')
+    assert reads(b.draw(),"New thread")
+    let name = "Investigate the flaky websocket reconnect test 0"
+    assert !reads(b.draw(),name)
+    for i in 0..b.d.panes.left.lines.len() { if b.d.panes.left.lines[i].value == "old-0" { b.d.panes.left.cursor = i } }
+    assert reads(b.draw(),name)
+    let at = 0u64
+    for i in 0..b.d.panes.left.lines.len() { if b.d.panes.left.lines[i].action == "more" { at = i } }
+    b.d.panes.left.cursor = at
+    b.tap(terminal.KEY_ENTER)
+    assert has(b.draw(),"  Loading…") && !has(b.draw(),"  Load more…")
+    reply_list(mut b,"{\"data\":[{\"id\":\"new-a\",\"name\":\"First new\",\"updatedAt\":5},{\"id\":\"new-b\",\"name\":\"Second\",\"updatedAt\":4}],\"nextCursor\":\"d\"}")
+    let _ = b.draw()
+    assert b.d.panes.left.lines[b.d.panes.left.cursor].value == "new-a"
+}
+
+test "Settings explains every option in full and takes Space, Home and End" {
+    let b = quiet_bench(80,24)
+    b.w.prefs.dirty = false
+    b.write("/settings")
+    b.tap(terminal.KEY_ENTER)
+    let s = b.draw()
+    assert reads(s,"Colors for the whole window.") && reads(s,"background.")
+    let density = b.w.prefs.value(.Tips)
+    b.tap(terminal.KEY_DOWN)
+    b.tap(terminal.KEY_DOWN)
+    b.tap(terminal.KEY_DOWN)
+    b.tap(' ')
+    assert b.w.query.is_empty() && b.w.prefs.value(.Tips) != density
+    b.tap(terminal.KEY_END)
+    assert b.w.selected == b.w.order.len()-1
+    b.tap(terminal.KEY_HOME)
+    assert b.w.selected == 0
+}
+
+test "small labels say what is true" {
+    let b = quiet_bench(108,26)
+    let s = b.draw()
+    assert has(s,"Ctrl-P commands") && !has(s,"ctrl-p commands")
+    open(mut b.w,TERMINALS_MENU,[session.Choice { label:"npm run dev",description:"/work",value:"7" }])
+    assert !reads(b.draw(),"↵ Select") && reads(b.draw(),"/stop")
+    dismiss(mut b.w)
+    b.w.a.inbox.push(session.Pending { id:"q",title:"Question",details:"",
+        questions:[session.Question { id:"a",question:"One?",isSecret:.None,options:.None },session.Question { id:"b",question:"Two?",isSecret:.None,options:.None }] })
+    assert reads(b.draw(),"2 questions")
+}
+
+test "a margin surrounds the window where there is room, and clicks still land" {
+    for (density,rows,inset) in [("Comfortable",40u64,1u64),("Spacious",26,1),("Comfortable",25,0),("Compact",40,0)] {
+        let w = fixture()
+        let d = Sides {}
+        w.prefs.set(.Theme,"Midnight")
+        w.prefs.set(.Density,density)
+        let s = screen(mut w,mut d,160,rows)
+        assert s.inset == inset && s.rows+2*inset == rows
+        let last = 0u64
+        let title = rows
+        for r in s.runs {
+            assert r.y+r.h <= rows
+            if r.text.is_empty() { continue }
+            assert r.y >= inset && r.y < rows-inset
+            last = paint.max(last,r.y)
+            if r.text == "Inspector" { title = r.y }
+        }
+        assert title == inset && last == rows-1-inset
+        // The footer is drawn lower than its hit, and a click there finds it.
+        let keys = picker_hit(s,0,.Palette)
+        let ev = terminal.Event.Mouse { kind:terminal.MOUSE_PRESS,button:0,col:(keys.x+d.panes.dock_left).to_u32(),row:(rows-1).to_u32(),mods:0,sub_x:0,sub_y:0 }
+        dispatch(mut w,mut d,s,ev,std.bytes.Bytes.new())
+        assert w.menu == COMMANDS_MENU
+    }
+}
+
+test "every agent row says that it opens, and a click there does" {
+    let w = fixture()
+    let d = Sides {}
+    for cols in 48u64..180 {
+        let shown = windows(mut w,mut d,cols,60)
+        let rows = 0u64
+        // However long its text is, the end of the row stays.
+        for r in shown.runs { if r.text == "Open" || r.text.ends_with("   Open") { rows += 1 } }
+        assert rows == 3
+    }
+    let s = windows(mut w,mut d,140,40)
+    let hit = picker_hit(s,session.agent_index(w.a,"nova"),.ShowAgent)
+    let ev = terminal.Event.Mouse { kind:terminal.MOUSE_PRESS,button:0,col:(hit.x+hit.w-2+d.panes.dock_left).to_u32(),row:hit.y.to_u32(),mods:0,sub_x:0,sub_y:0 }
+    dispatch(mut w,mut d,s,ev,std.bytes.Bytes.new())
+    assert d.panes.reader && w.a.info.selected == "nova"
+}

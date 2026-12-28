@@ -1,0 +1,355 @@
+namespace desk
+
+pub struct Spell {
+    snapshot: str = ""
+    generation: u64 = 0
+    due: u64 = 0
+    mode: str = ""
+    plan: bool = false
+    note: bool = false
+    words: bool = true
+    grammar: bool = true
+    language: str = ""
+    manual: bool = false
+    // Empty until the current text has been checked.
+    source: str = ""
+    issues: Vec<session.Typo> = []
+    // Skipped once, at these places. They move with the text.
+    skipped: Vec<session.Typo> = []
+    // For this session, and what the runtime read from the saved lists.
+    ignored: Vec<str> = []
+    saved: Vec<str> = []
+    selected: u64 = 0
+    // The text changed, but its next check has no time yet.
+    fresh: bool = false
+    // Until then the word at the caret counts as unfinished.
+    quiet: u64 = 0
+    // The list beside the selected issue, its row and whether it shows the
+    // ways to ignore a word.
+    open: bool = false
+    more: bool = false
+    choice: u64 = 0
+    // Until then Enter and Tab still belong to the list that just closed.
+    settled: u64 = 0
+    // Going through all issues, how many are behind us and which of them can
+    // come back.
+    review: bool = false
+    done: u64 = 0
+    trail: Vec<session.Typo> = []
+    // Requests to the runtime: suggestions for the selected issue, a word to
+    // keep and the installed languages.
+    wanted: bool = false
+    keep: str = ""
+    keep_here: bool = false
+    list_languages: bool = false
+    languages: Vec<session.Language> = []
+    listed: bool = false
+    // Said once that nothing can check this text.
+    told: bool = false
+}
+priv fn caret_word(s: Spell) -> composer.Word { if s.quiet != 0 { .Unfinished } else { .Finished } }
+const CHECK_AFTER: u64 = 150_000_000
+const UNFINISHED: u64 = 1_000_000_000
+const CHECK_LIMIT: u64 = 65536
+const ANY_LANGUAGE: str = "Automatic"
+
+priv fn written(w: Workspace) -> str {
+    if w.spell.note { w.note.text() } else if w.spell.plan { w.draft.text() } else { w.prompt.text() }
+}
+priv fn same_place(w: Workspace) -> bool {
+    let note = !w.feedback.writing.is_empty()
+    w.spell.note == note && w.spell.plan == (w.a.focus == .Editing && !note)
+}
+priv fn ignores(w: Workspace,word: str) -> bool {
+    let low = std.text.lower(word)
+    w.spell.ignored.contains(low) || w.spell.saved.contains(low)
+}
+priv fn known_fixes(issue: session.Typo) -> bool { issue.ready || issue.grammar || !issue.guesses.is_empty() }
+
+// Issues stay where their words are while the text around them changes. One
+// goes when an edit reaches into its word or adds to it.
+priv fn shift(mut list: Vec<session.Typo>,text: str,at: u64,gone: u64,added: u64) {
+    let kept: Vec<session.Typo> = []
+    for one in list {
+        let next = one.clone()
+        if one.offset >= at+gone { next.offset = one.offset-gone+added }
+        else if one.offset+one.word.len() > at { continue }
+        let end = next.offset+next.word.len()
+        if end > text.len() || !text.is_char_boundary(next.offset) || !text.is_char_boundary(end) || text[next.offset..end] != next.word { continue }
+        if end == at && end < text.len() && in_word(text.byte(end)) { continue }
+        if next.offset == at+added && next.offset > 0 && in_word(text.byte(next.offset-1)) { continue }
+        kept.push(move next)
+    }
+    list = move kept
+}
+priv fn in_word(c: u8) -> bool { c >= 128 || c == '_' || std.text.is_ascii_alnum(c) }
+priv fn moved(mut w: Workspace,text: str,at: u64,gone: u64,added: u64) {
+    shift(mut w.spell.issues,text,at,gone,added)
+    shift(mut w.spell.skipped,text,at,gone,added)
+    shift(mut w.spell.trail,text,at,gone,added)
+    w.spell.snapshot = text.clone()
+    w.spell.generation += 1
+    w.spell.source = ""
+    w.spell.manual = false
+    w.spell.wanted = false
+    w.spell.fresh = true
+}
+priv fn follow_text(mut w: Workspace,text: str) {
+    let old = w.spell.snapshot.clone()
+    let short = paint.min(old.len(),text.len())
+    let start = 0u64
+    while start < short && old.byte(start) == text.byte(start) { start += 1 }
+    let tail = 0u64
+    while tail < short-start && old.byte(old.len()-tail-1) == text.byte(text.len()-tail-1) { tail += 1 }
+    close_fixes(mut w)
+    moved(mut w,text,start,old.len()-tail-start,text.len()-tail-start)
+}
+priv fn rewrite(mut w: Workspace,from: u64,to: u64,text: str) {
+    if w.spell.note { let _ = w.note.replace_range(from,to,text) }
+    else if w.spell.plan { let _ = w.draft.replace_range(from,to,text) }
+    else { let _ = w.prompt.replace_range(from,to,text) }
+}
+priv fn drop_word(mut w: Workspace,word: str) {
+    let low = std.text.lower(word)
+    let kept: Vec<session.Typo> = []
+    for one in w.spell.issues { if std.text.lower(one.word) != low { kept.push(one.clone()) } }
+    w.spell.issues = move kept
+    let trail: Vec<session.Typo> = []
+    for one in w.spell.trail { if std.text.lower(one.word) != low { trail.push(one.clone()) } }
+    w.spell.trail = move trail
+}
+// Puts an issue in its place, unless it is there already.
+priv fn insert_issue(mut w: Workspace,issue: session.Typo) -> u64 {
+    let at = for j in 0..w.spell.issues.len() { if w.spell.issues[j].offset >= issue.offset { break j } } else { w.spell.issues.len() }
+    if at < w.spell.issues.len() && w.spell.issues[at].offset == issue.offset && w.spell.issues[at].word == issue.word { return at }
+    w.spell.issues.push(issue.clone())
+    let k = w.spell.issues.len()-1
+    while k > at { w.spell.issues[k] = w.spell.issues[k-1].clone(); k -= 1 }
+    w.spell.issues[at] = issue.clone()
+    at
+}
+// Back to the last issue that this review skipped.
+priv fn unskip(mut w: Workspace) {
+    let issue = w.spell.trail.pop() ?? { return }
+    let kept: Vec<session.Typo> = []
+    for one in w.spell.skipped { if one.offset != issue.offset || one.word != issue.word { kept.push(one.clone()) } }
+    w.spell.skipped = move kept
+    w.spell.done = paint.sub(w.spell.done,1)
+    let at = insert_issue(mut w,issue)
+    suggest(mut w,at,true)
+}
+
+priv fn apply_suggestion(mut w: Workspace,value: str) {
+    let i = w.spell.selected
+    if i >= w.spell.issues.len() { return }
+    if written(w) != w.spell.snapshot || !same_place(w) { return }
+    let issue = w.spell.issues[i].clone()
+    let end = issue.offset+issue.word.len()
+    let before = w.spell.issues.len()
+    // Where the review goes on.
+    let from = end
+    if value.starts_with("fix/") {
+        let fix = value[4..].clone()
+        rewrite(mut w,issue.offset,end,fix)
+        moved(mut w,written(w),issue.offset,issue.word.len(),fix.len())
+        from = issue.offset+fix.len()
+    } else if value.starts_with("all/") {
+        from = replace_all(mut w,issue.word,value[4..].clone(),end)
+    } else if value == "skip" {
+        w.spell.skipped.push(issue.clone())
+        w.spell.trail.push(issue.clone())
+        let _ = w.spell.issues.remove(i) ?? { return }
+    } else {
+        // Also when the word can't be saved, it stays quiet until we quit.
+        w.spell.ignored.push(std.text.lower(issue.word))
+        drop_word(mut w,issue.word)
+        if value != "ignore" { w.spell.keep = issue.word.clone(); w.spell.keep_here = value == "project" }
+    }
+    if !w.spell.review { close_fixes(mut w); return }
+    if w.spell.issues.is_empty() { close_fixes(mut w); w.a.hint = "Checked everything"; return }
+    w.spell.done += paint.max(1,paint.sub(before,w.spell.issues.len()))
+    let next = for j in 0..w.spell.issues.len() { if w.spell.issues[j].offset >= from { break j } } else { 0u64 }
+    suggest(mut w,next,true)
+}
+// One edit over the whole stretch, so one undo takes it back. Returns where
+// the text after the word at end begins now.
+priv fn replace_all(mut w: Workspace,word: str,fix: str,end: u64) -> u64 {
+    let text = w.spell.snapshot.clone()
+    let places: Vec<u64> = []
+    for one in w.spell.issues { if !one.grammar && one.word == word { places.push(one.offset) } }
+    if places.is_empty() { return end }
+    let first = places[0]
+    let stop = places[places.len()-1]+word.len()
+    let out = ""
+    let at = first
+    let now = end
+    for place in places {
+        out.push(text[at..place])
+        out.push(fix)
+        at = place+word.len()
+        if at <= end { now = now-word.len()+fix.len() }
+    }
+    rewrite(mut w,first,stop,out)
+    // Each place moves on its own, so issues between them stay.
+    let done = text.clone()
+    let k = places.len()
+    while k > 0 {
+        k -= 1
+        done = "${done[0..places[k]]}$fix${done[places[k]+word.len()..]}"
+        moved(mut w,done,places[k],word.len(),fix.len())
+    }
+    now
+}
+
+priv fn review_spelling(mut w: Workspace) {
+    w.spell.manual = false
+    if !w.menu.is_empty() || !w.a.requests.is_empty() || w.a.focus == .Confirm { return }
+    if w.spell.source == "Unavailable" { w.a.hint = "Spelling service unavailable"; return }
+    if w.spell.issues.is_empty() { w.a.hint = "No spelling or grammar issues"; return }
+    let caret = if w.spell.note { w.note.caret() } else if w.spell.plan { w.draft.caret() } else { w.prompt.caret() }
+    let next = 0u64
+    for i in 0..w.spell.issues.len() {
+        let issue = w.spell.issues[i]
+        if issue.offset+issue.word.len() >= caret { next = i; break }
+    }
+    w.spell.done = 0
+    w.spell.trail.clear()
+    w.spell.quiet = 0
+    suggest(mut w,next,true)
+}
+
+// Called after pending paste/editor effects, before painting or checking replies.
+pub fn schedule_spelling(mut w: Workspace,now: u64) {
+    let words = w.prefs.on(.Spelling)
+    let grammar = w.prefs.on(.Grammar)
+    let mode = if words || grammar { w.prefs.value(.Spell) } else { "Off" }
+    let language = w.prefs.value(.Language)
+    let note = !w.feedback.writing.is_empty()
+    let plan = w.a.focus == .Editing && !note
+    let text = if note { w.note.text() } else if plan { w.draft.text() } else { w.prompt.text() }
+    if w.spell.mode != mode || w.spell.plan != plan || w.spell.note != note || w.spell.words != words || w.spell.grammar != grammar || w.spell.language != language {
+        w.spell.mode = mode.clone()
+        w.spell.plan = plan
+        w.spell.words = words
+        w.spell.grammar = grammar
+        w.spell.note = note
+        w.spell.language = move language
+        w.spell.issues.clear()
+        w.spell.skipped.clear()
+        close_fixes(mut w)
+        moved(mut w,text,0,0,0)
+    } else if w.spell.snapshot != text { follow_text(mut w,text) }
+    if w.spell.fresh {
+        w.spell.fresh = false
+        if text.len() > CHECK_LIMIT { w.spell.issues.clear() }
+        w.spell.due = if mode == "Live" && !text.is_empty() && text.len() <= CHECK_LIMIT { now+CHECK_AFTER } else { 0 }
+        w.spell.quiet = if text.is_empty() { 0 } else { now+UNFINISHED }
+    }
+    if !w.spelling { return }
+    w.spelling = false
+    if mode == "Off" { w.a.hint = "Writing assistance is off in Input settings"; return }
+    if text.len() > CHECK_LIMIT { w.a.hint = "Writing assistance supports up to 64 KiB"; return }
+    if composer.prose(text).trim().is_empty() { w.a.hint = key_hint(w,"Type prose first, then press Cmd-G","Type prose first, then press Ctrl-G"); return }
+    if !w.spell.source.is_empty() && w.spell.source != "Unavailable" { review_spelling(mut w); return }
+    w.spell.due = now
+    w.spell.manual = true
+    w.a.hint = "Checking writing…"
+}
+// When the runtime has to look again, or 0.
+pub fn spelling_deadline(w: Workspace) -> u64 {
+    // An answer can lead to the next request, with no key in between.
+    if w.spell.wanted && w.spell.selected < w.spell.issues.len() || !w.spell.keep.is_empty() || w.spell.list_languages { return 1 }
+    if w.spell.due == 0 || w.spell.quiet == 0 { paint.max(w.spell.due,w.spell.quiet) } else { paint.min(w.spell.due,w.spell.quiet) }
+}
+// A pause means that the word at the caret is finished.
+pub fn settle_spelling(mut w: Workspace,now: u64) -> bool {
+    if w.spell.quiet == 0 || now < w.spell.quiet { return false }
+    w.spell.quiet = 0
+    !w.spell.issues.is_empty()
+}
+
+// Whether an issue still stands in the text and is one to show.
+priv fn accepts_issue(w: Workspace,text: str,issue: session.Typo) -> bool {
+    if issue.grammar && !w.spell.grammar || !issue.grammar && !w.spell.words { return false }
+    if issue.offset > text.len() || issue.word.len() > text.len()-issue.offset || issue.word.is_empty() { return false }
+    let end = issue.offset+issue.word.len()
+    if !text.is_char_boundary(issue.offset) || !text.is_char_boundary(end) || text[issue.offset..end] != issue.word || ignores(w,issue.word) { return false }
+    for one in w.spell.skipped { if one.offset == issue.offset && one.word == issue.word { return false } }
+    true
+}
+// Suggestions that an earlier check already has for the same word.
+priv fn reuse_guesses(mut issue: session.Typo,old: Vec<session.Typo>) {
+    if known_fixes(issue) { return }
+    for one in old { if one.ready && !one.grammar && one.word == issue.word { issue.guesses = one.guesses.clone(); issue.ready = true; return } }
+}
+pub fn receive_spelling(mut w: Workspace,generation: u64,result: session.Spelling) {
+    if w.spell.generation != generation { return }
+    let chosen = chosen_fix(w)
+    let old = std.mem.take(mut w.spell.issues)
+    let shown: Option<session.Typo> = if w.spell.open && w.spell.selected < old.len() { .Some(old[w.spell.selected].clone()) } else { .None }
+    w.spell.source = result.source.clone()
+    w.spell.due = 0
+    let text = w.spell.snapshot.clone()
+    for issue in result.issues {
+        if !accepts_issue(w,text,issue) { continue }
+        let next = issue.clone()
+        reuse_guesses(mut next,old)
+        w.spell.issues.push(move next)
+    }
+    // An open list keeps its issue, wherever that is in the new list.
+    if shown is .Some(issue) {
+        w.spell.selected = insert_issue(mut w,issue)
+        choose_again(mut w,chosen)
+    }
+    if w.spell.manual { w.a.hint = ""; review_spelling(mut w) }
+    else if result.source == "Unavailable" && !w.spell.told { w.spell.told = true; w.a.hint = "Spelling service unavailable" }
+}
+// Without an answer the list says that there are no suggestions.
+pub fn receive_guesses(mut w: Workspace,generation: u64,result: session.Spelling) {
+    if w.spell.generation != generation || !w.spell.wanted || w.spell.selected >= w.spell.issues.len() { return }
+    let i = w.spell.selected
+    let chosen = chosen_fix(w)
+    if !result.issues.is_empty() {
+        let found = result.issues[0]
+        // The answer can be for an issue that has since been skipped.
+        if found.word != w.spell.issues[i].word { return }
+        w.spell.issues[i].guesses = found.guesses.clone()
+    }
+    w.spell.issues[i].ready = true
+    w.spell.wanted = false
+    choose_again(mut w,chosen)
+}
+
+// The code in the setting's brackets, or nothing to choose by the text.
+pub fn writing_language(w: Workspace) -> str {
+    let value = w.prefs.value(.Language)
+    let at = value.rfind("(") ?? { return "" }
+    if value.ends_with(")") { value[at+1..value.len()-1].clone() } else { "" }
+}
+priv fn open_languages(mut w: Workspace) {
+    open(mut w,LANGUAGES,[])
+    if w.spell.languages.is_empty() { w.spell.listed = false; w.spell.list_languages = true } else { fill_languages(mut w) }
+}
+pub fn receive_languages(mut w: Workspace,result: session.Spelling) {
+    w.spell.list_languages = false
+    w.spell.languages = result.languages.clone()
+    w.spell.listed = true
+    if w.menu == LANGUAGES { fill_languages(mut w) }
+}
+priv fn fill_languages(mut w: Workspace) {
+    let chosen = w.prefs.value(.Language)
+    let rows: Vec<session.Choice> = [session.Choice { label:ANY_LANGUAGE,description:"The language you write in",value:ANY_LANGUAGE,current:chosen == ANY_LANGUAGE }]
+    for one in w.spell.languages {
+        let name = "${one.name} (${one.code})"
+        rows.push(session.Choice { label:one.name.clone(),description:"",value:name.clone(),current:chosen == name })
+    }
+    w.items = move rows
+    refilter(mut w)
+    for j in 0..w.order.len() { if w.items[w.order[j]].current { w.selected = j } }
+    reveal(mut w)
+}
+priv fn choose_language(mut w: Workspace,item: session.Choice) {
+    leave_picker(mut w)
+    w.prefs.set(.Language,item.value)
+    if w.menu == SETTINGS_MENU { w.items = prefs.choices(w.prefs); refilter(mut w) }
+}

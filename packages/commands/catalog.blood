@@ -1,0 +1,228 @@
+namespace commands
+
+// This is the shared catalog for slash completion, the palette, and shortcuts.
+// An argument hint also tells the picker which commands need the composer.
+pub fn catalog() -> Vec<session.Choice> {
+    let rows: Vec<session.Choice> = []
+    add(mut rows, "plan", "Enter Plan mode or request a proposal", "[task]")
+    add(mut rows, "code", "Exit Plan mode")
+    add(mut rows, "side", "Open a side conversation", "[question]")
+    add(mut rows, "voice", "Talk with Codex", "[mute|stop|settings]")
+    add(mut rows, "comments", "Review and send selected comments")
+    add(mut rows, "feedback", "Save or send Codex diagnostics")
+    add(mut rows, "diff", "Inspect working tree or recorded changes", "[tree|turn]")
+    add(mut rows, "review", "Review a branch, a commit or uncommitted changes", "[instructions]")
+    add(mut rows, "stop", "Stop background terminals…")
+    add(mut rows, "interrupt", "Interrupt turn or review")
+    add(mut rows, "activity", "How much of each tool call to show", "[summary|lines|full|collapse|expand]")
+    add(mut rows, "settings", "Search settings and preferences")
+    add(mut rows, "model", "Select a model", "[model]")
+    add(mut rows, "effort", "Change reasoning effort")
+    add(mut rows, "fast", "Turn Fast mode on or off", "[on|off]")
+    add(mut rows, "provider", "Start a thread with a configured provider", "[provider model]")
+    add(mut rows, "permissions", "Choose what Codex may change, when it asks and who approves", "[id]")
+    add(mut rows, "approve", "Allow one retry of something Codex refused for you")
+    add(mut rows, "spell", "Check spelling and grammar", "[text]")
+    add(mut rows, "vim", "Toggle Vim navigation")
+    add(mut rows, "title", "Set the terminal title", "[project|session|off]")
+    add(mut rows, "statusline", "Configure the status line", "[full|compact|hidden]")
+    add(mut rows, "pets", "Choose or hide a terminal pet", "[name|off]")
+    add(mut rows, "mention", "Insert a workspace file")
+    add(mut rows, "pwd", "Show the session directory")
+    add(mut rows, "cd", "Continue this conversation in another folder", "<folder>")
+    add(mut rows, "worktree", "Work in a separate Git worktree, or browse them")
+    add(mut rows, "ps", "List background terminals")
+    add(mut rows, "recap", "Summarize this conversation so far")
+    add(mut rows, "find", "Find in this conversation", "[text]")
+    add(mut rows, "links", "Open, copy or reveal a link from this conversation")
+    add(mut rows, "rewind", "Edit an earlier message and continue from there")
+    add(mut rows, "last", "Last reply (local)")
+    add(mut rows, "goal", "View or set the current goal", "[objective|edit|pause|resume|clear]")
+    add(mut rows, "init", "Draft a prompt for AGENTS.md")
+    add(mut rows, "status", "Show this session and account")
+    add(mut rows, "new", "Start a new thread in this workspace", "[name]")
+    add(mut rows, "clear", "Start fresh and keep this thread open", "[name]")
+    add(mut rows, "resume", "Browse previous threads", "[thread id]")
+    add(mut rows, "fork", "Branch the current thread", "[name]")
+    add(mut rows, "rename", "Name this thread", "<name>")
+    add(mut rows, "archive", "Confirm archiving this thread")
+    add(mut rows, "delete", "Confirm deleting this thread for good")
+    add(mut rows, "compact", "Ask Codex to compact the context")
+    add(mut rows, "skills", "Browse skills and insert one")
+    add(mut rows, "mcp", "Inspect or sign in to MCP servers", "[verbose|login name]")
+    add(mut rows, "reload", "Reload MCP configuration and rescan skills")
+    add(mut rows, "apps", "View connected apps")
+    add(mut rows, "plugins", "Browse installed plugins")
+    add(mut rows, "hooks", "View configured hooks")
+    add(mut rows, "agents", "Inspect subagents and their transcripts")
+    add(mut rows, "sessions", "Browse open and recent conversations")
+    add(mut rows, "inspector", "Toggle the thread inspector")
+    add(mut rows, "usage", "Show token usage, limits and account activity", "[daily|weekly|cumulative]")
+    add(mut rows, "questions", "Answer pending questions")
+    add(mut rows, "focus", "Toggle distraction-free chat")
+    add(mut rows, "close", "Close this conversation locally")
+    add(mut rows, "attach", "Attach a local image to the next turn", "<path>")
+    add(mut rows, "detach", "Remove all pending images")
+    add(mut rows, "queue", "Edit a queued prompt")
+    add(mut rows, "theme", "Choose a color scheme")
+    add(mut rows, "copy", "Copy selection, all or part of the latest reply", "[resume]")
+    add(mut rows, "export", "Save or copy the conversation as Markdown", "[file]")
+    add(mut rows, "editor", "Edit with VISUAL or EDITOR")
+    add(mut rows, "login", "Hand off to codex login")
+    add(mut rows, "codex", "Continue in the stock Codex terminal")
+    add(mut rows, "help", "Keyboard shortcuts and mouse controls")
+    add(mut rows, "keymap", "Change keys, here and in stock Codex")
+    add(mut rows, "quit", "Close this workspace")
+    rows
+}
+
+priv fn add(mut list: Vec<session.Choice>, name: str, description: str, args: str = "") {
+    list.push(session.Choice { label: name.clone(), description: description.clone(), value: args.clone() })
+}
+
+// The headings of the command palette, each with its commands in order.
+pub const SECTIONS: Vec<(str,str)> = [
+    ("Chat","side voice find copy export mention attach detach queue interrupt questions compact recap last links spell editor"),
+    ("Plan and review","plan code diff review comments goal init"),
+    ("Threads","new resume sessions fork cd worktree rewind rename clear close archive delete"),
+    ("Model and permissions","model effort fast permissions approve provider"),
+    ("Tools and agents","agents skills mcp plugins apps hooks reload ps stop"),
+    ("View and settings","settings theme activity inspector focus usage status statusline title pets vim pwd help keymap feedback login codex quit")
+]
+pub fn group(label: str) -> str {
+    for (name,list) in SECTIONS { for one in list.split(" ") { if one == label { return name.clone() } } }
+    ""
+}
+
+// Preferences that are in Settings as well, and what the header or another
+// command covers. They work and can be found, but a full list leaves them out.
+const QUIET: str = "clear theme title statusline pets vim activity pwd"
+pub fn quiet(label: str) -> bool { " $QUIET ".contains(" $label ") }
+
+// An alias belongs to its command. It can match a search but never creates a
+// second row or dispatches an action on its own.
+pub fn alias(label: str) -> str {
+    match label {
+        "side" => "btw"
+        "permissions" => "approval"
+        "sessions" => "threads"
+        "settings" => "config"
+        "stop" => "clean"
+        "pwd" => "cwd"
+        "pets" => "pet"
+        "quit" => "exit"
+        _ => ""
+    }
+}
+
+// Commands only the stock terminal has. A whole name here never runs whatever
+// it happens to resemble: "/raw" is not "/rewind", and "/rc" is not "/recap".
+pub const STOCK_ONLY: str = "app daemon daybreak debug-config debug-m-drop debug-m-update dot experimental ide import logout memories persistent presets raw rc rollout setup-default-sandbox subagents test-approval tui warnings"
+pub fn stock_only(raw: str) -> bool {
+    let name = key(token(raw))
+    for one in STOCK_ONLY.split(" ") { if one == name { return true } }
+    false
+}
+
+priv fn key(raw: str) -> str {
+    let q = std.text.lower(raw.trim())
+    if q.starts_with("/") { return q[1..q.len()].clone() }
+    q
+}
+
+// Resolve the submitted token against the public catalog only. The composer
+// writes a chosen suggestion into the prompt before it gets here.
+pub fn lookup(items: Vec<session.Choice>, raw: str) -> Option<u64> {
+    let name = key(token(raw))
+    if name.is_empty() { return .None }
+    for i in 0..items.len() {
+        if items[i].label == name || alias(items[i].label) == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn boundary(raw: str) -> u64 {
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { return i }
+    }
+    raw.len()
+}
+
+pub fn token(raw: str) -> str { raw[0..boundary(raw)].clone() }
+
+// "//" starts a literal slash, and a path such as /usr/bin is only text.
+pub fn is_command(raw: str) -> bool {
+    raw.starts_with("/") && !raw.starts_with("//") && !token(raw)[1..].contains("/")
+}
+
+// The words a command takes first, for completion. Its hint lists them
+// between bars. One that stands for free text is left out, and of two words
+// only the first is fixed.
+pub fn choices(hint: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !hint.contains("|") || hint.len() < 2 { return out }
+    let inner = hint[1..hint.len()-1].clone()
+    for part in inner.split("|") {
+        let word = token(part)
+        if word.is_empty() || word == "name" || word == "objective" { continue }
+        out.push(word.clone())
+    }
+    out
+}
+
+pub fn argument(raw: str) -> str {
+    raw[boundary(raw)..].trim()
+}
+
+// The setting that a word after /activity stands for, also one from before.
+pub fn detail(word: str) -> str {
+    match std.text.lower(word) {
+        "summary" | "compact" => "Summary"
+        "lines" | "one line each" | "detailed" => "One line each"
+        "full" => "Full"
+        _ => ""
+    }
+}
+
+pub fn valid(item: session.Choice, arg: str) -> bool {
+    if arg.is_empty() { return true }
+    if item.value.is_empty() { return false }
+    let preset = std.text.lower(arg)
+    if item.label == "fast" { return preset == "on" || preset == "off" }
+    if item.label == "voice" { return preset == "mute" || preset == "stop" || preset == "settings" }
+    if item.label == "mcp" { return preset == "verbose" || preset.starts_with("login ") }
+    if item.label == "usage" { return preset == "daily" || preset == "weekly" || preset == "cumulative" }
+    if item.label == "copy" { return arg == "resume" }
+    if item.label == "title" { return preset == "project" || preset == "session" || preset == "off" }
+    if item.label == "statusline" { return preset == "full" || preset == "compact" || preset == "hidden" }
+    if item.label == "diff" { return arg == "tree" || arg == "worktree" || arg == "turn" }
+    if item.label == "activity" {
+        let mode = std.text.lower(arg)
+        return !detail(mode).is_empty() || mode == "collapse" || mode == "expand"
+    }
+    if item.label == "provider" {
+        // A provider ID optionally followed by exactly one model ID.
+        let model = argument(arg)
+        return boundary(model) == model.len()
+    }
+    true
+}
+
+test "every command stands under one of the palette's headings" {
+    let listed = 0u64
+    for (_,list) in SECTIONS { for one in list.split(" ") { listed += 1; assert group(one) != "" && lookup(catalog(),one) is .Some(_) } }
+    for item in catalog() { assert !group(item.label).is_empty() }
+    assert listed == catalog().len()
+}
+
+test "a full list leaves out what Settings has, and a search finds it" {
+    let list = catalog()
+    for mode in [Search.Slash,.Palette] {
+        let all = filter(list,"",mode)
+        assert all.len() == list.len()-QUIET.split(" ").len()
+        for i in all { assert !quiet(list[i].label) }
+        for name in QUIET.split(" ") { assert list[filter(list,name,mode)[0]].label == name }
+        assert list[filter(list,"threads",mode)[0]].label == "sessions" && list[filter(list,"approval",mode)[0]].label == "permissions"
+    }
+}

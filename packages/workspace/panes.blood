@@ -1,0 +1,632 @@
+namespace desk
+
+// Layout and focus survive swaps of the active main workspace. The display
+// model contains stable thread/request identifiers, never borrowed workspaces.
+struct PaneRow {
+    label: str
+    action: str = ""
+    value: str = ""
+    ink: paint.Ink = .Text
+    heading: bool = false
+    current: bool = false
+    visual: paint.Row = paint.Row {}
+    spacer: bool = false
+    // A label between groups. It cannot be chosen.
+    title: bool = false
+    // Supporting lines share the preceding item's hover, focus and action.
+    continuation: bool = false
+    field: str = ""
+    // The whole name when the row had to cut it.
+    full: str = ""
+    // A second control at the right end of the row, or as many cells before it
+    // as a count needs. On a heading it shows only while its section is in use.
+    icon: str = ""
+    icon_action: str = ""
+    icon_inset: u64 = 0
+}
+struct Panel {
+    title: str = ""
+    note: str = ""
+    // Which button along the bottom has the pointer, from 1.
+    over_foot: u64 = 0
+    // Sections the user has opened or closed. The rest follow the height.
+    touched: Vec<str> = []
+    lines: Vec<PaneRow> = []
+    top: u64 = 0
+    cursor: u64 = 0
+    hover: u64 = 0
+    // The line under the pointer, from 1, also when it cannot be chosen.
+    pointer: u64 = 0
+    over_back: bool = false
+    // The pointer is on the control at the end of the row it is over.
+    over_icon: bool = false
+    pinned: bool = false
+    collapsed: Vec<str> = []
+    seek: str = ""
+}
+pub struct Panes {
+    tall: bool = false
+    short: bool = false
+    left: Panel = Panel {}
+    right: Panel = Panel { collapsed: ["details","goal","queue","completed"] }
+    focus: str = ""
+    // A dialog temporarily owns the keys. Keep the previous pane, click and
+    // search state here until dismissal or an intentional change of workspace.
+    return_focus: Option<(str,bool,bool)> = .None
+    // A click gave the pane its focus, so typing still belongs to the composer.
+    clicked: bool = false
+    mode: str = ""
+    solo: bool = false
+    // The last pane toggled, so doing it again undoes it.
+    toggled: str = ""
+    toggled_from: str = ""
+    toggled_to: str = ""
+    toggled_cols: u64 = 0
+    preferred: str = ""
+    dock_left: u64 = 0
+    dock_right: u64 = 0
+    drawer: bool = false
+    width: u64 = 0
+    height: u64 = 0
+    resize: str = ""
+    capture: str = ""
+    search: bool = false
+    query: tui.TextInputState = tui.TextInputState.single_line()
+    grab: u64 = 0
+    search_at: u64 = 0
+    owner: str = ""
+    reader: bool = false
+    agent: AgentReader = AgentReader {}
+}
+
+priv fn line(mut panel: Panel,label: str,action: str = "",value: str = "",ink: paint.Ink = .Text,current: bool = false) {
+    panel.lines.push(PaneRow { label: label.replace("\n"," "),action: action.clone(),value: value.clone(),ink,current })
+}
+// One blank row between sections at every density. Items never need one.
+priv fn separate(mut p: Panel) {
+    if p.lines.is_empty() || p.lines[p.lines.len()-1].spacer { return }
+    p.lines.push(PaneRow { label:"",spacer:true })
+}
+// Only a closed section has an arrow, so an open one lines up with its rows.
+priv fn section(mut panel: Panel,key: str,name: str,count: str,cells: u64,count_ink: paint.Ink = .Soft) -> bool {
+    let expanded = !panel.collapsed.contains(key)
+    separate(mut panel)
+    let title = ui.tokens.fit(if expanded { name.clone() } else { "${paint.disclosure(false)} $name" },cells,.Right)
+    let value = ui.tokens.fit(count,paint.sub(cells,paint.width(title)+1),.Right)
+    let gap = paint.sub(cells,paint.width(title)+paint.width(value))
+    let attention = key == "inbox" || key == "questions"
+    let r = paint.Row {}
+    r.add(if value.is_empty() { title.clone() } else { "$title${paint.repeat(" ",gap)}" },if attention { .Gold } else { .Soft },true)
+    if !value.is_empty() { r.add(value,if attention { .Gold } else { count_ink },true) }
+    panel.lines.push(PaneRow { label:title.clone(),action:"section",value:key.clone(),visual:move r,heading:true })
+    expanded
+}
+priv fn expand_section(mut panel: Panel,key: str,expand: bool) {
+    for i in 0..panel.collapsed.len() {
+        if panel.collapsed[i] == key {
+            if expand { let _ = panel.collapsed.remove(i) ?? { return } }
+            return
+        }
+    }
+    if !expand { panel.collapsed.push(key.clone()) }
+}
+priv fn thread_title(w: Workspace) -> str {
+    if !w.a.tag.is_empty() { return w.a.tag.clone() }
+    if !w.a.side.question.is_empty() { return w.a.side.question.clone() }
+    for e in w.a.entries { if e.role == .User { return ui.tokens.fit(session.headline(e.text),80,.Right) } }
+    if w.a.thread_id.is_empty() { return if stranded(w) { "No conversation" } else { "Opening…" } }
+    if w.a.entries.is_empty() { return "New conversation" }
+    ui.tokens.fit(w.a.thread_id,16,.Right)
+}
+priv fn thread_working(w: Workspace) -> bool { w.a.busy || session.count_agents(w.a).working > 0 }
+priv fn last_active(a: session.App) -> u64 {
+    let i = a.entries.len()
+    while i > 0 {
+        i -= 1
+        // A recap tells what happened. Nothing new did.
+        if a.entries[i].kind == .Recap { continue }
+        let at = paint.max(a.entries[i].started,a.entries[i].ended)
+        if at > 0 { return at }
+    }
+    0
+}
+priv fn thread_mark(w: Workspace,active: bool) -> (str,paint.Ink) {
+    if session.waiting(w.a) { (paint.ATTENTION,.Gold) }
+    else if w.a.offline || w.a.info.failed { (paint.FAILED,.Error) }
+    else if thread_working(w) { (paint.RUNNING,.Accent) }
+    else if active { (paint.FOCUS,.Accent) }
+    else if w.a.info.completed && !w.a.info.interrupted { (paint.DONE,.Green) } else { (paint.IDLE,.Muted) }
+}
+// What a row says at its right end.
+priv fn thread_status(w: Workspace,active: bool) -> str {
+    if !w.a.pages.thread.is_empty() { return "loading" }
+    let start = session.turn_started(w.a)
+    if !w.a.queued.is_empty() { return "${w.a.queued.len()} queued" }
+    if !w.prompt.is_empty() && !active { return "draft" }
+    if w.a.busy && start > 0 && w.a.now_ms > start { return session.elapsed(w.a.now_ms-start) }
+    if w.a.demo { return "" }
+    let last = last_active(w.a)
+    if last > 0 && w.a.now_ms > last+60000 { session.age(w.a.now_ms-last) } else { "" }
+}
+// The conversation that is open is the one being read, so where there are rows
+// to spare (`roomy`) a name that does not fit goes on to a second row. That row
+// belongs to the first, with the same hover, focus and action.
+priv fn thread_line(mut p: Panel,w: Workspace,active: bool,query: str,cells: u64,project: str = "",roomy: bool = false) {
+    let name = thread_title(w)
+    if !query.is_empty() && !std.text.lower("$name ${w.a.project}").contains(query) { return }
+    let (state,ink): (str,paint.Ink) = thread_mark(w,active)
+    let side = w.a.side.serial > 0
+    let visual = paint.Row { trailing:thread_status(w,active) }
+    if side { visual.add("  └ ",.Muted) }
+    visual.add("$state ",ink,true)
+    let prefix = if side { 6u64 } else { 2u64 }
+    let suffix = if visual.trailing.is_empty() { 0u64 } else { paint.width(visual.trailing)+2 }
+    let whole = name.replace("\n"," ")
+    let room = paint.sub(cells,prefix+suffix)
+    let label = ui.tokens.fit(whole,room,.Right)
+    let rest = ""
+    let cut = label != whole
+    if active && roomy && label != whole && room > 0 {
+        let at = 0u64
+        let scan = paint.Scan {}
+        let head = paint.wrapped_line(whole,room,mut at,mut scan)
+        let tail = paint.wrapped_line(whole,paint.sub(cells,prefix),mut at,mut scan)
+        if head.end > head.start && tail.start < whole.len() {
+            label = whole[head.start..head.end].clone()
+            rest = ui.tokens.fit(whole[tail.start..whole.len()].clone(),paint.sub(cells,prefix),.Right)
+            cut = rest != whole[tail.start..whole.len()]
+        }
+    }
+    visual.add(label,if active { .Bright } else { .Text },active)
+    p.lines.push(PaneRow { label:"",action:if side { "side" } else { "thread" },
+        value:if side { "${w.a.side.serial}" } else if !w.a.pages.thread.is_empty() { w.a.pages.thread.clone() } else { w.a.thread_id.clone() },current:active,visual:move visual,
+        full:if cut { move whole } else { "" } })
+    if !rest.is_empty() {
+        let below = paint.Row { indent:prefix }
+        below.add(rest,.Bright,true)
+        p.lines.push(PaneRow { label:"",continuation:true,visual:move below })
+    }
+    if !project.is_empty() { p.lines.push(PaneRow { label:"  $project",ink:.Muted,continuation:true }) }
+}
+priv fn conversation_rows(mut p: Panel,w: Workspace,d: Sides,active: bool,q: str,projects: bool,cells: u64) {
+    let project = if !projects { "" } else if w.project.is_empty() { w.a.project.clone() } else { w.project.clone() }
+    // A short window keeps every row for the list.
+    let roomy = w.a.rows >= 20
+    thread_line(mut p,w,active && !d.focused,q,cells,project,roomy)
+    for chat in d.chats {
+        if chat.a.side.parent == w.a.thread_id {
+            let here = active && d.focused && available(d) && d.visible && d.chats[d.current].a.side.serial == chat.a.side.serial
+            thread_line(mut p,chat,here,q,cells,"",roomy)
+        }
+    }
+}
+// Name who is asking and what for, so the list alone tells you what to open.
+priv fn attention(mut p: Panel,w: Workspace,show_thread: bool = false,here: bool = false) {
+    for i in 0..w.a.requests.len() {
+        let ask = w.a.requests[i]
+        // The card on screen already says it.
+        if i == 0 && here { continue }
+        let who = if ask.agent.is_empty() { thread_title(w) } else { ask.agent.clone() }
+        let at = session.agent_index(w.a,ask.thread)
+        let what = if at < w.a.info.agents.len() { session.agent_line(w.a,w.a.info.agents[at]) } else { ask.title.clone() }
+        line(mut p,"! $who  $what","attention",w.a.thread_id,.Gold)
+    }
+    if show_thread && !w.a.inbox.is_empty() { line(mut p,"  ${thread_title(w)}","attention",w.a.thread_id,.Muted) }
+    for request in w.a.inbox {
+        let question = request.questions[request.partial.len()].question
+        let ids: Vec<str> = [w.a.thread_id.clone(),request.id.clone()]
+        line(mut p,"? $question","question",std.json.encode(ids),.Gold)
+    }
+}
+priv fn open_id(w: Workspace,d: Sides,id: str) -> bool {
+    if w.a.thread_id == id || !id.is_empty() && w.a.pages.thread == id { return true }
+    for other in d.mains { if other.a.thread_id == id || !id.is_empty() && other.a.pages.thread == id { return true } }
+    for chat in d.chats { if chat.a.thread_id == id { return true } }
+    false
+}
+
+priv fn day_group(a: session.App,then: u64) -> str {
+    let day = 86400000u64
+    if a.midnight == 0 || then == 0 { "Recent" }
+    else if then >= a.midnight { "Today" }
+    else if then+day >= a.midnight { "Yesterday" }
+    else if then+7*day >= a.midnight { "Last 7 days" }
+    else { "Older" }
+}
+
+// Everything that waits for you, in every open conversation.
+priv fn pending(w: Workspace,d: Sides) -> u64 {
+    let n = 0u64
+    each(w,d) { one => n += one.a.requests.len()+one.a.inbox.len() }
+    n
+}
+
+// The search has a row of its own, right above what it searches. It stays
+// there while in use, so nothing below it moves.
+priv fn search_row(mut p: Panel,d: Sides,cells: u64) {
+    let text = d.panes.query.text()
+    if !d.panes.search && text.is_empty() {
+        // The icon is small in most fonts, so it is not muted like its label.
+        let idle = paint.Row {}
+        idle.add("${paint.SEARCH} ",.Text)
+        idle.add("Search sessions",.Muted)
+        p.lines.push(PaneRow { label:"",action:"search",visual:move idle })
+        return
+    }
+    let visual = paint.Row {}
+    visual.add("${paint.SEARCH} ",.Accent)
+    if d.panes.search {
+        let caret = d.panes.query.caret()
+        let before = ui.tokens.fit(text[0..caret].clone(),paint.sub(cells,6),.Left)
+        visual.add("$before▏",.Bright)
+        if text.is_empty() { visual.add("Search sessions",.Muted) } else { visual.add(text[caret..text.len()].clone(),.Bright) }
+    } else { visual.add(text,.Text) }
+    p.lines.push(PaneRow { label:"",action:"search",visual:move visual,icon:paint.CLEAR.clone(),icon_action:"search-clear" })
+}
+
+priv fn recent_line(mut p: Panel,row: session.Choice,now: u64,all: bool,cells: u64) {
+    let visual = paint.Row {}
+    if row.updated > 0 && now > row.updated*1000 { visual.trailing = session.age(now-row.updated*1000) }
+    let suffix = if visual.trailing.is_empty() { 0u64 } else { paint.width(visual.trailing)+2 }
+    let name = row.label.replace("\n"," ")
+    let shown = ui.tokens.fit(name,paint.sub(cells,2+suffix),.Right)
+    visual.add("  $shown")
+    p.lines.push(PaneRow { label:row.label.clone(),action:"resume",value:row.value.clone(),visual:move visual,full:if shown == name { "" } else { name.clone() } })
+    if all { p.lines.push(PaneRow { label:"  ${row.description}",ink:.Muted,continuation:true }) }
+}
+priv fn recent_rows(mut p: Panel,w: Workspace,d: Sides,q: str,cells: u64) {
+    let rows: Vec<u64> = []
+    for i in 0..w.a.info.recent.len() {
+        let row = w.a.info.recent[i]
+        if open_id(w,d,row.value) { continue }
+        if !q.is_empty() && !std.text.lower("${row.label} ${row.description}").contains(q) { continue }
+        rows.push(i)
+    }
+    // The first day heads the section, so grouping costs no extra rows.
+    let group = if rows.is_empty() { "Recent" } else { day_group(w.a,w.a.info.recent[rows[0]].updated*1000) }
+    if !section(mut p,"recent",if p.collapsed.contains("recent") { "Recent" } else { group.clone() },"",cells) { return }
+    let all = w.prefs.value(.Scope) == "All"
+    for i in rows {
+        let row = w.a.info.recent[i]
+        let day = day_group(w.a,row.updated*1000)
+        if day != group {
+            separate(mut p)
+            p.lines.push(PaneRow { label:day.clone(),ink:.Soft,title:true })
+            group = move day
+        }
+        recent_line(mut p,row,w.a.now_ms,all,cells)
+    }
+    recent_state(mut p,w,!rows.is_empty())
+}
+// What stands below the recent sessions, or in their place.
+priv fn recent_state(mut p: Panel,w: Workspace,found: bool) {
+    if !w.a.info.recent_error.is_empty() { line(mut p,"  Retry  ${w.a.info.recent_error}","refresh","",.Error) }
+    else if engine.reading_more(w.a) || !w.a.info.recent_known && engine.reading(w.a,"recent") { line(mut p,"  Loading…","","",.Muted) }
+    else if !found { line(mut p,if w.a.demo { "  Offline replay" } else { "  No recent sessions" },"","",.Muted) }
+    if !w.a.info.recent_cursor.is_empty() && !engine.reading_more(w.a) { line(mut p,"  Load more…","more","",.Accent) }
+}
+priv fn inbox_rows(mut p: Panel,w: Workspace,d: Sides,cells: u64) {
+    let here = docked(w) && !d.focused
+    let n = pending(w,d)-(if here { 1u64 } else { 0u64 })
+    if n == 0 || !section(mut p,"inbox","Needs you","$n",cells) { return }
+    attention(mut p,w,!d.mains.is_empty() || !d.chats.is_empty(),here)
+    for other in d.mains { attention(mut p,other,true) }
+    for chat in d.chats { attention(mut p,chat,true) }
+}
+priv fn sessions_panel(w: Workspace,d: Sides,width: u64) -> Panel {
+    let p = Panel { collapsed:d.panes.left.collapsed.clone() }
+    let cells = width-4
+    p.title = if w.project.is_empty() { w.a.project.clone() } else { w.project.clone() }
+    if p.title.is_empty() { p.title = "Sessions" }
+    p.note = w.a.branch.clone()
+    // Also without a branch, which a new conversation learns a moment later.
+    if w.a.rows >= 20 { p.lines.push(PaneRow { label:"",spacer:true }) }
+    let q = std.text.lower(d.panes.query.text())
+    inbox_rows(mut p,w,d,cells)
+    let projects = for other in d.mains { if other.a.project != w.a.project { break true } } else { false }
+    // One list in a fixed order. Neither switching nor work moves a conversation.
+    let open = count_open(w,d)
+    if open > 0 && section(mut p,"open","Open","$open",cells) {
+        for i in open_order(w,d) {
+            if i < d.mains.len() { conversation_rows(mut p,d.mains[i],d,false,q,projects,cells) }
+            else { conversation_rows(mut p,w,d,true,q,projects,cells) }
+        }
+    }
+    p.lines.push(PaneRow { label:"${paint.ADD} New thread",action:"new",ink:.Accent,current:!listed(w,true) })
+    // A short window has better uses for a blank row.
+    if w.a.rows >= 24 { separate(mut p) }
+    search_row(mut p,d,cells)
+    if w.prefs.on(.Recent) || !q.is_empty() { recent_rows(mut p,w,d,q,cells) }
+    p
+}
+
+priv fn percent_used(used: u64,limit: u64) -> u64 {
+    if limit == 0 { return 0 }
+    if used >= limit { return 100 }
+    ((used.to_f64()/limit.to_f64())*100.0+0.5).to_u64()
+}
+priv fn metric(mut p: Panel,name: str,n: Option<u64>,cells: u64) {
+    if n is .Some(v) { p.lines.push(PaneRow { label:paired(name,session.abbreviated(v),cells),ink:.Muted,continuation:true }) }
+}
+// One row, and a second one only for what waits for you. What each agent does
+// is in the conversation, which has more room for it.
+priv fn agent_row(mut p: Panel,move visual: paint.Row,name: str,about: str,asks: str,cells: u64,open: bool = false) {
+    let pad = visual.indent
+    // The one whose transcript is open has a mark after its name.
+    let room = paint.sub(cells,pad+4+paint.width(visual.trailing)+(if open { 2u64 } else { 0u64 }))
+    let label = ui.tokens.fit(name,room,.Right)
+    visual.add(label,if open { .Accent } else { .Text },true)
+    if open { visual.add(" ${paint.FOCUS}",.Accent,true) }
+    if paint.width(label)+paint.width(about)+2 <= room && about != label && !about.is_empty() { visual.add("  $about",.Muted) }
+    p.lines.push(PaneRow { label:"",visual:move visual })
+    if asks.is_empty() { return }
+    let below = paint.Row { indent:pad+2 }
+    below.add(ui.tokens.fit(asks.replace("\n"," "),paint.sub(cells,pad+2),.Right),.Gold)
+    p.lines.push(PaneRow { label:"",continuation:true,visual:move below })
+}
+// The conversation itself, in the form of a subagent. Its own turn counts here,
+// not the work of the agents listed below it.
+priv fn main_agent(mut p: Panel,a: session.App,cells: u64) {
+    // Requests without a thread belong to this conversation, hence no ID.
+    let own = session.Agent { id:"" }
+    let asks = session.agent_waiting(a,own)
+    let (mark,ink): (str,paint.Ink) = if asks { (paint.ATTENTION,.Gold) } else if a.offline || a.info.failed { (paint.FAILED,.Error) }
+        else if a.busy { (paint.RUNNING,.Accent) } else if a.info.completed && !a.info.interrupted { (paint.DONE,.Green) } else { (paint.IDLE,.Muted) }
+    let start = session.turn_started(a)
+    let visual = paint.Row { trailing:if a.busy && start > 0 && a.now_ms > start { session.elapsed(a.now_ms-start) } else { "" } }
+    visual.add("$mark ",ink,true)
+    let at = p.lines.len()
+    agent_row(mut p,move visual,if a.side.serial > 0 { "Side ${a.side.serial}" } else { "Main" },"",if asks { session.agent_line(a,own) } else { "" },cells)
+    p.lines[at].action = "main"
+}
+priv fn agent_list(mut p: Panel,a: session.App,done: bool,cells: u64,open: str = "") {
+    for rank in 0u64..4 {
+        for i in 0..a.info.agents.len() {
+            let row = a.info.agents[i]
+            let depth = session.agent_depth(a,i)
+            if depth == 0 || session.agent_rank(a,row) != rank || (rank == 3) != done { continue }
+            let pad = paint.min(6,2*(depth-1))
+            let ink: paint.Ink = match rank { 0 => .Gold, 1 => .Accent, 2 => .Error, _ => if row.state == .Completed { .Green } else { .Muted } }
+            let visual = paint.Row { indent:pad,trailing:session.agent_time(a,row) }
+            visual.add("${session.agent_mark(a,row)} ",ink,true)
+            let at = p.lines.len()
+            agent_row(mut p,move visual,session.agent_label(row),session.agent_about(row),if rank == 0 { session.agent_line(a,row) } else { "" },cells,row.id == open)
+            p.lines[at].action = "agent"
+            p.lines[at].value = row.id.clone()
+        }
+    }
+}
+priv fn paragraph(mut p: Panel,text: str,cells: u64) {
+    let at = 0u64
+    let scan = paint.Scan {}
+    while at < text.len() {
+        let part = paint.wrapped_line(text,cells,mut at,mut scan)
+        line(mut p,text[part.start..part.end].clone())
+    }
+}
+// A quiet name with its value. Every row here can be chosen and lights up under
+// the pointer, so the accent would only turn the whole section into one color.
+priv fn detail_row(mut p: Panel,key: str,value: str,cells: u64,action: str,ink: paint.Ink = .Text,name: paint.Ink = .Muted) {
+    if paint.width(key)+paint.width(value)+1 > cells {
+        p.lines.push(PaneRow { label:"$key",action:action.clone(),field:key.clone(),ink:name })
+        let pad = paint.repeat(" ",paint.sub(cells,paint.width(value)))
+        p.lines.push(PaneRow { label:"$pad${ui.tokens.fit(value,cells,.Right)}",ink,continuation:true })
+        return
+    }
+    let visual = paint.Row {}
+    visual.add(key,name)
+    visual.add("${paint.repeat(" ",cells-paint.width(key)-paint.width(value))}$value",ink)
+    p.lines.push(PaneRow { label:paired(key,value,cells),action:action.clone(),field:key.clone(),visual:move visual })
+}
+// What Codex may do on its own, when it asks first and who answers. A choice
+// that is still to come has its own line below what counts now.
+priv fn access_panel(mut p: Panel,a: session.App,cells: u64) {
+    let policy = session.asks_policy(a.guard)
+    let profile = session.access_profile(a.guard)
+    let reviewer = a.guard.reviewer.clone()
+    let now = if a.reviewers.turn_reviewer.is_empty() { reviewer.clone() } else { a.reviewers.turn_reviewer.clone() }
+    // Folded, the heading still says who answers.
+    let brief = if !p.collapsed.contains("access") { "" } else if policy == "never" { "Never asks" }
+        else if now == "auto_review" { "Codex approves" } else if now == "user" { "You approve" } else { "" }
+    if !section(mut p,"access","Permissions",brief,cells) { return }
+    if profile.is_empty() && policy.is_empty() && reviewer.is_empty() { line(mut p,"Codex defaults","permissions") }
+    if !profile.is_empty() { detail_row(mut p,"Can change",session.access_name(profile),cells,"permissions") }
+    if !a.permission.is_empty() && a.permission != profile { detail_row(mut p,"  Next message",session.access_name(a.permission),cells,"permissions",.Gold) }
+    if !policy.is_empty() { detail_row(mut p,"Asks first",session.asks_name(policy),cells,"permissions") }
+    if !a.policy.is_empty() && a.policy != policy { detail_row(mut p,"  Next message",session.asks_name(a.policy),cells,"permissions",.Gold) }
+    // Nobody answers when Codex never asks.
+    if now.is_empty() || policy == "never" && a.policy.is_empty() { return }
+    detail_row(mut p,"Who approves",session.answers_name(now),cells,"permissions")
+    if !reviewer.is_empty() && now != reviewer { detail_row(mut p,"  Next message",session.answers_name(reviewer),cells,"permissions",.Gold) }
+}
+// A heading that carries its own progress bar.
+priv fn meter_heading(mut p: Panel,name: str,count: str,at: u64,total: u64,cells: u64,expanded: bool) {
+    let title = if expanded { name.clone() } else { "${paint.disclosure(false)} $name" }
+    let room = paint.sub(cells,paint.width(title)+paint.width(count)+4)
+    if room < 6 || total == 0 { return }
+    let fill = boundary(at,total,room)
+    let r = paint.Row {}
+    r.add("$title  ",.Soft,true)
+    r.add(paint.repeat("━",fill),if at == total { .Green } else { .Accent })
+    r.add(paint.repeat("━",room-fill),.Edge)
+    r.add("  $count",.Soft,true)
+    p.lines[p.lines.len()-1].visual = move r
+}
+
+priv fn progress_panel(mut p: Panel,a: session.App,cells: u64) {
+    let index = session.latest(a,.Progress)
+    if index >= a.entries.len() || a.entries[index].steps.is_empty() { return }
+    step_rows(mut p,a.entries[index].steps,cells,"jump","$index")
+}
+// All of a step, or as much of it as one line holds.
+priv fn step_lines(mut p: Panel,step: session.ProgressStep,cells: u64,whole: bool,action: str,value: str,field: str) {
+    let active = step.status == "inProgress"
+    let text = step.step.replace("\n"," ").trim()
+    let at = 0u64
+    let first = p.lines.len()
+    let scan = paint.Scan {}
+    while at < text.len() {
+        let part = paint.wrapped_line(text,cells-2,mut at,mut scan)
+        let visual = paint.Row {}
+        if first == p.lines.len() {
+            visual.add("${paint.step_mark(step.status)} ",if active { .Accent } else { .Muted },true)
+        } else { visual.indent = 2 }
+        let last = !whole && p.lines.len() > first
+        let label = if last { ui.tokens.fit(text[part.start..text.len()].clone(),cells-2,.Right) }
+            else { text[part.start..part.end].clone() }
+        visual.add(label,if active { .Bright } else { .Muted })
+        p.lines.push(PaneRow { label:"",visual:move visual,action:action.clone(),value:value.clone(),field:field.clone(),continuation:first != p.lines.len() })
+        if last { break }
+    }
+}
+priv fn step_rows(mut p: Panel,steps: Vec<session.ProgressStep>,cells: u64,action: str,value: str) {
+    let done = 0u64
+    for step in steps { if step.status == "completed" { done += 1 } }
+    let expanded = section(mut p,"progress","Steps","$done/${steps.len()}",cells)
+    meter_heading(mut p,"Steps","$done/${steps.len()}",done,steps.len(),cells,expanded)
+    for k in 0..steps.len() {
+        if !expanded && steps[k].status != "inProgress" { continue }
+        step_lines(mut p,steps[k],cells,expanded,action,value,"step/$k")
+        if !expanded { break }
+    }
+}
+
+priv fn changes_panel(mut p: Panel,a: session.App,cells: u64) {
+    let i = session.latest(a,.Changes)
+    if i >= a.entries.len() || a.entries[i].changes.is_empty() { return }
+    change_rows(mut p,a.entries[i].changes,cells,"file","$i")
+}
+priv fn change_rows(mut p: Panel,files: Vec<session.FileChange>,cells: u64,action: str,value: str) {
+    if !section(mut p,"files","Changed files","${files.len()}",cells) { return }
+    for j in 0..paint.min(files.len(),8) {
+        let file = files[j]
+        let visual = paint.Row {}
+        let plus = if file.added > 0 { " +${file.added}" } else { "" }
+        let minus = if file.removed > 0 { " −${file.removed}" } else { "" }
+        let used = paint.width(plus)+paint.width(minus)
+        let name = ui.tokens.fit(file.path,paint.sub(cells,used+1),.Left)
+        visual.add("$name${paint.repeat(" ",paint.sub(cells,paint.width(name)+used))}")
+        visual.add(plus,.Green)
+        visual.add(minus,.Error)
+        p.lines.push(PaneRow { label:"",action:action.clone(),value:value.clone(),field:file.path.clone(),visual:move visual })
+    }
+    if files.len() > 8 { line(mut p,"${files.len()-8} more",if action == "file" { "file" } else { "" },value,.Muted) }
+}
+
+priv fn queue_panel(mut p: Panel,w: Workspace,width: u64) {
+    if w.a.queued.is_empty() { return }
+    let title = if w.a.queue_paused { "Queue paused" } else { "Queue" }
+    if section(mut p,"queue",title,"${w.a.queued.len()}",width) {
+        for item in w.a.queued { line(mut p,item.text,"queue","",.Gold) }
+    }
+}
+
+// The subagent whose transcript is open. The Inspector is about it until then.
+priv fn inspected(w: Workspace,p: Panes) -> Option<u64> {
+    let i = session.agent_index(w.a,w.a.info.selected)
+    if p.reader && session.agent_depth(w.a,i) > 0 { .Some(i) } else { .None }
+}
+priv fn agent_work(mut p: Panel,one: session.Agent,cells: u64) {
+    if !one.steps.is_empty() { step_rows(mut p,one.steps,cells,"","") }
+    if !one.changes.is_empty() { change_rows(mut p,one.changes,cells,"agent-file","") }
+    else if !one.files.is_empty() {
+        // Without a diff of its turn, only the names are known.
+        let files: Vec<session.FileChange> = []
+        for path in one.files { files.push(session.FileChange { path:path.clone() }) }
+        change_rows(mut p,files,cells,"agent-file","")
+    }
+}
+// Only what Codex said about this agent. The conversation can differ from it.
+priv fn agent_facts(mut p: Panel,one: session.Agent,cells: u64) {
+    let policy = session.asks_policy(one.guard)
+    let profile = session.access_profile(one.guard)
+    let reviewer = if one.reviewer.is_empty() { one.guard.reviewer.clone() } else { one.reviewer.clone() }
+    if (!policy.is_empty() || !profile.is_empty()) && section(mut p,"access","Permissions","",cells) {
+        if !profile.is_empty() { detail_row(mut p,"Can change",session.access_name(profile),cells,"") }
+        if !policy.is_empty() { detail_row(mut p,"Asks first",session.asks_name(policy),cells,"") }
+        if !reviewer.is_empty() && policy != "never" { detail_row(mut p,"Who approves",session.answers_name(reviewer),cells,"") }
+    }
+    if !section(mut p,"details","Session","",cells) { return }
+    if !one.model.is_empty() { detail_row(mut p,one.model,if one.effort.is_empty() { "" } else { prefs.display(one.effort) },cells,"",.Text,.Text) }
+    folder_row(mut p,one.folder,cells)
+    detail_row(mut p,"Thread","Copy ID",cells,"copy-id",.Soft)
+}
+// The end of a path says the most, so whole folders give way from its start.
+priv fn short_folder(path: str,cells: u64) -> str {
+    if paint.width(path) <= cells { return path.clone() }
+    for i in 1..path.len() {
+        if path.byte(i) == '/' && paint.width(path[i..])+1 <= cells { return "…${path[i..]}" }
+    }
+    ui.tokens.fit(path,cells,.Left)
+}
+// A click copies the whole path.
+priv fn folder_row(mut p: Panel,path: str,cells: u64) {
+    if !path.is_empty() { detail_row(mut p,"Folder",short_folder(path,paint.sub(cells,8)),cells,"copy-path") }
+}
+
+priv fn session_rows(mut p: Panel,w: Workspace,d: Sides,cells: u64) {
+    if !section(mut p,"details","Session","",cells) { return }
+    folder_row(mut p,w.a.project,cells)
+    if d.panes.dock_left == 0 && !w.a.branch.is_empty() { detail_row(mut p,"Branch",ui.tokens.fit(w.a.branch,paint.sub(cells,8),.Right),cells,"") }
+    // The footer has it, unless the user hid that.
+    if !status_visible(w) { detail_row(mut p,w.a.model,if w.a.effort.is_empty() { "auto" } else { prefs.display(w.a.effort) },cells,"model",.Text,.Text) }
+    if engine.has_fast(w.a) && w.a.side.serial == 0 { detail_row(mut p,"Fast mode",if engine.fast(w.a) { "On" } else { "Off" },cells,"fast") }
+    if w.a.side.serial == 0 && w.a.info.goal.is_empty() {
+        let label = if engine.reading(w.a,"goal") { "Loading…" } else if w.a.info.goal_state.is_empty() { "Check goal" } else { w.a.info.goal_state.clone() }
+        detail_row(mut p,"Goal",label,cells,"fetch-goal")
+    }
+    if w.a.side.serial == 0 { detail_row(mut p,"Thread","Actions ${paint.FOCUS}",cells,"thread-actions",.Soft) }
+    else { detail_row(mut p,"Thread","Copy ID",cells,"copy-id",.Soft) }
+}
+priv fn agents_panel(mut p: Panel,w: Workspace,cells: u64,read: str) {
+    let n = session.count_agents(w.a)
+    let open = n.waiting+n.working+n.failed
+    let done = if w.prefs.on(.FinishedAgents) { n.done } else { 0u64 }
+    // Main is always here, so the count is about the others.
+    let count = if open+done > 0 { "${open+done}" } else { "" }
+    let shown = section(mut p,"agents","Agents",count,cells)
+    if !w.a.demo {
+        // Left of the count, which stays in line with those of other sections.
+        let at = p.lines.len()-1
+        let checking = engine.reading(w.a,"discover") || engine.reading(w.a,"candidate")
+        p.lines[at].icon = if checking { "…" } else { paint.REFRESH.clone() }
+        p.lines[at].icon_action = "refresh-agents"
+        if !count.is_empty() { p.lines[at].icon_inset = paint.width(count)+2 }
+    }
+    if !shown { return }
+    main_agent(mut p,w.a,cells)
+    agent_list(mut p,w.a,false,cells,read)
+    if done > 0 && (open+done <= 5 || section(mut p,"completed","Finished","$done",cells)) { agent_list(mut p,w.a,true,cells,read) }
+    if !w.a.info.agent_error.is_empty() { line(mut p,"Retry  ${w.a.info.agent_error}","discover","",.Error) }
+}
+priv fn goal_panel(mut p: Panel,a: session.App,cells: u64) {
+    if a.side.serial != 0 || a.info.goal.is_empty() { return }
+    if !section(mut p,"goal","Goal","",cells) { line(mut p,a.info.goal,"goal","",.Muted); return }
+    paragraph(mut p,a.info.goal,cells)
+    line(mut p,a.info.goal_state,"","",.Muted)
+    let action = if a.info.goal_state.starts_with("paused") { "resume" } else { "pause" }
+    line(mut p,if action == "pause" { "Pause goal" } else { "Resume goal" },"goal",action)
+    line(mut p,"Edit goal","goal","edit")
+}
+// Sections that are always here come first, and what comes and goes stays below
+// them. Agents is the last of the first kind, because its list grows.
+priv fn inspector_panel(w: Workspace,d: Sides,width: u64) -> Panel {
+    let p = Panel { collapsed:d.panes.right.collapsed.clone() }
+    let one = inspected(w,d.panes)
+    let read = if one is .Some(i) { p.title = session.agent_label(w.a.info.agents[i]); w.a.info.agents[i].id.clone() } else { "" }
+    let cells = width-2
+    usage_panel(mut p,w,cells,one)
+    agents_panel(mut p,w,cells,read)
+    if one is .Some(i) { agent_facts(mut p,w.a.info.agents[i],cells) }
+    else { access_panel(mut p,w.a,cells); session_rows(mut p,w,d,cells) }
+    // The sessions pane lists what needs you. Without it, that belongs here.
+    let here = docked(w)
+    let asks = w.a.inbox.len()+w.a.requests.len()-(if here { 1u64 } else { 0u64 })
+    if d.panes.dock_left == 0 && asks > 0 && section(mut p,"questions","Needs you","$asks",cells) { attention(mut p,w,false,here) }
+    if one is .Some(i) { agent_work(mut p,w.a.info.agents[i],cells); return p }
+    goal_panel(mut p,w.a,cells)
+    progress_panel(mut p,w.a,cells)
+    changes_panel(mut p,w.a,cells)
+    queue_panel(mut p,w,cells)
+    p
+}

@@ -1,0 +1,325 @@
+namespace desk
+
+priv fn priority_menu(w: Workspace) -> bool {
+    w.menu == engine.TASK_APPROVALS || w.menu == QUIT_MENU
+}
+
+// Each position is a choice's own line. Section headings and the gaps between
+// sections are lines of their own, outside the choice's hit area.
+priv struct Picker {
+    chosen: bool = false
+    editing: bool = false
+    limited: bool = false
+    category: u64 = 0
+    top: u64 = 0
+    height: u64 = 1
+    lines: u64 = 0
+    positions: Vec<u64> = []
+    description_top: u64 = 0
+    description_end: u64 = 0
+    description_height: u64 = 0
+}
+// A menu as it was when a choice in it opened the next one.
+priv struct Step {
+    menu: str
+    items: Vec<session.Choice>
+    query: str
+    selected: u64
+    picker: Picker
+    browser: Browser
+    source: str
+}
+// The way back from a menu that is about to open from the one on screen. The
+// command palette is only a way in, so nothing returns to it.
+priv fn way_back(w: Workspace) -> Vec<Step> {
+    if w.menu.is_empty() || w.menu == COMMANDS_MENU { return [] }
+    let trail = w.trail.clone()
+    trail.push(Step { menu:w.menu.clone(),items:w.items.clone(),query:w.query.text(),selected:w.selected,picker:w.picker.clone(),browser:w.browser.clone(),source:w.source_text.clone() })
+    trail
+}
+priv fn nested(w: Workspace) -> bool { !w.trail.is_empty() }
+
+priv fn groups() -> Vec<str> { ["Appearance","Input","Sessions","Notifications","Workspace"] }
+
+priv fn reveal(mut w: Workspace) {
+    let h = w.picker.height
+    let end = paint.sub(w.picker.lines,h)
+    w.picker.top = paint.min(end,w.picker.top)
+    if w.selected >= w.picker.positions.len() { return }
+    let at = w.picker.positions[w.selected]
+    if at < w.picker.top {
+        w.picker.top = if h > 1 && group_heading(w,w.selected) { at-1 } else { at }
+    }
+    let bottom = at+1
+    if bottom > w.picker.top+h { w.picker.top = bottom-h }
+}
+const PERMISSION_GROUPS: Vec<(str,str)> = [("reviewer/","Who approves"),("profile/","Can change"),("policy/","Asks first")]
+
+priv fn group_name(w: Workspace,i: u64) -> str {
+    let item = w.items[w.order[i]]
+    if w.menu == SETTINGS_MENU { return if w.query.is_empty() { "" } else { item.description.clone() } }
+    if w.menu == COMMANDS_MENU { return if w.query.is_empty() { commands.group(item.label) } else { "" } }
+    if w.menu == engine.PERMISSIONS { for (prefix,name) in PERMISSION_GROUPS { if item.value.starts_with(prefix) { return name.clone() } } }
+    ""
+}
+priv fn group_heading(w: Workspace,i: u64) -> bool {
+    let name = group_name(w,i)
+    !name.is_empty() && (i == 0 || name != group_name(w,i-1))
+}
+// Whether a choice starts something new, with or without a heading.
+priv fn stands_apart(w: Workspace,i: u64) -> bool {
+    if i == 0 { return false }
+    if w.menu == SETTINGS_MENU && w.query.is_empty() { return w.prefs.rows[w.order[i]].apart }
+    // The first two add something. The rest is what the message has already.
+    if w.menu == ATTACHMENTS_MENU { return w.order[i] >= 2 && w.order[i-1] < 2 }
+    if w.menu == TREES { return makes_tree(w.items[w.order[i-1]].value) && !makes_tree(w.items[w.order[i]].value) }
+    group_heading(w,i)
+}
+priv fn position_picker(mut w: Workspace) {
+    w.picker.positions.clear()
+    let gap = paint.spacing(w.prefs.value(.Density),w.a.rows)
+    let line = 0u64
+    for i in 0..w.order.len() {
+        if stands_apart(w,i) { line += gap }
+        if group_heading(w,i) { line += 1 }
+        w.picker.positions.push(line)
+        line += 1
+    }
+    w.picker.lines = line
+}
+priv fn layout_picker(mut w: Workspace,height: u64) {
+    w.picker.height = height
+    reveal(mut w)
+}
+priv fn page_picker(mut w: Workspace,up: bool) {
+    let count = w.picker.height
+    // Headings and gaps are no choices.
+    if w.picker.lines > w.order.len() {
+        count = 0
+        for line in w.picker.positions {
+            if line >= w.picker.top+w.picker.height { break }
+            if line >= w.picker.top { count += 1 }
+        }
+    }
+    navigate(mut w,up,paint.max(1,count))
+}
+// The sessions to resume or fork, from this project or from every folder.
+priv fn browse_sessions(mut w: Workspace,fork: bool = false,everywhere: bool = false) {
+    if !w.a.ready || w.a.demo { w.a.hint = "Requires a live Codex connection"; return }
+    open(mut w,engine.RESUME_MENU,[])
+    w.forking = fork
+    w.everywhere = everywhere
+    engine.list_sessions(mut w.a,list_scope(w),"",false,list_from(w))
+}
+priv fn list_from(w: Workspace) -> engine.Providers { if w.forking { .InUse } else { .Every } }
+priv fn list_scope(w: Workspace) -> str { if w.everywhere { "All" } else { w.prefs.value(.Scope) } }
+// The last row of a list of sessions that goes on.
+const MORE: str = "more"
+// Sessions beyond this page are found by asking Codex, once typing pauses.
+priv fn tick_resume(mut w: Workspace,now: u64) -> bool {
+    if w.menu != engine.RESUME_MENU { w.resume_at = 0; return false }
+    let q = w.query.text().trim().clone()
+    let whole = w.a.listing.cursor.is_empty() && w.a.listing.query.is_empty() && w.a.listing.id.is_empty()
+    if q == w.a.listing.query || whole || !w.a.listing.error.is_empty() { w.resume_at = 0; return false }
+    if w.resume_query != q || w.resume_at == 0 { w.resume_query = q.clone(); w.resume_at = now+200_000_000; return false }
+    if now < w.resume_at { return false }
+    w.resume_at = 0
+    engine.list_sessions(mut w.a,list_scope(w),q,false,list_from(w))
+    true
+}
+// Puts a page of sessions in the list, with when each was last used.
+priv fn show_sessions(mut w: Workspace) {
+    let rows = std.mem.take(mut w.a.listing.results)
+    for row in mut rows {
+        let then = row.updated*1000
+        let age = if then > 0 && w.a.now_ms > then { session.age(w.a.now_ms-then) } else { "" }
+        row.description = if list_scope(w) != "All" { move age } else if age.is_empty() { row.description.clone() } else { "$age   ${row.description}" }
+    }
+    let place = 0u64
+    if w.a.listing.more {
+        place = w.selected
+        while !w.items.is_empty() && w.items[w.items.len()-1].value == MORE { let _ = w.items.remove(w.items.len()-1) ?? { break } }
+        for row in rows { w.items.push(row.clone()) }
+    } else { w.items = move rows }
+    if !w.a.listing.cursor.is_empty() { w.items.push(session.Choice { label:"Load more…",description:"",value:MORE }) }
+    refilter(mut w)
+    w.selected = paint.min(place,paint.sub(w.order.len(),1))
+    reveal(mut w)
+}
+// Refreshing can reorder the list or change a display name. Keep the same
+// model under the cursor, including while the user is typing a search.
+priv fn show_models(mut w: Workspace) {
+    let selected = if w.selected < w.order.len() { w.items[w.order[w.selected]].value.clone() } else { "" }
+    w.items = std.mem.take(mut w.a.listing.results)
+    refilter(mut w)
+    for j in 0..w.order.len() {
+        if w.items[w.order[j]].value == selected { w.selected = j; reveal(mut w); return }
+    }
+    w.selected = 0
+    if w.query.is_empty() { show_current(mut w) }
+    reveal(mut w)
+}
+priv fn order_settings(mut w: Workspace,matches: Vec<u64>,every: bool) {
+    let tabs = groups()
+    for g in 0..tabs.len() {
+        if !every && g != w.picker.category { continue }
+        for i in matches { if w.items[i].description == tabs[g] { w.order.push(i) } }
+    }
+}
+priv fn order_commands(mut w: Workspace,matches: Vec<u64>) {
+    for (_,list) in commands.SECTIONS { for name in list.split(" ") { for i in matches { if w.items[i].label == name { w.order.push(i) } } } }
+}
+// Some lists have groups, which keep their order whatever matches best.
+priv fn order_matches(mut w: Workspace,move matches: Vec<u64>,all: bool) {
+    w.order.clear()
+    if w.menu == SETTINGS_MENU { order_settings(mut w,matches,!all) }
+    else if w.menu == COMMANDS_MENU && all { order_commands(mut w,matches) }
+    else if w.menu == engine.PERMISSIONS {
+        for (prefix,_) in PERMISSION_GROUPS { for i in matches { if w.items[i].value.starts_with(prefix) { w.order.push(i) } } }
+    } else { w.order = move matches }
+}
+// Groups stay together, so point at the closest name inside them.
+priv fn select_closest(mut w: Workspace,q: str,first: u64) {
+    let best = first
+    for i in w.order { if w.prefs.rows[i].key.name() == std.text.lower(q.trim()) { best = i } }
+    for j in 0..w.order.len() { if w.order[j] == best { w.selected = j } }
+}
+priv fn refilter(mut w: Workspace) {
+    let q = w.query.text()
+    w.picker.chosen = false
+    let mode: commands.Search = if w.menu == COMMANDS_MENU { .Palette } else if w.menu == engine.MODEL_MENU { .Models } else { .All }
+    let whole = browsing(w) || w.menu == engine.RESUME_MENU
+    let matches = if w.menu == FILES_MENU && w.items.len() == w.files.list.len() { find_files(mut w,q,201) }
+        else { commands.filter(w.items,q,mode,if whole { paint.max(200,w.items.len()) } else { 201 }) }
+    // Codex already searched these, in more than their titles.
+    if w.menu == engine.RESUME_MENU && !q.is_empty() && q.trim() == w.a.listing.query {
+        matches.clear()
+        for i in 0..w.items.len() { matches.push(i) }
+    }
+    w.picker.limited = !whole && matches.len() > 200
+    if w.picker.limited { matches.truncate(200) }
+    let best = if matches.is_empty() { 0u64 } else { matches[0] }
+    order_matches(mut w,move matches,q.is_empty())
+    if w.menu == SETTINGS_MENU && w.picker.editing && !q.is_empty() && !w.order.is_empty() { select_closest(mut w,q,best) }
+    position_picker(mut w)
+    w.selected = paint.min(w.selected,paint.sub(w.order.len(),1))
+    reveal(mut w)
+}
+priv fn open(mut w: Workspace, name: str, move items: Vec<session.Choice>) {
+    let next = Picker { height:12 }
+    let back = std.mem.take(mut w.from)
+    // The same menu again, such as one that asks once more, keeps its way back.
+    if !back.is_empty() || w.menu != name { w.trail = move back }
+    if !w.a.listing.name.is_empty() { engine.cancel_listing(mut w.a) }
+    if browsing(w) && !nested(w) { w.a.inventory = session.Inventory {} }
+    w.menu = name.clone()
+    w.forking = false
+    w.everywhere = false
+    w.inline_menu = .None
+    w.items = move items
+    w.selected = 0
+    w.picker = move next
+    w.query.clear()
+    refilter(mut w)
+}
+// One level back, to the menu this one was opened from.
+priv fn leave_picker(mut w: Workspace) {
+    let trail = std.mem.take(mut w.trail)
+    let step = trail.pop() ?? { dismiss(mut w); return }
+    let inventory = std.mem.replace(mut w.a.inventory,session.Inventory {})
+    dismiss(mut w)
+    w.a.inventory = move inventory
+    w.trail = move trail
+    w.menu = step.menu.clone()
+    // What can change in the meantime is read again.
+    w.items = if w.menu == SETTINGS_MENU { prefs.choices(w.prefs) } else { step.items.clone() }
+    if w.menu == TREES { w.a.trees.changed = true }
+    if w.menu == engine.MODEL_MENU { engine.open_models(mut w.a) }
+    w.query.set_text(step.query.clone())
+    w.picker = step.picker.clone()
+    w.picker.editing = false
+    w.browser = step.browser.clone()
+    w.source_text = step.source.clone()
+    refilter(mut w)
+    w.selected = paint.min(step.selected,paint.sub(w.order.len(),1))
+    w.picker.top = step.picker.top
+    reveal(mut w)
+}
+priv fn dismiss(mut w: Workspace) {
+    w.source_text = ""
+    w.trail.clear()
+    if !w.a.listing.name.is_empty() { engine.cancel_listing(mut w.a) }
+    if browsing(w) || w.menu == PLUGIN { w.a.inventory = session.Inventory {} }
+    if w.menu == QUIT_MENU { w.handoff = "" }
+    if w.menu == RENAME_MENU { engine.forget_suggestion(mut w.a) }
+    if w.menu == REVIEW_MENU { w.a.review_instructions = "" }
+    if w.menu == NEW_GOAL && !w.a.goal.next.is_empty() {
+        w.a.goal.draft = "/goal ${w.a.goal.next}"
+        w.a.goal.next = ""
+    }
+    w.menu = ""
+    w.inline_menu = .None
+    w.selected = 0
+    w.dismissed = true
+    w.chose = false
+    w.query.clear()
+}
+
+priv fn remote(mut w: Workspace,method: str,params: str,name: str) {
+    if !w.a.ready || w.a.demo { w.a.hint = "Requires a live Codex connection"; return }
+    if method == "reviewers" && w.a.reviewers.updating { w.a.hint = "Updating approvals…"; return }
+    open(mut w,name,[])
+    if method == "reviewers" { engine.reviewer_menu(mut w.a,name) }
+    else { engine.request(mut w.a,method,params,name) }
+}
+priv fn category(mut w: Workspace, index: u64) {
+    w.picker.editing = false
+    w.picker.category = index
+    w.query.clear()
+    w.selected = 0
+    w.picker.top = 0
+    refilter(mut w)
+}
+priv fn navigate(mut w: Workspace, up: bool, step: u64 = 1) {
+    let n = w.order.len()
+    if n == 0 { return }
+    w.picker.chosen = true
+    if up { w.selected = paint.sub(w.selected,step) }
+    else { w.selected = paint.min(n-1,w.selected+step) }
+    if !w.menu.is_empty() {
+        // Returning to the first result should also restore its heading.
+        if w.selected == 0 { w.picker.top = 0 }
+        reveal(mut w)
+    }
+}
+priv fn wheel(mut w: Workspace, up: bool) {
+    if w.selected >= w.picker.positions.len() { return }
+    let speed = std.num.parse_u64(w.prefs.value(.Speed)) ?? 3
+    scroll_picker(mut w, if up { paint.sub(w.picker.top,speed) } else { w.picker.top+speed })
+}
+priv fn scroll_picker(mut w: Workspace,top: u64) {
+    if w.selected >= w.picker.positions.len() { return }
+    let previous = w.selected
+    let end = paint.sub(w.picker.lines,w.picker.height)
+    w.picker.top = paint.min(top,end)
+    while w.selected+1 < w.order.len() && w.picker.positions[w.selected] < w.picker.top { w.selected += 1 }
+    while w.selected > 0 && w.picker.positions[w.selected] >= w.picker.top+w.picker.height { w.selected -= 1 }
+    if previous != w.selected { w.picker.chosen = true }
+}
+priv fn tabs(mut s: paint.Scene,w: Workspace,x: u64,y: u64,width: u64) {
+    let names = groups()
+    let g = w.picker.category
+    if width >= 74 {
+        let col = x+2
+        for i in 0..names.len() {
+            let label = " ${names[i]} "
+            let active = i == g && w.query.is_empty()
+            s.button(col,y,label,.Category,if active { .Bright } else { .Muted },if active { .Select } else { .Panel },i)
+            col += paint.width(label)+1
+        }
+    } else {
+        s.button(x+2,y," ‹ ",.Category,.Accent,.Panel,(g+names.len()-1)%names.len())
+        s.put(x+6,y,width-12,if w.query.is_empty() { names[g].clone() } else { "All settings" },.Bright,.Panel,true)
+        s.button(x+width-5,y," › ",.Category,.Accent,.Panel,(g+1)%names.len())
+    }
+}

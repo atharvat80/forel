@@ -1,0 +1,959 @@
+namespace desk
+
+// Where the word before the caret begins.
+priv fn token_start(text: str,at: u64) -> u64 {
+    let start = at
+    while start > 0 && text.byte(start-1) != ' ' && text.byte(start-1) != '\n' && text.byte(start-1) != '\t' { start -= 1 }
+    start
+}
+priv fn list_completions(mut w: Workspace,text: str,typed: str) {
+    if w.inline_menu == .Commands {
+        w.order = commands.filter(w.items,text,.Slash)
+        // The whole list keeps its order. Among names begun alike, the ones used here come first.
+        if text.len() > 1 { commands.prefer(w.items,mut w.order,text,.Slash,w.used_commands) }
+    }
+    else if w.inline_menu == .Files {
+        // Only the rows in the list. All the files can be 40,000.
+        w.items.clear()
+        w.order.clear()
+        for row in named_first(mut w,typed) { w.order.push(w.items.len()); w.items.push(row.clone()) }
+        for i in find_files(mut w,typed,200) { w.order.push(w.items.len()); w.items.push(w.files.list[i].clone()) }
+    }
+    else {
+        w.order = commands.filter(w.items,typed,.Labels)
+        if w.inline_menu == .Skills { commands.prefer(w.items,mut w.order,typed,.Labels,w.used_names) }
+    }
+    w.selected = 0
+    if w.order.is_empty() { w.inline_menu = .None }
+}
+// How well the letters fit a plugin: 2 when they begin the name it is written
+// with or the one Codex keeps it under, 1 when they are further in, 0 when not at all.
+priv fn plugin_fit(plugin: session.Choice,q: str) -> u64 {
+    let shown = std.text.lower(plugin.label)
+    let own = std.text.lower(plugin.value["plugin://".len()..])
+    if shown.starts_with(q) || own.starts_with(q) { 2 } else if q.len() > 1 && (shown.contains(q) || own.contains(q)) { 1 } else { 0 }
+}
+// What @ offers ahead of the files: every plugin whose name begins with the
+// typed letters, then those with the letters further in, a few skills and
+// folders. A bare @ shows only some plugins, so that the files stay in view.
+priv fn named_first(mut w: Workspace,typed: str) -> Vec<session.Choice> {
+    let out: Vec<session.Choice> = []
+    let q = std.text.lower(typed)
+    for fit in [2u64,1] {
+        for plugin in w.a.plugins {
+            if q.is_empty() && out.len() >= 5 { return out }
+            if plugin_fit(plugin,q) == fit { out.push(plugin.clone()) }
+        }
+    }
+    if q.is_empty() { return out }
+    let skills = 0u64
+    for skill in w.a.skills {
+        if skills >= 3 { break }
+        if !std.text.lower(skill.label).starts_with(q) { continue }
+        skills += 1
+        out.push(session.Choice { label:"$$${skill.label}",description:if skill.description.is_empty() { "Skill" } else { "Skill · ${skill.description}" },value:skill.value.clone() })
+    }
+    for name in find_folders(mut w,q,3) { out.push(session.Choice { label:name.clone(),description:"" }) }
+    out
+}
+// After a command, the words it takes. Anything else there is text for it.
+priv fn offer_arguments(mut w: Workspace,text: str,start: u64,at: u64) -> bool {
+    if start == 0 || !commands.is_command(text) || text[0..at].contains("\n") { return false }
+    let head = text[0..start].trim().clone()
+    if head.contains(" ") || head.contains("\t") { return false }
+    let i = commands.lookup(w.catalog,head) ?? { return false }
+    let words = commands.choices(w.catalog[i].value)
+    if words.is_empty() { return false }
+    w.inline_menu = .Arguments
+    w.items.clear()
+    for word in words { w.items.push(session.Choice { label:word.clone(),description:"" }) }
+    // The space before the word stands where @ or $ would.
+    w.replace_from = start-1
+    w.picker.chosen = false
+    list_completions(mut w,text,text[start..at])
+    w.inline_menu == .Arguments
+}
+pub fn completion(mut w: Workspace) {
+    w.inline_menu = .None
+    if w.prompt.marked() || w.dismissed || w.a.focus != .Chat || !w.menu.is_empty() || !w.a.requests.is_empty() { return }
+    let text = w.prompt.text()
+    let at = w.prompt.caret()
+    let end = at == text.len()
+    // In the middle of a draft, complete only a word the caret has finished.
+    if at == 0 || !end && !skill_boundary(text,at) || text.starts_with("!") { return }
+    let start = token_start(text,at)
+    if end && offer_arguments(mut w,text,start,at) { return }
+    if start == at { return }
+    if start == 0 && commands.is_command(text) {
+        if !end { return }
+        w.inline_menu = .Commands
+        w.items = visible_commands(w)
+    } else if text.byte(start) == '@' {
+        w.inline_menu = .Files
+        if !w.files.loaded && w.files.list.is_empty() { w.load.files = true; w.a.hint = LOADING_FILES }
+        // Like the skills, the plugins are asked for when the sign alone is typed.
+        if start+1 == at { engine.list_plugins(mut w.a) }
+        if w.a.skills.is_empty() && start+1 == at && w.a.ready && !w.a.demo {
+            engine.request(mut w.a,"skills/list",engine.skills_params(w.a),"complete")
+        }
+    } else if text.byte(start) == '$' {
+        w.inline_menu = .Skills
+        if start+1 == at { engine.list_apps(mut w.a) }
+        if w.a.skills.is_empty() && start+1 == at && !w.a.demo {
+            engine.request(mut w.a,"skills/list",engine.skills_params(w.a),"complete")
+        }
+        w.items = w.a.skills.clone()
+        for app in w.a.apps { w.items.push(app.clone()) }
+    } else { return }
+    w.replace_from = start
+    w.picker.chosen = false
+    list_completions(mut w,text,text[start+1..at])
+}
+
+// Enter takes a file or skill that was begun by name or picked with the
+// arrows. Anything else that only resembles one is text to send.
+priv fn takes_mention(w: Workspace) -> bool {
+    if w.picker.chosen || w.inline_menu == .Commands || w.selected >= w.order.len() { return true }
+    let typed = w.prompt.text()[w.replace_from+1..w.prompt.caret()].clone()
+    let row = w.items[w.order[w.selected]]
+    let name = row.label.clone()
+    if w.inline_menu == .Skills || w.inline_menu == .Arguments { return name.starts_with(typed) }
+    let start = std.text.lower(typed)
+    if session.names_plugin(row) { return plugin_fit(row,start) == 2 }
+    // A skill among the files shows its own sign.
+    let low = std.text.lower(if name.starts_with("$$") { name[1..].clone() } else { name.clone() })
+    low.starts_with(start) || low.contains("/$start")
+}
+
+// A path with spaces needs quotes to show where it ends.
+priv fn mention(path: str) -> str {
+    if path.contains(" ") && !path.contains("\"") { "@\"$path\"" } else { "@$path" }
+}
+
+priv fn complete(mut w: Workspace, enter: bool) {
+    if w.selected >= w.order.len() { return }
+    if enter && !takes_mention(w) { w.inline_menu = .None; submit(mut w); return }
+    let item = w.items[w.order[w.selected]].clone()
+    let kind = w.inline_menu
+    if kind == .Arguments {
+        // Enter with no word begun runs the command as it stands.
+        let bare = w.replace_from+1 == w.prompt.caret() && !w.picker.chosen
+        w.inline_menu = .None
+        if !(enter && bare) { let _ = w.prompt.replace_range(w.replace_from+1,w.prompt.caret(),if enter { item.label.clone() } else { "${item.label} " }) }
+        if enter { submit(mut w) }
+    } else if kind == .Commands {
+        // Enter runs the highlighted command. A whole name or alias already
+        // says which one, unless the arrows moved to another.
+        let named = commands.lookup(w.catalog,w.prompt.text()) is .Some(_) || commands.stock_only(w.prompt.text())
+        if !enter || w.picker.chosen || !named {
+            let end = w.prompt.caret()
+            compose(mut w,item.label,end)
+            if needs_words(item.label) { return }
+        }
+        if enter { submit(mut w) }
+    } else {
+        w.inline_menu = .None
+        let end = w.prompt.caret()
+        if kind == .Skills { commands.note_use(mut w.used_names,item.label); insert_skill(mut w,item,w.replace_from,end) }
+        // Among the files, only a plugin or a skill has a value.
+        else if !item.value.is_empty() {
+            if item.label.starts_with("$$") { item.label = item.label[1..].clone() }
+            item.description = ""
+            commands.note_use(mut w.used_names,item.label)
+            insert_skill(mut w,item,w.replace_from,end)
+        }
+        else { let _ = w.prompt.replace_range(w.replace_from,end,"${mention(item.label)}${space_after(w,end)}") }
+    }
+}
+
+priv fn space_after(w: Workspace,at: u64) -> str {
+    let text = w.prompt.text()
+    if at < text.len() && skill_boundary(text,at) { "" } else { " " }
+}
+
+// A second Ctrl-C meant to stop Codex can arrive after the turn has ended.
+priv fn settling(w: Workspace) -> bool { w.guard.clock > 0 && w.guard.clock < w.interrupted_at+2*QUIET && w.interrupted_at > 0 }
+const LEAVE: str = "Ctrl-C again to quit"
+
+// The word at the caret may be a file, but the list of files is still loading.
+priv fn unread_mention(w: Workspace) -> bool {
+    if !w.load.files || w.files.loaded || w.a.focus != .Chat { return false }
+    let text = w.prompt.text()
+    let at = w.prompt.caret()
+    let start = at
+    while start > 0 && !text[start-1..start].trim().is_empty() { start -= 1 }
+    start < at && text.byte(start) == '@'
+}
+pub const LOADING_FILES: str = "Loading files…"
+
+priv fn primary_action(mut w: Workspace) {
+    let held = std.mem.take(mut w.held)
+    if unread_mention(w) && held != w.prompt.text() {
+        w.held = w.prompt.text()
+        w.a.hint = LOADING_FILES
+        return
+    }
+    if w.inline_menu != .None { complete(mut w,true) }
+    else { submit(mut w) }
+}
+
+// Every control that stops Codex comes here. Esc also sends what waits in the turn.
+priv fn stop(mut w: Workspace,send: bool = false) {
+    if !w.a.busy && !session.recapping(w.a) { w.a.hint = "No active turn"; return }
+    w.interrupted_at = w.guard.clock
+    if session.recapping(w.a) { engine.cancel_recap(mut w.a); return }
+    if w.a.stopping && w.stop_overdue { w.a.interrupt.force_stop = true; return }
+    if send { engine.interrupt_and_send(mut w.a) } else { only_stop(mut w) }
+}
+
+// Nothing is sent afterwards, also when Esc came first.
+priv fn only_stop(mut w: Workspace) {
+    if w.a.resend { session.pause_queue(mut w.a,"Interrupted") }
+    engine.send_interrupt(mut w.a)
+}
+
+priv fn tool_target(w: Workspace,r: paint.Row) -> bool {
+    r.index+1 == w.tool_target && r.action == (if w.tool_group { .Summary } else { .Fold })
+}
+
+priv fn select_tool(mut w: Workspace,up: bool) {
+    let n = w.history.rows.len()
+    let stop = paint.min(n,w.a.scroll+w.chat_height)
+    let i = if up { stop } else { w.a.scroll }
+    if w.tool_target > 0 {
+        for j in w.a.scroll..stop {
+            if tool_target(w,w.history.rows[j]) { i = if up { j } else { j+1 }; break }
+        }
+    }
+    while (if up { i > 0 } else { i < n }) {
+        if up { i -= 1 }
+        let r = w.history.rows[i]
+        if r.action == .Summary || r.action == .Fold {
+            w.tool_group = r.action == .Summary
+            w.tool_target = r.index+1
+            let first = paint.sub(i+paint.min(3,w.chat_height),w.chat_height)
+            w.a.scroll = paint.min(paint.sub(n,w.chat_height),paint.max(first,paint.min(i,w.a.scroll)))
+            w.a.following = w.a.scroll+w.chat_height >= n
+            return
+        }
+        if !up { i += 1 }
+    }
+    w.a.hint = if up { "No earlier tools" } else { "No later tools" }
+}
+
+// Close an expanded call first, then the group around it.
+priv fn fold_call(mut w: Workspace,index: u64,row: u64) {
+    let e = w.a.entries[index]
+    let leader = session.group_leader(w.a.entries,index,w.a.activity)
+    let opened = session.opened(e.fold,session.starts_folded(e,w.a.activity,w.prefs.folded()))
+    let grouped = for k in 0..row { if w.history.rows[k].action == .Summary && w.history.rows[k].index == leader { break true } } else { false }
+    if grouped && !opened { fold_summary(mut w,leader) } else { fold(mut w,index) }
+}
+priv fn fold_visible(mut w: Workspace) {
+    let stop = paint.min(w.history.rows.len(),w.a.scroll+w.chat_height)
+    if w.tool_target > 0 {
+        for j in w.a.scroll..stop {
+            let r = w.history.rows[j]
+            if !tool_target(w,r) { continue }
+            if w.tool_group { fold_summary(mut w,r.index) } else { fold(mut w,r.index) }
+            return
+        }
+        w.tool_target = 0
+    }
+    let i = stop
+    while i > w.a.scroll {
+        i -= 1
+        let r = w.history.rows[i]
+        if r.action == .Summary { fold_summary(mut w,r.index); return }
+        if r.action == .Fold && r.index < w.a.entries.len() { fold_call(mut w,r.index,i); return }
+    }
+    w.a.hint = "No actions in view"
+}
+
+// A complete key sequence can arrive between frames. Restore the editor
+// before handling another key in that sequence, including paste.
+priv fn show_question(mut w: Workspace,id: str) {
+    engine.open_question(mut w.a,id)
+    if !engine.asking(w.a) || w.a.requests[0].id != id { return }
+    w.skip_confirm = false
+    w.request_id = id.clone()
+    skip_guard(mut w,id)
+    w.reveal_option = true
+    w.answer.set_text(w.a.answer.clone())
+}
+
+priv fn follow_up(w: Workspace) -> bool {
+    engine.asking(w.a) && !w.a.busy && !w.a.requests[0].expired && !w.a.requests[0].message_turn.is_empty() &&
+        w.a.answers.len()+1 == w.a.requests[0].questions.len()
+}
+priv fn answered(w: Workspace) -> bool {
+    !w.a.answers.is_empty() || !w.answer.is_empty() || !w.a.requests[0].later_answers.is_empty()
+}
+// Whether the question moved on, so the editor shows what comes next.
+priv fn question_moves(mut w: Workspace,action: str) -> bool {
+    let expired = w.a.requests[0].expired
+    if action == "previous" { engine.previous_question(mut w.a); return true }
+    if action == "decline" && expired { engine.answer_request(mut w.a,.Skip); return true }
+    if action == "decline" && w.a.requests[0].deferred || action == "respond" && follow_up(w) {
+        engine.defer_question(mut w.a)
+        return true
+    }
+    if action == "decline" || action == "skip-question" {
+        if answered(w) { w.skip_confirm = true; return false }
+        engine.answer_request(mut w.a,.Skip)
+        return true
+    }
+    if action == "confirm-skip" && w.skip_confirm {
+        w.skip_confirm = false
+        engine.answer_request(mut w.a,.Skip)
+        return true
+    }
+    if action != "respond" && !(action == "follow-up" && follow_up(w)) { return false }
+    if expired || !engine.can_answer(w.a,w.a.answer) { return false }
+    engine.answer_request(mut w.a,if action == "follow-up" { .FollowUp } else { .Respond })
+    true
+}
+priv fn decide_question(mut w: Workspace,action: str) {
+    w.a.answer = w.answer.text()
+    if action == "more" { page_request(mut w,false); return }
+    if w.a.requests[0].expired && action != "decline" && action != "previous" { return }
+    if action == "keep" { w.skip_confirm = false; return }
+    if !question_moves(mut w,action) { return }
+    w.answer.set_text(w.a.answer.clone())
+    w.reveal_option = true
+}
+// These change how a request is shown, not what happens to it.
+priv fn view_request(mut w: Workspace,action: str) -> bool {
+    if action == "approval-raw" && !w.a.requests.is_empty() && w.request_id == w.a.requests[0].id {
+        if w.raw_approval { w.a.request_scroll = w.approval_top }
+        else { w.approval_top = w.a.request_scroll; w.a.request_scroll = 0 }
+        w.raw_approval = !w.raw_approval
+        w.more_offers = false
+        w.a.request_end = w.a.request_scroll+1
+        return true
+    }
+    if action == "more-offers" && !w.a.requests.is_empty() { w.more_offers = !w.more_offers; return true }
+    if action == "reviewer" && can_delegate(w) && w.request_id == w.a.requests[0].id {
+        w.more_offers = false
+        remote(mut w,"reviewers","",engine.TASK_APPROVALS)
+        return true
+    }
+    if action == "more" { page_request(mut w,false); return true }
+    false
+}
+priv fn refuse(mut w: Workspace,decision: str) {
+    if w.a.requests[0].thread.is_empty() && engine.stops(w.a.requests[0],decision) { w.interrupted_at = w.guard.clock }
+    engine.decide(mut w.a,decision)
+}
+// Consent counts only for the request on screen, and only once it was read.
+priv fn consent(mut w: Workspace,action: str,extra: Option<session.Decision>) {
+    let seen = !w.raw_approval && !w.a.requests.is_empty() && w.a.requests[0].id == w.request_id
+    if action == "allow" && seen {
+        engine.decide(mut w.a,"accept")
+    } else if extra is .Some(choice) && seen {
+        if choice.once || confirm_wider(mut w,action) { engine.decide(mut w.a,action) }
+    } else if action == "accept" && w.a.requests.is_empty() && w.a.focus == .Confirm {
+        send_preview(mut w)
+    }
+}
+priv fn decide(mut w: Workspace, action: str) {
+    if engine.asking(w.a) { decide_question(mut w,action); return }
+    let extra = extra_choice(w,action)
+    if extra is .None { w.guard.wider = "" }
+    if view_request(mut w,action) { return }
+    if action == "decline" {
+        if w.a.requests.is_empty() { w.a.focus = w.previous; w.confirming = ""; w.preview_text = "" }
+        else { refuse(mut w,"decline") }
+        w.answer.clear()
+    } else if extra is .Some(choice) && choice.once && choice.refuses { refuse(mut w,action) }
+    else if read_through(w) { consent(mut w,action,extra) }
+}
+
+// Whoever reviews can change for the running task and its agents.
+priv fn can_delegate(w: Workspace) -> bool {
+    w.a.side.serial == 0 && !w.a.requests.is_empty() && !w.a.requests[0].approval_turn.is_empty()
+}
+// One line stays in view, so no line can slip between two pages.
+priv fn page_request(mut w: Workspace,up: bool) {
+    let step = paint.max(1,paint.sub(w.question_height,1))
+    w.a.request_scroll = if up { paint.sub(w.a.request_scroll,step) } else { paint.min(w.a.request_end,w.a.request_scroll+step) }
+}
+priv fn extra_choice(w: Workspace,name: str) -> Option<session.Decision> {
+    if w.a.requests.is_empty() || engine.asking(w.a) { return .None }
+    for choice in w.a.requests[0].choices { if choice.name == name { return .Some(choice.clone()) } }
+    .None
+}
+priv fn extra_key(w: Workspace,c: u32) -> str {
+    if w.a.requests.is_empty() { return "" }
+    for choice in w.a.requests[0].choices { if choice.key == std.text.from_scalar(c) { return choice.name.clone() } }
+    ""
+}
+
+priv fn skip_key(mut w: Workspace,k: tui.KeyEvent) {
+    let c = k.code
+    if k.kind != terminal.KEY_PRESS || k.mods != 0 { return }
+    if c == 'y' { decide(mut w,"confirm-skip") }
+    else if c == terminal.KEY_ESCAPE || c == terminal.KEY_ENTER || c == 'n' { decide(mut w,"keep") }
+}
+// Escape closes what was opened over the request before it refuses.
+priv fn refuse_key(mut w: Workspace,k: tui.KeyEvent) {
+    if k.kind != terminal.KEY_PRESS { return }
+    let escape = k.code == terminal.KEY_ESCAPE
+    if escape && w.raw_approval { decide(mut w,"approval-raw"); return }
+    if escape && w.more_offers { decide(mut w,"more-offers"); return }
+    decide(mut w,"decline")
+    if !escape { only_stop(mut w) }
+}
+// What Ctrl does with this key while a question is open, if anything.
+priv fn question_chord(w: Workspace,k: tui.KeyEvent) -> str {
+    if k.mods != terminal.MOD_CTRL { return "" }
+    let c = k.code
+    let pressed = k.kind == terminal.KEY_PRESS
+    if c == 'b' && !w.a.answers.is_empty() { return "previous" }
+    if c == 'f' && pressed && follow_up(w) { return "follow-up" }
+    if c == 's' && pressed && w.a.requests[0].deferred { return "skip-question" }
+    if c == 'y' && w.a.requests[0].expired { return "copy" }
+    ""
+}
+priv fn question_key(mut w: Workspace,k: tui.KeyEvent) {
+    let c = k.code
+    if c == terminal.KEY_ENTER {
+        if k.kind == terminal.KEY_PRESS && k.mods == 0 { decide(mut w,"respond") }
+        return
+    }
+    let chord = question_chord(w,k)
+    if chord == "copy" { copy_answers(mut w); return }
+    if !chord.is_empty() { decide(mut w,chord); return }
+    let plain = k.mods & (terminal.MOD_CTRL | terminal.MOD_ALT) == 0
+    let erased = (plain && c >= ' ' && c < 57344) && typed_over(mut w,c)
+    if !erased || c != terminal.KEY_BACKSPACE { w.answer.key(k) }
+    w.a.answer = w.answer.text(); w.reveal_option = true
+}
+priv fn approval_key(mut w: Workspace,c: u32) {
+    if c == 'n' { decide(mut w,"decline") }
+    else if c == 'r' { decide(mut w,"approval-raw") }
+    else if c == 'm' { decide(mut w,"more-offers") }
+    else if c == 'v' { decide(mut w,"reviewer") }
+    else if c == 'y' { decide(mut w,"allow") }
+    else if c == terminal.KEY_ENTER { decide(mut w,"accept") }
+    else { let name = extra_key(w,c); if !name.is_empty() { decide(mut w,name) } }
+}
+priv fn answer_key(mut w: Workspace, k: tui.KeyEvent) {
+    let c = k.code
+    if w.skip_confirm && engine.asking(w.a) { skip_key(mut w,k); return }
+    if c == terminal.KEY_ESCAPE || (c == 'c' && (k.mods & terminal.MOD_CTRL) != 0) { refuse_key(mut w,k); return }
+    if engine.asking(w.a) && question_navigation(mut w,k) { return }
+    if c == terminal.KEY_PAGE_DOWN || c == terminal.KEY_PAGE_UP { page_request(mut w,c == terminal.KEY_PAGE_UP) }
+    else if c == terminal.KEY_DOWN { w.a.request_scroll = paint.min(w.a.request_end,w.a.request_scroll+1) }
+    else if c == terminal.KEY_UP { w.a.request_scroll = paint.sub(w.a.request_scroll,1) }
+    else if engine.asking(w.a) { question_key(mut w,k) }
+    else if k.mods == 0 && k.kind == terminal.KEY_PRESS { approval_key(mut w,c) }
+}
+
+// Questions that explain themselves above their answers, in the description of
+// the first one.
+priv fn explains(menu: str) -> bool {
+    menu == REVIEW_MENU || menu == QUIT_MENU || menu == REWIND_MENU || menu == ALL_ACCESS || menu == NEW_GOAL || menu == TRUST || menu == UNTRUSTED || menu == DELETE || menu == DROP_TREE || menu == PLUGIN || menu == HOOK || menu == KEY || menu == NEW_KEY || menu == RETRY || menu == DIAGNOSTICS
+}
+priv fn is_confirm(menu: str) -> bool {
+    explains(menu) || menu == STOP_TERMINALS_MENU || menu == CLEAR_GOAL_MENU ||
+    menu == CLOSE_THREAD_MENU || menu == CLOSE_SIDE_MENU || menu == STOP_ALL_MENU || menu == ARCHIVE_MENU || menu == DISCARD_MENU || menu == NOTES_FIRST || menu == DELETE_COMMENT_MENU
+}
+// Ctrl-R asks again for whatever the open list shows.
+priv fn reload_list(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    if k.code != 'r' || k.mods != terminal.MOD_CTRL { return false }
+    if w.menu == FILES_MENU {
+        if k.kind == terminal.KEY_PRESS { open_files(mut w) }
+        return true
+    }
+    if !w.a.listing.name.is_empty() {
+        if k.kind == terminal.KEY_PRESS {
+            if w.menu != engine.MODEL_MENU { w.items.clear(); refilter(mut w) }
+            engine.retry_listing(mut w.a)
+        }
+        return true
+    }
+    if w.menu == EARLIER_MENU { navigate(mut w,false); return true }
+    false
+}
+priv fn page_description(mut w: Workspace,c: u32) -> bool {
+    if w.menu != REVIEW_MENU && w.picker.description_end == 0 { return false }
+    if c != terminal.KEY_PAGE_UP && c != terminal.KEY_PAGE_DOWN { return false }
+    let step = paint.max(1,paint.sub(w.picker.description_height,1))
+    w.picker.description_top = if c == terminal.KEY_PAGE_UP { paint.sub(w.picker.description_top,step) }
+        else { paint.min(w.picker.description_end,w.picker.description_top+step) }
+    true
+}
+priv fn shortcuts_key(mut w: Workspace,c: u32) -> bool {
+    if c == terminal.KEY_UP || c == terminal.KEY_DOWN {
+        w.picker.description_top = if c == terminal.KEY_UP { paint.sub(w.picker.description_top,1) }
+            else { paint.min(w.picker.description_end,w.picker.description_top+1) }
+        return true
+    }
+    if c == terminal.KEY_ENTER || c == terminal.KEY_TAB { return true }
+    w.picker.description_top = if c == terminal.KEY_END { w.picker.description_end } else { 0 }
+    c == terminal.KEY_HOME || c == terminal.KEY_END
+}
+priv fn browser_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let c = k.code
+    if c == terminal.KEY_ESCAPE { back(mut w); return true }
+    if c == 'r' && (k.mods & terminal.MOD_CTRL) != 0 { if !w.browser.detail { retry(mut w) }; return true }
+    if !w.browser.detail || !w.items.is_empty() && !w.browser.tool { return false }
+    if c == terminal.KEY_ENTER && w.a.inventory.plugins { if k.kind == terminal.KEY_PRESS { ask_plugin(mut w) }; return true }
+    if c == terminal.KEY_DOWN { w.browser.scroll = paint.min(w.browser.end,w.browser.scroll+1) }
+    if c == terminal.KEY_UP { w.browser.scroll = paint.sub(w.browser.scroll,1) }
+    if c == terminal.KEY_PAGE_DOWN { w.browser.scroll = paint.min(w.browser.end,w.browser.scroll+w.browser.step) }
+    if c == terminal.KEY_PAGE_UP { w.browser.scroll = paint.sub(w.browser.scroll,w.browser.step) }
+    true
+}
+// Settings has tabs, a search box and values that change in place.
+priv fn settings_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let c = k.code
+    if c == terminal.KEY_TAB {
+        if !w.query.is_empty() { w.picker.editing = !w.picker.editing; return true }
+        let n = groups().len()
+        let step = if (k.mods & terminal.MOD_SHIFT) != 0 { n-1 } else { 1u64 }
+        category(mut w,(w.picker.category+step)%n)
+        return true
+    }
+    if c == terminal.KEY_DOWN && w.picker.editing || c == terminal.KEY_UP && w.selected == 0 {
+        w.picker.editing = c == terminal.KEY_UP
+        return true
+    }
+    if w.picker.editing { return settings_search_key(mut w,k) }
+    if c == terminal.KEY_LEFT || c == terminal.KEY_RIGHT {
+        if w.selected < w.order.len() && w.prefs.rows[w.order[w.selected]].action.is_empty() { choose(mut w,false,c == terminal.KEY_LEFT) }
+        return true
+    }
+    if c != ' ' || k.mods != 0 { return false }
+    if k.kind == terminal.KEY_PRESS { choose(mut w,false) }
+    true
+}
+priv fn settings_search_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let c = k.code
+    if c == terminal.KEY_ENTER && !w.query.is_empty() {
+        if k.kind == terminal.KEY_PRESS && !w.order.is_empty() { w.picker.editing = false }
+        return true
+    }
+    if c != terminal.KEY_LEFT && c != terminal.KEY_RIGHT { return false }
+    composer.key(mut w.query,k)
+    true
+}
+priv fn menu_took(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let c = k.code
+    if w.menu == VIEW_SOURCE_MENU { source_key(mut w,k); return true }
+    if w.menu == NEW_KEY { take_key(mut w,k); return true }
+    if w.menu == LINKS_MENU && links_key(mut w,k) { return true }
+    if w.menu == QUEUE_MENU && queue_key(mut w,k) { return true }
+    if w.menu == RENAME_MENU && c == terminal.KEY_TAB { use_suggestion(mut w); return true }
+    if reload_list(mut w,k) || page_description(mut w,c) { return true }
+    if is_confirm(w.menu) && c == terminal.KEY_TAB { navigate(mut w,w.selected > 0); return true }
+    if w.menu == SHORTCUTS_MENU && shortcuts_key(mut w,c) { return true }
+    if browsing(w) && browser_key(mut w,k) { return true }
+    w.menu == SETTINGS_MENU && settings_key(mut w,k)
+}
+priv fn search_list(mut w: Workspace,k: tui.KeyEvent) {
+    let old = w.query.text()
+    composer.key(mut w.query,k)
+    // Moving the caret changes nothing in the list.
+    if w.query.text() == old { return }
+    w.picker.editing = !w.query.is_empty()
+    w.selected = 0
+    w.picker.top = 0
+    refilter(mut w)
+}
+priv fn menu_key(mut w: Workspace,k: tui.KeyEvent) {
+    if menu_took(mut w,k) { return }
+    let c = k.code
+    if c == terminal.KEY_ESCAPE { leave_picker(mut w) }
+    else if (k.mods & (terminal.MOD_CTRL | terminal.MOD_SUPER)) != 0 && c == 'p' { dismiss(mut w) }
+    else if c == terminal.KEY_UP || c == terminal.KEY_DOWN { navigate(mut w,c == terminal.KEY_UP) }
+    else if c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN { page_picker(mut w,c == terminal.KEY_PAGE_UP) }
+    else if c == terminal.KEY_ENTER && k.kind == terminal.KEY_PRESS {
+        choose(mut w,false)
+    }
+    else if c == terminal.KEY_TAB {
+        if w.menu == COMMANDS_MENU || w.menu == engine.MODEL_MENU || w.menu == LEVELS { choose(mut w,true) }
+        else { navigate(mut w,(k.mods & terminal.MOD_SHIFT) != 0) }
+    }
+    else if (c == terminal.KEY_HOME || c == terminal.KEY_END) && (w.query.is_empty() || w.menu == SETTINGS_MENU && !w.picker.editing) {
+        navigate(mut w,c == terminal.KEY_HOME,paint.max(1,w.order.len()))
+    }
+    else if !is_confirm(w.menu) { search_list(mut w,k) }
+}
+
+priv fn fold_summary(mut w: Workspace,index: u64) {
+    if index >= w.a.entries.len() { return }
+    let folded = session.group_folded(w.a.activity,w.prefs.folded())
+    w.a.entries[index].summary_fold = if session.opened(w.a.entries[index].summary_fold,folded) { -1 } else { 1 }
+    w.toggled = index+1
+    invalidate_activity(mut w)
+}
+priv fn fold(mut w: Workspace, index: u64) {
+    if index >= w.a.entries.len() { return }
+    let e = w.a.entries[index]
+    let folded = session.starts_folded(e,w.a.activity,w.prefs.folded())
+    let value: i32 = if session.opened(e.fold,folded) { -1 } else { 1 }
+    w.toggled = index+1
+    w.a.entries[index].fold = value
+    invalidate_activity(mut w)
+}
+priv fn invalidate_activity(mut w: Workspace) {
+    w.select.selection = false
+    w.history.width = 0
+    w.a.version += 1
+}
+priv fn fold_all(mut w: Workspace,expand: bool) {
+    let value: i32 = if expand { 1 } else { -1 }
+    for e in mut w.a.entries {
+        if e.role != .Tool && e.role != .Reasoning { continue }
+        e.summary_fold = value
+        if e.role == .Tool { e.fold = value }
+    }
+    invalidate_activity(mut w)
+}
+priv fn toggle_tools(mut w: Workspace) {
+    let state = w.history.tools
+    // Multiple keyboard commands can arrive between paints.
+    if w.history.width == 0 || w.a.version != w.history.version {
+        state = .Empty
+        let collapsed = w.prefs.folded()
+        for i in 0..w.a.entries.len() {
+            if w.a.entries[i].role == .Tool {
+                state = transcript.include_tool(state,w.a.entries[i],w.a.activity,collapsed)
+                if state == .Expanded { break }
+            }
+        }
+    }
+    if state != .Empty { fold_all(mut w,state == .Collapsed) }
+}
+// Only plain keys are commands. Arrows and Ctrl keys work as in Insert mode.
+priv fn vim_command(k: tui.KeyEvent) -> bool {
+    (k.mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0 && !composer.navigation(k.code) && k.code != terminal.KEY_DELETE || k.code == terminal.KEY_ENTER
+}
+priv fn normal(mut w: Workspace,c: u32) {
+    let again = w.vim_g
+    w.vim_g = false
+    if (c == 'j' || c == 'k') && recall(mut w,c == 'k') { return }
+    if c == 'i' || c == 'a' || c == 'I' || c == 'A' || c == 'o' || c == 'O' {
+        w.prompt.start_typing(c)
+        w.vim_normal = false
+        return
+    }
+    if c == 'g' && !again { w.vim_g = true; return }
+    if composer.motion(c) { w.prompt.travel_to(c); return }
+    if c > 32 && c < 127 && c != 'h' && c != 'j' && c != 'k' && c != 'l' && c != 'x' && c != 'u' && c != '/' {
+        let name = ""
+        name.push_char(std.text.Char(c))
+        w.a.hint = "No Vim key $name here    i Type"
+    }
+    if c == 'h' || c == terminal.KEY_BACKSPACE { w.prompt.key(tui.KeyEvent { code: terminal.KEY_LEFT }) }
+    if c == 'l' { w.prompt.key(tui.KeyEvent { code: terminal.KEY_RIGHT }) }
+    if c == 'j' { w.prompt.key(tui.KeyEvent { code: terminal.KEY_DOWN }) }
+    if c == 'k' { w.prompt.key(tui.KeyEvent { code: terminal.KEY_UP }) }
+    if c == 'x' { w.prompt.key(tui.KeyEvent { code: terminal.KEY_DELETE }) }
+    if c == 'u' { w.prompt.key(tui.KeyEvent { code: 'z',mods: terminal.MOD_CTRL }) }
+    if c == '/' { w.vim_normal = false; let _ = w.prompt.insert("/"); w.dismissed = false; completion(mut w) }
+}
+// The first Escape only lets go of a selected tool.
+priv fn unselects_tool(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    if w.tool_target == 0 || w.a.prefix || (k.mods & terminal.MOD_CTRL) != 0 && k.code == 'x' { return false }
+    w.tool_target = 0
+    k.code == terminal.KEY_ESCAPE
+}
+priv fn ask_quit(mut w: Workspace) {
+    if w.menu == QUIT_MENU { return }
+    if !w.feedback.writing.is_empty() { w.feedback.quit = true; simple(mut w,DISCARD_MENU,"Keep editing|Discard") }
+    else if w.a.focus == .Editing { cancel_edit(mut w,true) }
+    else { w.a.quit = true }
+}
+priv fn stop_turn(mut w: Workspace) {
+    // An answer that can no longer be sent is worth keeping.
+    if engine.asking(w.a) && w.a.requests[0].expired { copy_answers(mut w); return }
+    if !w.a.requests.is_empty() { decide(mut w,"decline") }
+    if !w.menu.is_empty() { dismiss(mut w) }
+    w.a.prefix = false
+    stop(mut w)
+}
+// Ctrl-Q quits and Ctrl-C stops Codex, whatever else is open.
+priv fn quit_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    if (k.mods & terminal.MOD_CTRL) == 0 || k.code != 'q' && k.code != 'c' { return false }
+    if k.kind != terminal.KEY_PRESS { return true }
+    if k.code == 'q' { ask_quit(mut w); return true }
+    if w.a.busy || session.recapping(w.a) { stop_turn(mut w); return true }
+    settling(w)
+}
+priv fn prefix_key(mut w: Workspace,k: tui.KeyEvent) {
+    w.a.prefix = false
+    if k.kind == terminal.KEY_PRESS { prefix_action(mut w,k.code) }
+}
+priv fn full_request_key(mut w: Workspace,k: tui.KeyEvent,opens: bool) -> bool {
+    if w.a.prefix {
+        w.a.prefix = false
+        if k.code == 'z' && k.kind == terminal.KEY_PRESS { expand_view(mut w) }
+        return true
+    }
+    if opens { w.a.prefix = true }
+    opens
+}
+// The rest of the workspace stays reachable while a request waits.
+priv fn docked_key(mut w: Workspace,k: tui.KeyEvent,opens: bool) -> bool {
+    let c = k.code
+    if w.a.prefix { prefix_key(mut w,k); return true }
+    if opens { w.a.prefix = true; return true }
+    if reachable(w) && w.a.request_end == 0 && (c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN) {
+        scroll(mut w,c == terminal.KEY_PAGE_UP,paint.max(1,paint.sub(w.chat_height,1)))
+        return true
+    }
+    if c != terminal.KEY_TAB || k.mods != 0 || w.a.focus != .Chat || engine.asking(w.a) || !beside(w) { return false }
+    if k.kind == terminal.KEY_PRESS { focus_doc(mut w,true) }
+    true
+}
+priv fn waiting_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let opens = (k.mods & terminal.MOD_CTRL) != 0 && k.code == 'x'
+    if w.request_full && !w.a.requests.is_empty() && !w.skip_confirm && full_request_key(mut w,k,opens) { return true }
+    if docked(w) && docked_key(mut w,k,opens) { return true }
+    if w.a.focus != .Confirm && (w.a.requests.is_empty() || !reachable(w)) { return false }
+    if ready(w) { request_key(mut w,k) } else { held_key(mut w,k) }
+    true
+}
+// Ctrl-R saves again what could not be saved, or read, before.
+priv fn save_again(mut w: Workspace) -> bool {
+    if w.menu == SETTINGS_MENU && w.selected < w.order.len() && !w.prefs.rows[w.order[w.selected]].shared.is_empty() {
+        engine.retry_summary(mut w.a)
+        return true
+    }
+    if !w.menu.is_empty() && w.menu != SETTINGS_MENU { return false }
+    if unsaved(w).is_empty() && file_issue(w).is_empty() { return false }
+    if w.prefs_failed || !w.prefs.file.issue.is_empty() { w.prefs.dirty = true }
+    if w.review_failed || !w.notes_file.issue.is_empty() { w.a.dirty = true }
+    true
+}
+// The key after Ctrl-X is never text, and an unsaved edit stays open.
+priv fn prefix_over(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let c = k.code
+    let writing = !w.feedback.writing.is_empty() || w.a.focus == .Editing && !w.feedback.open
+    if w.a.prefix && writing {
+        w.a.prefix = false
+        if c != terminal.KEY_ESCAPE { w.a.hint = "Save or cancel your edit first" }
+        return true
+    }
+    if !writing && !w.feedback.open { return false }
+    if (k.mods & terminal.MOD_CTRL) != 0 && c == 'x' { w.a.prefix = true; return true }
+    if !w.a.prefix { return false }
+    w.a.prefix = false
+    if k.kind != terminal.KEY_PRESS || c == terminal.KEY_ESCAPE || chord_sends(w,c) { return true }
+    if c != '?' && c != 'r' && c != 'l' { w.feedback.open = false }
+    prefix_action(mut w,c)
+    true
+}
+priv fn leave_note(mut w: Workspace) {
+    let baseline = if w.feedback.writing == "Instructions" { extra_text(w,extra_group(w)) } else { w.feedback.pending.body.clone() }
+    if w.note.text() != baseline { w.feedback.quit = false; simple(mut w,DISCARD_MENU,"Keep editing|Discard") }
+    else { w.feedback.writing = "" }
+}
+priv fn note_key(mut w: Workspace,k: tui.KeyEvent) {
+    let c = k.code
+    let ctrl = (k.mods & terminal.MOD_CTRL) != 0
+    let either = ctrl || (k.mods & terminal.MOD_SUPER) != 0
+    if c == terminal.KEY_ESCAPE || ctrl && c == 'c' { leave_note(mut w) }
+    else if either && c == 's' || c == terminal.KEY_ENTER && k.mods == 0 { save_note(mut w) }
+    else if either && c == 'g' { w.spelling = true }
+    else if (c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN) && writing_here(w) {
+        let n = paint.max(1,paint.sub(w.view.height,1))
+        scroll_doc(mut w,c == terminal.KEY_PAGE_UP,n)
+    }
+    else if c == terminal.KEY_ENTER { let _ = w.note.insert("\n"); w.view.reveal = true }
+    else { w.note.key(k); w.view.reveal = true }
+}
+// With nothing to stop, Ctrl-C leaves one thing at a time.
+priv fn leave_key(mut w: Workspace,leaving: bool) {
+    if w.a.busy { only_stop(mut w) }
+    else if w.a.focus == .Editing { cancel_edit(mut w) }
+    else if w.a.focus != .Chat && w.doc_select.selected { w.doc_select.selected = false }
+    else if w.a.focus != .Chat { close_doc(mut w) }
+    else if !draft_free(w) { set_aside(mut w) }
+    else if leaving { w.a.quit = true }
+    else { w.a.hint = LEAVE }
+}
+priv fn clipboard_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let c = k.code
+    let ctrl = (k.mods & terminal.MOD_CTRL) != 0
+    let cmd = (k.mods & terminal.MOD_SUPER) != 0
+    if cmd && c == 'c' { copy(mut w); return true }
+    if (ctrl || cmd) && c == 'g' && (w.a.focus == .Editing || w.a.focus == .Chat) { w.spelling = true; return true }
+    if (cmd || ctrl && w.a.focus == .Chat) && c == 'v' { w.ask(.Paste); return true }
+    false
+}
+priv fn edit_key(mut w: Workspace,k: tui.KeyEvent) {
+    let c = k.code
+    let either = (k.mods & (terminal.MOD_CTRL | terminal.MOD_SUPER)) != 0
+    if either && c == 's' { save(mut w) }
+    else if either && c == 'p' { if k.kind == terminal.KEY_PRESS { toggle_preview(mut w) } }
+    else if w.view.preview { doc_key(mut w,k) }
+    else if c == terminal.KEY_ESCAPE { cancel_edit(mut w) }
+    else if c == terminal.KEY_ENTER { let _ = w.draft.insert("\n") }
+    else if (k.mods & terminal.MOD_ALT) != 0 && (c == terminal.KEY_UP || c == terminal.KEY_DOWN) {
+        composer.reorder(mut w.draft,c == terminal.KEY_UP)
+    } else { w.draft.key(k) }
+}
+priv fn chat_shortcut(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let c = k.code
+    let ctrl = (k.mods & terminal.MOD_CTRL) != 0
+    let cmd = (k.mods & terminal.MOD_SUPER) != 0
+    if (ctrl || cmd) && c == 'p' { palette(mut w); return true }
+    if cmd && c == ',' { execute(mut w,"settings"); return true }
+    if ctrl && c == 'r' && w.a.demo { w.replay.playing = false; step(mut w); return true }
+    if ctrl && c == 'r' { if k.kind == terminal.KEY_PRESS { prompt_history(mut w) }; return true }
+    if c == terminal.KEY_F1+2 { find_open(mut w); return true }
+    if (k.mods & terminal.MOD_ALT) != 0 && (c == '.' || c == ',') {
+        if !blocked(mut w,"effort") { engine.step_effort(mut w.a,c == '.') }
+        return true
+    }
+    if ctrl && c == 't' { execute(mut w,"activity"); return true }
+    if ctrl && c == 'o' { w.a.following = true; return true }
+    if c != terminal.KEY_PAGE_UP && c != terminal.KEY_PAGE_DOWN { return false }
+    scroll(mut w,c == terminal.KEY_PAGE_UP,paint.max(1,paint.sub(w.chat_height,1)))
+    true
+}
+priv fn inline_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let c = k.code
+    if c == terminal.KEY_UP || c == terminal.KEY_DOWN { navigate(mut w,c == terminal.KEY_UP); return true }
+    if c == terminal.KEY_ESCAPE { dismiss(mut w); return true }
+    if c != terminal.KEY_TAB { return false }
+    if k.kind == terminal.KEY_PRESS { complete(mut w,false) }
+    true
+}
+priv fn escape_chat(mut w: Workspace,primed: bool) {
+    if w.select.selection { w.select.selection = false; return }
+    if !w.awaiting.is_empty() { stop_awaiting(mut w); w.a.hint = "Not sent. Your draft stays here."; return }
+    if w.prefs.on(.Vim) && !w.vim_normal { w.vim_normal = true; return }
+    if w.a.busy || session.recapping(w.a) { if !w.a.stopping { stop(mut w,true) } }
+    else if draft_free(w) && can_rewind(w) && commands.blocked_reason(w.a,"rewind","").is_empty() {
+        if primed { rewind_menu(mut w) }
+        else { w.primed = true; w.a.hint = "Esc again to edit an earlier message" }
+    }
+}
+priv fn edit_prompt(mut w: Workspace,k: tui.KeyEvent) {
+    w.prompt.key(k)
+    reconcile_skills(mut w)
+    w.dismissed = false
+    // Walking through a finished mention must not take the arrow keys.
+    if w.vim_normal || composer.navigation(k.code) && w.prompt.caret() < w.prompt.text().len() { w.inline_menu = .None }
+    else { completion(mut w) }
+}
+priv fn prompt_key(mut w: Workspace,k: tui.KeyEvent) {
+    let c = k.code
+    if c == terminal.KEY_TAB {
+        if w.a.busy && k.mods == 0 && k.kind == terminal.KEY_PRESS { submit(mut w,true) }
+    }
+    else if c == terminal.KEY_ENTER && k.mods == 0 { if k.kind == terminal.KEY_PRESS { primary_action(mut w) } }
+    else if c == '?' && draft_free(w) { shortcuts(mut w) }
+    else if (c == terminal.KEY_UP || c == terminal.KEY_DOWN) && k.mods == 0 && recall(mut w,c == terminal.KEY_UP) { }
+    else if w.vim_normal && vim_command(k) { normal(mut w,c); reconcile_skills(mut w) }
+    else { edit_prompt(mut w,k) }
+}
+priv fn chat_key(mut w: Workspace,k: tui.KeyEvent,primed: bool) {
+    let c = k.code
+    let pressed = k.kind == terminal.KEY_PRESS
+    if chat_shortcut(mut w,k) { return }
+    if c == terminal.KEY_TAB && k.mods == terminal.MOD_SHIFT {
+        if pressed { toggle_mode(mut w) }
+        return
+    }
+    if c == terminal.KEY_TAB && k.mods == 0 && w.inline_menu == .None && pressed && tab_doc(mut w) { return }
+    if w.inline_menu != .None && w.a.focus == .Chat && inline_key(mut w,k) { return }
+    if c != terminal.KEY_ESCAPE { prompt_key(mut w,k) }
+    else if pressed { escape_chat(mut w,primed) }
+}
+// What lies over the conversation takes the key before it does.
+priv fn overlay_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let c = k.code
+    if priority_menu(w) { menu_key(mut w,k); return true }
+    if waiting_key(mut w,k) { return true }
+    if w.diagrams.expanded > 0 { diagram_key(mut w,c); return true }
+    if w.diagrams.images.expanded > 0 { image_key(mut w,c); return true }
+    if (k.mods & terminal.MOD_CTRL) != 0 && c == 'r' && k.kind == terminal.KEY_PRESS && save_again(mut w) { return true }
+    if !w.menu.is_empty() { menu_key(mut w,k); return true }
+    if prefix_over(mut w,k) { return true }
+    if !w.feedback.writing.is_empty() { note_key(mut w,k); return true }
+    if w.feedback.open { feedback_key(mut w,k); return true }
+    if w.a.prefix { prefix_key(mut w,k); return true }
+    w.find.open && w.a.focus == .Chat && find_key(mut w,k)
+}
+// With the conversation beside it, a page leaves Shift-Tab to the mode.
+priv fn page_key(mut w: Workspace,k: tui.KeyEvent) {
+    if !beside(w) || k.code != terminal.KEY_TAB || k.mods != terminal.MOD_SHIFT { doc_key(mut w,k); return }
+    if k.kind == terminal.KEY_PRESS { toggle_mode(mut w) }
+}
+pub fn key(mut w: Workspace, k: tui.KeyEvent) {
+    if k.kind == terminal.KEY_RELEASE { return }
+    let c = k.code
+    let ctrl = (k.mods & terminal.MOD_CTRL) != 0
+    let leaving = w.a.hint == LEAVE
+    w.a.hint = ""
+    let primed = w.primed
+    w.primed = false
+    w.gesture = composer.Gesture {}
+    if c != terminal.KEY_ENTER { w.held = "" }
+    if fix_key(mut w,k) { return }
+    if c == terminal.KEY_ESCAPE && !w.a.prefix && edit_shortcut(mut w,k) { return }
+    if unselects_tool(mut w,k) || quit_key(mut w,k) { return }
+    if w.a.cols < 36 || w.a.rows < 13 {
+        if ctrl && c == 'c' { w.a.quit = true }
+        return
+    }
+    if c != terminal.KEY_ESCAPE && !w.a.prefix && edit_shortcut(mut w,k) { return }
+    if overlay_key(mut w,k) { return }
+    if ctrl && c == 'c' { leave_key(mut w,leaving); return }
+    if clipboard_key(mut w,k) { return }
+    if w.a.focus == .Editing { edit_key(mut w,k); return }
+    if ctrl && c == 'x' { w.a.prefix = true; return }
+    if w.a.focus != .Chat { page_key(mut w,k) } else { chat_key(mut w,k,primed) }
+}
+
+priv fn paste_query(mut w: Workspace,text: str) {
+    if is_confirm(w.menu) || browsing(w) && w.browser.tool { return }
+    let _ = w.query.paste(text)
+    w.picker.editing = true
+    w.selected = 0
+    w.picker.top = 0
+    w.picker.description_top = 0
+    refilter(mut w)
+}
+priv fn paste_prompt(mut w: Workspace,move text: str) {
+    w.a.focus = .Chat
+    w.inline_menu = .None
+    // The runtime checks the files before anything is attached.
+    let paths = if commands.is_command(w.prompt.text()) || w.prompt.text().starts_with("!") { let no: Vec<str> = []; no } else { dropped(text) }
+    if !paths.is_empty() && !w.a.demo { w.ask(.Drop { paths,text }); return }
+    insert_paste(mut w,text)
+}
+pub fn paste(mut w: Workspace, raw: str) {
+    let text = raw.replace("\r\n","\n").replace("\r","\n")
+    if fixing(w) { land(mut w); close_fixes(mut w) }
+    if priority_menu(w) || w.skip_confirm || w.menu == VIEW_SOURCE_MENU { return }
+    if !w.a.requests.is_empty() && reachable(w) && !ready(w) {
+        w.guard.from = w.guard.clock
+        if !typing_below(w) { return }
+    } else if !w.a.requests.is_empty() && reachable(w) || w.a.focus == .Confirm {
+        if engine.asking(w.a) { let _ = typed_over(mut w); let _ = w.answer.paste(text); w.a.answer = w.answer.text(); w.reveal_option = true }
+        return
+    }
+    if viewing(w) { return }
+    if !w.menu.is_empty() { paste_query(mut w,text) }
+    else if !w.feedback.writing.is_empty() { let _ = w.note.paste(text); w.view.reveal = true }
+    else if w.feedback.open || w.view.preview { return }
+    else if w.a.focus == .Editing { let _ = w.draft.paste(text) }
+    else if w.a.focus != .Chat { return }
+    else if w.find.open { if w.find.fresh { w.find.fresh = false; w.find.query.clear() }; let _ = w.find.query.paste(text) }
+    else { paste_prompt(mut w,move text) }
+}
+priv fn insert_paste(mut w: Workspace,text: str) {
+    let made = w.prompt.past.made
+    let padded = w.prompt.text().starts_with(" !")
+    let _ = w.prompt.paste_text(text)
+    reconcile_skills(mut w)
+    if !padded && w.prompt.text().starts_with(" !") { w.a.hint = "Pasted as text. Remove the first space to run it as a command." }
+    else if w.prefs.on(.Paste) && text.len() > 256 && w.prompt.past.made == made { w.a.hint = "Pasted ${text.len()} bytes" }
+}

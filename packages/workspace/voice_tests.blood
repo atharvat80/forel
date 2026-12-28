@@ -1,0 +1,140 @@
+namespace desk
+
+priv fn on_call() -> Workspace {
+    let w = live_composer()
+    engine.start_voice(mut w.a,false)
+    engine.voice_live(mut w.a)
+    w
+}
+priv fn talk_key(mut w: Workspace,code: u32,kind: u8,now: u64) {
+    let d = Sides {}
+    assert voice_key(mut w,mut d,terminal.Event.Key { code,mods:0,kind,key:code,us_key:.None },now)
+}
+
+test "a tap on F9 switches the microphone and holding it lasts until the release" {
+    let w = on_call()
+    talk_key(mut w,TALK_KEY,terminal.KEY_PRESS,1_000_000_000)
+    talk_key(mut w,TALK_KEY,terminal.KEY_RELEASE,1_100_000_000)
+    assert w.a.voice.muted
+    // Hold to talk, with a moment for the last word.
+    talk_key(mut w,TALK_KEY,terminal.KEY_PRESS,2_000_000_000)
+    assert !w.a.voice.muted
+    talk_key(mut w,TALK_KEY,terminal.KEY_REPEAT,2_400_000_000)
+    talk_key(mut w,TALK_KEY,terminal.KEY_RELEASE,3_000_000_000)
+    assert !w.a.voice.muted && !tick_voice(mut w,3_100_000_000)
+    assert tick_voice(mut w,3_300_000_000) && w.a.voice.muted
+    // A quick tap stays on, and holding then is a pause.
+    talk_key(mut w,TALK_KEY,terminal.KEY_PRESS,4_000_000_000)
+    talk_key(mut w,TALK_KEY,terminal.KEY_RELEASE,4_050_000_000)
+    assert !w.a.voice.muted && !tick_voice(mut w,9_000_000_000)
+    talk_key(mut w,TALK_KEY,terminal.KEY_PRESS,10_000_000_000)
+    assert w.a.voice.muted
+    talk_key(mut w,TALK_KEY,terminal.KEY_RELEASE,11_000_000_000)
+    assert !w.a.voice.muted
+}
+
+test "leaving the window while holding F9 mutes at once" {
+    let w = on_call()
+    let d = Sides {}
+    w.a.voice.muted = true
+    w.talk.releases = true
+    talk_key(mut w,TALK_KEY,terminal.KEY_PRESS,1_000_000_000)
+    assert !w.a.voice.muted
+    assert !voice_key(mut w,mut d,terminal.Event.Focus { gained:false },1_050_000_000)
+    assert w.a.voice.muted && !w.talk.held
+}
+
+test "a terminal without releases switches once however long the key is down" {
+    let w = on_call()
+    for at in [1000u64,1400,1450,1500,1550] { talk_key(mut w,TALK_KEY,terminal.KEY_PRESS,at*1_000_000) }
+    assert w.a.voice.muted
+    talk_key(mut w,TALK_KEY,terminal.KEY_PRESS,3_000_000_000)
+    assert !w.a.voice.muted
+}
+
+test "F8 stops from any screen but starts only in the main conversation" {
+    let w = on_call()
+    palette(mut w)
+    talk_key(mut w,VOICE_KEY,terminal.KEY_PRESS,1)
+    assert !session.voice_on(w.a) && w.menu == COMMANDS_MENU
+    talk_key(mut w,VOICE_KEY,terminal.KEY_PRESS,2)
+    assert !session.voice_on(w.a)
+    dismiss(mut w)
+    talk_key(mut w,VOICE_KEY,terminal.KEY_PRESS,3)
+    assert session.voice_on(w.a)
+    talk_key(mut w,TALK_KEY,terminal.KEY_PRESS,4)
+    execute(mut w,"voice","stop")
+    talk_key(mut w,TALK_KEY,terminal.KEY_PRESS,2_000_000_000)
+    assert w.a.hint.contains("F8")
+    let side = fixture()
+    side.a.side.serial = 1
+    side.prompt.set_text("/voice")
+    submit(mut side)
+    assert !session.voice_on(side.a) && side.a.hint.contains("main conversation")
+}
+
+test "the voice line shows the state at every width and keeps the keys apart" {
+    let w = on_call()
+    for cols in [36u64,44,63,64,80,120] {
+        w.a.voice.muted = false
+        assert has(frame(mut w,cols,24),"Listening")
+        w.a.voice.speaking = true
+        assert has(frame(mut w,cols,24),"Codex is talking")
+        w.a.voice.speaking = false
+        w.a.voice.muted = true
+        let s = frame(mut w,cols,24)
+        assert has(s,"Muted")
+        for h in s.hits { if h.action.name().starts_with("voice-") { assert h.x+h.w <= cols && s.at(h.x,h.y).action == h.action } }
+    }
+    w.a.voice.stage = .Off
+    assert !has(frame(mut w,80,24),"Muted")
+}
+
+test "the pet listens, talks and still says when Codex waits for you" {
+    let w = on_call()
+    w.a.busy = true
+    w.a.voice.hearing = true
+    update_pet(mut w,1_000_000_000,true)
+    assert w.pet.pose == .Listen && track(w,"Codex",.Listen).frames[0] == 64
+    w.a.voice.speaking = true
+    update_pet(mut w,1_100_000_000,true)
+    assert w.pet.pose == .Talk && track(w,"Codex",.Talk).frames[0] == 24
+    w.a.voice.speaking = false
+    w.a.voice.hearing = false
+    update_pet(mut w,1_200_000_000,true)
+    assert w.pet.pose == .Work
+    w.a.voice.speaking = true
+    w.a.inbox.push(session.Pending { id:"q",title:"Question",details:"" })
+    update_pet(mut w,1_300_000_000,true)
+    assert w.pet.pose == .Waiting
+}
+
+test "voice settings keep device names of any kind and follow the account's voice" {
+    let w = live_composer()
+    execute(mut w,"voice","settings")
+    assert w.menu == SETTINGS_MENU && w.prefs.rows[w.order[w.selected]].key == .Voice
+    navigate(mut w,false)
+    choose(mut w,false)
+    assert w.menu == MICROPHONE_MENU && w.a.voice.want_devices
+    assert has(frame(mut w,100,30),"Looking for devices")
+    w.a.voice.issue = "Not found"
+    assert has(frame(mut w,100,30),"Not found")
+    w.a.voice.issue = ""
+    w.a.voice.inputs = ["Desk = Mic","AirPods"]
+    w.a.voice.listed = true
+    fill_voice_menu(mut w)
+    assert w.items.len() == 3 && w.items[0].current
+    navigate(mut w,false)
+    choose(mut w,false)
+    assert w.menu == SETTINGS_MENU && w.prefs.value(.Microphone) == "Desk = Mic"
+    assert voice_device(prefsed(prefs.load(prefs.serialize(w.prefs))),.Microphone) == "\"Desk = Mic\"" && voice_device(w,.Speaker) == "null"
+    w.a.voice.voices = [session.Choice { label:"Ivy",description:"",value:"ivy",current:true }]
+    w.a.voice.voice = "ivy"
+    fill_voice_menu(mut w)
+    assert w.prefs.value(.Voice) == "Ivy" && !prefs.serialize(w.prefs).contains("Ivy")
+    w.prefs.set(.VoiceStart,"Muted")
+    dismiss(mut w)
+    execute(mut w,"voice")
+    assert w.a.voice.muted
+}
+priv fn prefsed(move p: prefs.Preferences) -> Workspace { create(move p,false) }

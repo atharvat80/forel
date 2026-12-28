@@ -1,0 +1,203 @@
+namespace forel
+
+// Server IDs identify local drafts but must never supply path components.
+// `path` is where they start: a folder, or a file name to add to.
+priv fn plan_name(path: str,id: str) -> str {
+    if path.is_empty() || id.is_empty() || id.len() > 128 { return "" }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return "" }
+    }
+    "$path$id"
+}
+priv const COPIES: u64 = 1000
+// Another window changed the file. It stays as it is, and what this window has
+// goes beside it, where this window saves from now on.
+priv fn set_aside(mut file: session.Local,path: str,text: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for n in 1..COPIES {
+        let copy = "$path.conflict-$n"
+        match platform.export(copy,text) {
+            .Exists => ()
+            .Failed => { return false }
+            .Done => {
+                file.issue = ""
+                file.copy = move copy
+                file.seen = text.clone()
+                return true
+            }
+        }
+    }
+    false
+}
+
+// The notes on a deleted conversation go with it.
+priv fn forget_plan(mut w: desk.Workspace,path: str) needs { std.sys.Fs } {
+    let file = plan_name(path,std.mem.take(mut w.a.deleted))
+    if file.is_empty() { return }
+    let gone = platform.erase(file)
+    for n in 1..COPIES {
+        let copy = "$file.conflict-$n"
+        if platform.load(copy) is .Missing { break }
+        gone = platform.erase(copy) && gone
+    }
+    if !gone { w.a.hint = "Could not delete the notes on that conversation" }
+}
+
+@derive(Copy,std.Json)
+priv struct Stamp { version: u64 }
+priv enum Notes { Missing, Loaded { book: session.ReviewBook }, Unsupported, Failed }
+priv fn read_notes(a: session.App,found: platform.Found) -> Notes {
+    let raw = match found { .Missing => { return .Missing }, .Failed => { return .Failed }, .Text { text } => text.clone() }
+    if raw.trim().is_empty() { return .Missing }
+    let stamp = try std.json.decode<Stamp>(raw)
+    if stamp is .Ok(s) && (s.version < 2 || s.version > 4) { return .Unsupported }
+    let result = try std.json.decode<session.ReviewBook>(raw)
+    if result is .Ok(book) && stamp is .Ok(_) { return .Loaded { book:book.clone() } }
+    if (try std.json.decode<str>(raw)) is .Ok(old) {
+        let i = session.latest(a,.Plan)
+        let key = if i < a.entries.len() { a.entries[i].key.clone() } else { "plan/legacy" }
+        return .Loaded { book:session.ReviewBook { version:2,revisions: [session.Revision { key: move key, original: session.plan(a), text: old.clone() }] } }
+    }
+    .Failed
+}
+priv fn load_notes(mut w: desk.Workspace,move book: session.ReviewBook) {
+    session.restore_book(mut w.a,move book)
+    w.history.width = 0
+    // Worktree notes are checked after the first fresh Git read.
+    desk.revalidate(mut w,false)
+}
+
+priv fn plan_file(mut w: desk.Workspace, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let id = w.a.thread_id.clone()
+    let changed = w.loaded_thread != id
+    w.loaded_thread = id.clone()
+    let saving = w.a.dirty
+    w.a.dirty = false
+    // Failure remains visible and retryable, without writing on every paint.
+    w.review_failed = saving
+    let file = plan_name(path,id)
+    if file.is_empty() { return }
+    if changed { w.notes_file = session.Local { base:session.notes_text(if saving { session.App {} } else { w.a }) } }
+    // The first look at the file, or another one after it could not be used.
+    if (changed || !w.notes_file.issue.is_empty()) && !open_notes(mut w,file,changed && saving) { return }
+    w.review_failed = false
+    if !saving { return }
+    let text = session.saved_book(w.a)
+    let at = if w.notes_file.copy.is_empty() { file.clone() } else { w.notes_file.copy.clone() }
+    let result = platform.replace(at,text,w.notes_file.seen)
+    if result is .Changed && same_notes(mut w,at) { result = platform.replace(at,text,w.notes_file.seen) }
+    match result {
+        .Done => { w.notes_file.seen = move text; notes_saved(mut w,true) }
+        .Failed => notes_saved(mut w,false)
+        .Changed => {
+            if session.notes_text(w.a) != w.notes_file.base { notes_saved(mut w,own_copy(mut w,file)) }
+            else { notes_saved(mut w,save_mode(w,at)) }
+        }
+    }
+}
+// False when the file could not be used, or this window's notes went beside it.
+priv fn open_notes(mut w: desk.Workspace,file: str,chosen: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let mine = session.notes_text(w.a) != w.notes_file.base
+    let found = platform.load(file)
+    w.notes_file.seen = if found is .Text { text } { text.clone() } else { "" }
+    let issue = ""
+    match read_notes(w.a,found) {
+        .Missing => ()
+        .Unsupported => issue = "These notes are from a newer Forel. ${session.KEPT}"
+        .Failed => issue = "Can’t read the notes on this conversation. ${session.KEPT}"
+        .Loaded { book } => {
+            // Work done meanwhile must not be lost to the file, nor the file to it.
+            if mine { notes_saved(mut w,own_copy(mut w,file)); return false }
+            let plan = w.a.planning
+            load_notes(mut w,book.clone())
+            // The mode was chosen here just now.
+            if chosen { w.a.planning = plan; w.a.book.planning = plan }
+        }
+    }
+    w.notes_file.issue = move issue
+    if !mine { w.notes_file.base = session.notes_text(w.a) }
+    if w.notes_file.issue.is_empty() { return true }
+    w.review_failed = mine
+    false
+}
+priv fn notes_saved(mut w: desk.Workspace,ok: bool) {
+    w.review_failed = !ok
+    if ok { w.notes_file.base = session.notes_text(w.a) } else { w.a.hint = "Review unsaved    Ctrl-R Retry" }
+}
+priv fn own_copy(mut w: desk.Workspace,file: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let text = session.saved_book(w.a)
+    set_aside(mut w.notes_file,file,text)
+}
+// Another window may have chosen a mode and left the notes alone.
+priv fn same_notes(mut w: desk.Workspace,at: str) -> bool needs { std.sys.Fs } {
+    let found = platform.load(at)
+    if found is .Text { text } && read_notes(w.a,found) is .Loaded { book } && session.notes_text(session.App { book:book.clone() }) == w.notes_file.base {
+        w.notes_file.seen = text.clone()
+        return true
+    }
+    false
+}
+// Only the mode changed here, so it can go into the notes of the other window.
+// What this window saw stays as it was. Its next real edit is still a conflict.
+priv fn save_mode(w: desk.Workspace,at: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let found = platform.load(at)
+    if found is .Text { text } && read_notes(w.a,found) is .Loaded { book } {
+        let theirs = book.clone()
+        theirs.planning = w.a.planning
+        return platform.replace(at,std.json.encode(theirs),text) is .Done
+    }
+    false
+}
+
+priv fn read_prefs(path: str,pets: Vec<str>) -> prefs.Preferences needs { std.sys.Fs } {
+    match platform.load(path) {
+        .Text { text } => prefs.load(text,pets)
+        .Missing => prefs.load("",pets)
+        .Failed => { let p = prefs.load("",pets); p.file.issue = prefs.UNREADABLE.clone(); p }
+    }
+}
+// The other tabs follow because these count as changed.
+priv fn use_prefs(mut w: desk.Workspace,text: str,pets: Vec<str>) {
+    let next = w.prefs.clone()
+    next.adopt(text,pets)
+    desk.inherit_prefs(mut w,next)
+    w.prefs.dirty = true
+}
+priv fn save_prefs(mut w: desk.Workspace,path: str) needs { std.sys.Fs, std.sys.Clock } {
+    w.prefs.dirty = false
+    let text = prefs.serialize(w.prefs)
+    let mine = text != w.prefs.file.base
+    let pets = own_pets(w)
+    // Look again if another window saves in between.
+    for _ in 0..5 {
+        let found = platform.load(path)
+        let theirs = if found is .Text { text } { text.clone() } else { "" }
+        let issue = read_prefs(path,pets).file.issue
+        if !issue.is_empty() { w.prefs.file.issue = move issue; w.prefs_failed = mine; return }
+        // Until now this window had to do without the file.
+        let late = !w.prefs.file.issue.is_empty()
+        if !mine && found is .Text { .. } {
+            if late { use_prefs(mut w,theirs,pets) }
+            w.prefs_failed = false
+            return
+        }
+        let merged = prefs.merge(w.prefs,theirs,pets)
+        match platform.replace(path,merged,theirs) {
+            .Changed => continue
+            .Failed => break
+            .Done => {
+                w.prefs_failed = false
+                w.prefs.file = session.Local { base:text.clone() }
+                if late { use_prefs(mut w,merged,pets) }
+                return
+            }
+        }
+    }
+    w.prefs_failed = true
+    w.a.hint = "Preferences unsaved    Ctrl-R Retry"
+}
+priv fn own_pets(w: desk.Workspace) -> Vec<str> {
+    let pets: Vec<str> = []
+    for pet in w.prefs.options(.Pet) { if pet.starts_with("custom:") { pets.push(pet[7..].clone()) } }
+    pets
+}

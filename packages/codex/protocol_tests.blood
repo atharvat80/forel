@@ -1,0 +1,136 @@
+namespace engine
+
+test "malformed frames and foreign notifications do not change this turn" {
+    let a = session.App { ready: true, busy: true, thread_id: "t", turn_id: "u" }
+    receive(mut a,"{")
+    receive(mut a,"{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"other\",\"turnId\":\"u\",\"itemId\":\"i\",\"delta\":\"x\"}}")
+    assert a.entries.is_empty()
+    receive(mut a,"{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"i\",\"delta\":\"界\"}}")
+    assert a.entries.len() == 1 && a.entries[0].text == "界"
+}
+test "shared config writes use the user layer version" {
+    let a = session.App { ready: true }
+    request(mut a,"config/read","{\"includeLayers\":true}")
+    receive(mut a,"{\"id\":3,\"result\":{\"config\":{\"model_reasoning_summary\":\"auto\"},\"layers\":[{\"name\":{\"type\":\"user\"},\"version\":\"v1\"}]}}")
+    write_summary(mut a,"detailed")
+    assert a.outbox[1].contains("\"expectedVersion\":\"v1\"")
+    assert a.config == "auto"
+    receive(mut a,"{\"id\":4,\"result\":{\"version\":\"v2\"}}")
+    assert a.config_version == "v2" && a.config == "detailed"
+}
+test "unsupported approvals fail closed and preserve string ids" {
+    let a = session.App { ready: true, busy: true, thread_id: "t", turn_id: "u" }
+    receive(mut a,"{\"id\":\"z\",\"method\":\"item/permissions/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\"}}")
+    assert a.outbox[0].contains("-32601")
+    assert a.outbox[0].contains("\"z\"")
+}
+
+test "interrupt sent once when Codex supplies the turn id late" {
+    let a = session.App { thread_id: "thread", ready: true, busy: true }
+    send_interrupt(mut a)
+    assert a.outbox.is_empty()
+    on_turn_id(mut a,"turn")
+    on_turn_id(mut a,"turn")
+    assert a.outbox.len() == 1
+    assert a.outbox[0].contains("turn/interrupt")
+}
+test "an interrupt that loses the race leaves no stale message" {
+    let a = session.App { thread_id: "t", turn_id: "u", ready: true, busy: true }
+    send_interrupt(mut a)
+    let id = a.interrupt.id.clone()
+    receive(mut a,"{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"no active turn to interrupt\"}}")
+    assert a.entries.is_empty() && !a.stopping && a.hint == "This turn is already finishing"
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\",\"status\":\"completed\"}}}")
+    assert !a.busy && a.hint.is_empty()
+}
+
+test "config conflicts trigger a fresh read instead of retrying a stale write" {
+    let a = session.App { ready: true, config_version: "old", config: "auto" }
+    write_summary(mut a,"concise")
+    receive(mut a,"{\"id\":3,\"error\":{\"code\":-32000,\"message\":\"Version conflict\"}}")
+    assert a.config == "auto"
+    assert !a.writing
+    assert a.outbox.len() == 2
+    assert a.outbox[1].contains("config/read")
+}
+
+test "inline review interrupts the delegate and completes on the parent" {
+    let a = session.App { thread_id: "t", ready: true }
+    begin_turn(mut a,"review",.Review)
+    receive(mut a,"{\"id\":3,\"result\":{\"turn\":{\"id\":\"parent\"},\"reviewThreadId\":\"t\"}}")
+    send_interrupt(mut a)
+    receive(mut a,"{\"id\":4,\"error\":{\"code\":-32600,\"message\":\"no active turn to interrupt\"}}")
+    assert a.stopping && a.interrupt.retry
+    receive(mut a,"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"child\",\"status\":\"inProgress\"}}}")
+    assert a.outbox.len() == 3 && a.outbox[2].contains("\"turnId\":\"child\"")
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"parent\",\"status\":\"interrupted\"}}}")
+    assert !a.busy && !a.reviewing && a.queue_paused && a.delegate_id.is_empty()
+}
+
+test "plugin timeout, late replies, errors and malformed lists leave live turns intact" {
+    let a = session.App { ready: true, busy: true, thread_id: "t", project: "/tmp" }
+    inventory(mut a,.Plugins)
+    assert a.outbox[0].contains("plugin/installed")
+    assert !check_inventory(mut a,25)
+    assert check_inventory(mut a,12_000_000_026)
+    assert a.inventory.error.contains("timed out")
+    inventory(mut a,.Plugins)
+    receive(mut a,"{\"id\":3,\"result\":{\"marketplaces\":[]}}")
+    assert a.inventory.id == "4" && !a.inventory.updated
+    receive(mut a,"{\"id\":4,\"result\":{\"marketplaces\":false}}")
+    assert a.inventory.error.contains("Invalid")
+    inventory(mut a,.Plugins)
+    receive(mut a,"{\"id\":5,\"result\":{\"marketplaces\":[]}}")
+    assert a.outbox[a.outbox.len()-1].contains("plugin/list")
+    receive(mut a,"{\"id\":6,\"result\":{\"marketplaces\":[]}}")
+    assert a.inventory.error.is_empty() && a.inventory.rows.is_empty()
+    assert a.ready && a.busy && !a.offline
+}
+
+test "late profile and rename results cannot update the next thread" {
+    let a = session.App { ready: true,thread_id: "older" }
+    choose_access(mut a,"workspace")
+    request(mut a,"thread/name/set","{}","Older name")
+    switch_thread(mut a,"thread/start","{}")
+    receive(mut a,"{\"id\":5,\"result\":{\"thread\":{\"id\":\"newer\",\"turns\":[]}}}")
+    receive(mut a,"{\"id\":3,\"result\":{\"data\":[{\"id\":\"workspace\",\"allowed\":true}]}}")
+    receive(mut a,"{\"id\":4,\"result\":{}}")
+    assert a.thread_id == "newer" && a.permission.is_empty() && a.tag.is_empty() && a.rpc.is_empty()
+}
+
+test "a cancelled recap releases a late child and never starts inference" {
+    let a = session.App { ready: true,thread_id: "t",provider: "local" }
+    a.entries.push(session.Entry { role: .User,turn: "one",text: "A question" })
+    a.entries.push(session.Entry { role: .Tool,text: "private tool output" })
+    assert !recap_history(a).contains("private tool output")
+    recap(mut a)
+    receive(mut a,"{\"id\":3,\"result\":{\"config\":{\"mcp_servers\":{\"custom\":{}}}}}")
+    assert a.outbox.len() == 2 && a.outbox[1].contains("\"custom\":{\"enabled\":false}")
+    cancel_recap(mut a)
+    receive(mut a,"{\"id\":4,\"result\":{\"thread\":{\"id\":\"late\",\"ephemeral\":true},\"modelProvider\":\"local\",\"sandbox\":{\"type\":\"readOnly\"}}}")
+    assert !a.recap.running && !a.busy && a.entries.len() == 2
+    assert a.outbox.len() == 3 && a.outbox[2].contains("thread/unsubscribe") && a.outbox[2].contains("\"late\"")
+}
+
+test "a state or type of item that this program does not know keeps its word" {
+    for word in ["","completed","inProgress","failed","declined","interrupted","cancelled","running","partial","sending","accepted","sealed","unconfirmed","pausedForReview"] {
+        assert entry_status(word).name() == word
+    }
+    assert entry_status("pausedForReview") == .Other("pausedForReview") && entry_status("completed") == .Completed && entry_status("") == .None
+    for word in ["","commandExecution","fileChange","mcpToolCall","dynamicToolCall","collabAgentToolCall","webSearch","imageView","imageGeneration","contextCompaction","recap","hookPrompt"] {
+        assert entry_kind(word).name() == word
+    }
+    assert entry_kind("hookPrompt") == .Other("hookPrompt") && entry_kind("fileChange") == .FileChange
+    assert agent_state("running") == .Running && agent_state("paused") == .Other("paused") && agent_state("") == .Other("")
+}
+
+test "a reply is an aside only when Codex calls it commentary" {
+    let a = session.App { ready:true,thread_id:"t",turn_id:"one",busy:true }
+    a.entries.push(session.Entry { role:.User,text:"Go",turn:"one" })
+    for (id,phase) in [("m1",",\"phase\":\"commentary\""),("m2",",\"phase\":\"final_answer\""),("m3","")] {
+        receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"one\",\"item\":{\"type\":\"agentMessage\",\"id\":\"$id\",\"text\":\"Words\"$phase}}}")
+    }
+    let asides: Vec<bool> = []
+    for e in a.entries { if e.role == .Assistant { asides.push(e.aside) } }
+    assert asides.len() == 3 && asides[0] && !asides[1] && !asides[2]
+}

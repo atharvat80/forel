@@ -1,0 +1,122 @@
+namespace engine
+
+const MINUTE: u64 = 60_000_000_000
+
+priv fn talked(turns: u64) -> session.App {
+    let a = session.App { ready:true,thread_id:"t",provider:"local" }
+    for i in 0..turns {
+        a.entries.push(session.Entry { role:.User,turn:"t$i",text:"Request $i" })
+        a.entries.push(session.Entry { role:.Assistant,text:"Answer $i" })
+        session.count_turn(mut a,true)
+    }
+    a
+}
+
+// Answers whatever the recap asked for last.
+priv fn answer(mut a: session.App,result: str) {
+    let id = a.rpc[a.rpc.len()-1].id.clone()
+    receive(mut a,"{\"id\":$id,\"result\":$result}")
+}
+
+priv fn reply(mut a: session.App,text: str) {
+    answer(mut a,"{\"config\":{}}")
+    answer(mut a,"{\"thread\":{\"id\":\"temp\",\"ephemeral\":true},\"modelProvider\":\"local\",\"sandbox\":{\"type\":\"readOnly\"}}")
+    answer(mut a,"{\"turn\":{\"id\":\"r\"}}")
+    receive(mut a,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"temp\",\"turnId\":\"r\",\"item\":{\"type\":\"agentMessage\",\"id\":\"m\",\"text\":${std.json.encode(text)}}}}")
+    receive(mut a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"temp\",\"turn\":{\"id\":\"r\",\"status\":\"completed\"}}}")
+}
+
+test "an automatic recap waits for three turns and half an hour away" {
+    let a = talked(2)
+    assert !check_recap(mut a,1*MINUTE,true) && !check_recap(mut a,90*MINUTE,true)
+    session.count_turn(mut a,true)
+    // The last turn ended after you left, so the wait starts there.
+    assert !check_recap(mut a,100*MINUTE,true) && !check_recap(mut a,129*MINUTE,true)
+    a.busy = true
+    assert !check_recap(mut a,131*MINUTE,true)
+    a.busy = false
+    assert check_recap(mut a,131*MINUTE,true)
+    assert a.recap.running && a.recap.auto && !session.recapping(a) && a.hint.is_empty()
+}
+
+test "coming back restarts the wait and drops a recap still being made" {
+    let a = talked(3)
+    let _ = check_recap(mut a,1*MINUTE,true)
+    assert !check_recap(mut a,20*MINUTE,false)
+    assert !check_recap(mut a,40*MINUTE,true) && !check_recap(mut a,69*MINUTE,true)
+    assert check_recap(mut a,70*MINUTE,true)
+    assert check_recap(mut a,71*MINUTE,false)
+    assert !a.recap.running && a.hint.is_empty() && a.entries.len() == 6
+}
+
+test "a recap is shown once and the next needs two more turns" {
+    let a = talked(3)
+    a.following = false
+    let _ = check_recap(mut a,1*MINUTE,true)
+    assert check_recap(mut a,31*MINUTE,true)
+    reply(mut a,"{\"summary\":\"Finished the parser.\",\"next_action\":\"Test empty input.\"}")
+    let last = a.entries[a.entries.len()-1]
+    assert last.kind == .Recap && last.text == "Finished the parser.\n\n**Next:** Test empty input."
+    assert !a.following && a.hint.is_empty() && !a.busy && a.outbox[a.outbox.len()-1].contains("thread/unsubscribe")
+    assert !recap_history(a).contains("Finished the parser")
+    session.count_turn(mut a,true)
+    assert !check_recap(mut a,32*MINUTE,true) && !check_recap(mut a,300*MINUTE,true)
+    session.count_turn(mut a,true)
+    assert !check_recap(mut a,301*MINUTE,true) && check_recap(mut a,331*MINUTE,true)
+}
+
+test "a failed automatic recap is repeated once and says nothing" {
+    let a = talked(3)
+    let _ = check_recap(mut a,1*MINUTE,true)
+    assert check_recap(mut a,31*MINUTE,true)
+    reply(mut a,"Not what was asked for")
+    assert a.entries.len() == 6 && a.hint.is_empty()
+    assert !check_recap(mut a,31*MINUTE,true) && check_recap(mut a,32*MINUTE,true)
+    reply(mut a,"{\"summary\":\"\",\"next_action\":null}")
+    assert !check_recap(mut a,33*MINUTE,true) && !check_recap(mut a,400*MINUTE,true)
+    assert a.entries.len() == 6 && a.hint.is_empty()
+}
+
+test "a requested recap runs at once and reports a failure" {
+    let a = talked(1)
+    recap(mut a)
+    assert session.recapping(a) && a.hint.contains("Generating recap")
+    reply(mut a,"{}")
+    assert !a.recap.running && a.hint == RECAP_FAILED && a.entries.len() == 2
+    recap(mut a)
+    reply(mut a,"{\"summary\":\"Done.\",\"next_action\":null}")
+    assert a.entries[2].text == "Done." && a.following && a.hint.is_empty()
+}
+
+test "saved conversations count only their completed turns" {
+    let a = session.App {}
+    restore_history(mut a,std.json.Value.parse("{\"turns\":[{\"id\":\"a\",\"status\":\"completed\",\"items\":[]},{\"id\":\"b\",\"status\":\"interrupted\",\"items\":[]},{\"id\":\"c\",\"status\":\"completed\",\"items\":[]}]}") ?? .Null)
+    assert a.catch_up.completed == 2
+}
+
+test "a recap reads the last eight answers and the newest request" {
+    let a = talked(10)
+    a.entries.push(session.Entry { role:.Tool,text:"private output" })
+    a.entries.push(session.Entry { role:.User,turn:"n",text:"And one more" })
+    a.entries.push(session.Entry { role:.User,turn:"n",text:"with a correction" })
+    let text = recap_history(a)
+    assert text.starts_with("User: Request 2\n\nAssistant: Answer 2") && !text.contains("Request 1\n")
+    assert text.ends_with("Assistant: Answer 9\n\nPending user request: And one more\n\nwith a correction")
+    assert !text.contains("private output")
+}
+
+test "a long conversation keeps its newest exchange within the limit" {
+    let a = talked(2)
+    let long = ""
+    for _ in 0..6000 { long.push("進捗🦀") }
+    let budget = RECAP_BYTES-RECAP_PROMPT.len()
+    a.entries.push(session.Entry { role:.User,turn:"n",text:"Start ${long} end" })
+    a.entries.push(session.Entry { role:.Assistant,text:"Short answer" })
+    let text = recap_history(a)
+    assert text.len() <= budget && text.len()+16 > budget
+    assert text.starts_with("[Earlier exchanges omitted]\n\nUser: Start ") && text.contains("[... excerpted ...]")
+    assert text.ends_with(" end\n\nAssistant: Short answer")
+    a.entries.push(session.Entry { role:.User,turn:"n",text:long.clone() })
+    let both = recap_history(a)
+    assert both.len() <= budget && both.contains("Assistant: Short answer\n\nPending user request: ")
+}

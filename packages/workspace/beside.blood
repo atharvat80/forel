@@ -1,0 +1,95 @@
+namespace desk
+
+// A plan or diff shares a wide window with the conversation, so both can be
+// read while replying. Narrow windows give it the whole screen, and so does
+// the expand key anywhere.
+const BESIDE: u64 = 160
+
+priv fn beside(w: Workspace) -> bool { w.room >= BESIDE && w.view.kind != .Chat && !w.view.expanded && !w.feedback.open }
+
+// The document's own focus, while the conversation may hold the keyboard.
+priv fn doc_focus(w: Workspace) -> session.Focus {
+    let focus = if w.a.focus == .Confirm { w.previous } else { w.a.focus }
+    if focus == .Chat && beside(w) { w.view.kind } else { focus }
+}
+priv fn doc_width(w: Workspace) -> u64 { if w.view.width > 0 { w.view.width } else { reading_width(w,w.a.cols) } }
+// Plans are prose. Diffs use every column they can get.
+priv fn reading_width(w: Workspace,cols: u64) -> u64 {
+    let room = paint.sub(cols,7)
+    if doc_focus(w) == .Changes { room } else { paint.min(room,paint.MEASURE) }
+}
+priv fn chat_share(cols: u64) -> u64 { paint.max(60,paint.min(108,cols*2/5)) }
+
+priv fn focus_doc(mut w: Workspace,doc: bool) {
+    if w.a.focus == .Confirm || w.view.kind == .Chat { return }
+    // An open edit keeps the keyboard until it is saved or cancelled.
+    if w.a.focus == .Editing { if !doc { w.a.hint = "Save or cancel your edit first" }; return }
+    w.a.focus = if doc { w.view.kind } else { .Chat }
+    w.find.open = false
+}
+// Tab goes from the document to the composer and back. While Codex works it
+// queues a draft instead.
+priv fn tab_doc(mut w: Workspace) -> bool {
+    if !beside(w) || w.a.focus == .Editing || w.a.focus == .Confirm { return false }
+    if w.a.focus == .Chat { if !draft_free(w) && w.a.busy { return false }; focus_doc(mut w,true) }
+    else if w.view.doc.split && w.view.left { w.view.left = false }
+    else { if w.view.doc.split { w.view.left = true }; focus_doc(mut w,false) }
+    true
+}
+// One key makes whatever has the keyboard as large as it can be.
+priv fn expand_view(mut w: Workspace) {
+    if w.a.focus != .Chat && w.view.kind != .Chat { w.view.expanded = !w.view.expanded; w.view.width = 0 }
+    else if !w.a.requests.is_empty() { w.request_full = !w.request_full; w.reveal_option = true }
+    else { w.pane_action = "focus" }
+}
+
+// The conversation is drawn at the origin and moved into place, so nothing
+// inside it needs to know about the margin.
+priv fn move_scene(mut s: paint.Scene,by: u64,runs: u64,hits: u64,spots: u64) {
+    if by == 0 { return }
+    for i in runs..s.runs.len() { s.runs[i].x += by }
+    for i in hits..s.hits.len() { s.hits[i].x += by }
+    for i in spots..s.spots.len() { s.spots[i].x += by }
+}
+priv fn column(mut s: paint.Scene,mut w: Workspace,bottom: u64) {
+    let cols = s.cols
+    let width = paint.min(cols,paint.COLUMN)
+    let (runs,hits,spots) = (s.runs.len(),s.hits.len(),s.spots.len())
+    w.chat_left = (cols-width)/2
+    s.cols = width
+    conversation(mut s,mut w,width,bottom)
+    s.cols = cols
+    move_scene(mut s,w.chat_left,runs,hits,spots)
+    w.prompt.x += w.chat_left
+    if docked(w) { w.answer.x += w.chat_left }
+}
+
+priv fn draw_beside(mut s: paint.Scene,mut w: Workspace,bottom: u64) {
+    let cols = s.cols
+    let left = chat_share(cols)
+    w.divider = left
+    s.cols = left
+    column(mut s,mut w,bottom)
+    header(mut s,w)
+    footer(mut s,w)
+    if w.a.prefix && w.a.focus != .Chat { s.fill(0,1,left,1,.Base); s.put(2,1,left-4,prefix_hint(w,left),.Gold) }
+    s.cols = cols
+    let page = paint.Scene { cols:cols-left-1,rows:s.rows,theme:s.theme.clone(),hover:s.hover.clone(),dragging:s.dragging.clone() }
+    let focus = doc_focus(w)
+    document_screen(mut page,mut w,s.rows,focus)
+    page_fixes(mut page,w)
+    w.draft.x += left+1
+    w.note.x += left+1
+    w.doc_left = left+1+w.view.margin
+    let tracks = s.tracks.len()
+    let (runs,hits,spots) = (s.runs.len(),s.hits.len(),s.spots.len())
+    let edge: paint.Ink = if reading_focus(w) { .Accent } else { .Edge }
+    for y in 0..s.rows { s.put(left,y,1,"│",edge) }
+    let first = s.runs.len()
+    s.runs.append_move(std.mem.take(mut page.runs))
+    s.hits.append_move(std.mem.take(mut page.hits))
+    s.spots.append_move(std.mem.take(mut page.spots))
+    s.tracks.append_move(std.mem.take(mut page.tracks))
+    for i in hits..s.hits.len() { if s.hits[i].action is .Scroll(_) { s.hits[i].index += tracks } }
+    move_scene(mut s,left+1,paint.max(runs,first),hits,spots)
+}

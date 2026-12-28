@@ -1,0 +1,112 @@
+namespace forel
+
+// A short-lived child performs potentially slow filesystem and Git reads.
+// It can never send an RPC or write into a conversation. Only the active
+// owner and matching generation can take the result from this pipe.
+@derive(std.Json)
+priv struct ReadResult {
+    text: str = ""
+    issue: str = ""
+    branch: str = ""
+}
+priv struct ReadJob {
+    owner: u64 = 0
+    generation: u64 = 0
+    revision: u64 = 0
+    kind: str = ""
+}
+// A large patch arrives in pieces, so it never holds up the keyboard.
+const READ_ROOM: Room = Room { all:16_777_216,tick:524_288 }
+const READ_LIMIT: u64 = 16_000_000_000
+
+priv fn read_worker(args: Vec<str>) -> u8 needs { std.sys.Process,std.sys.Clock,std.sys.Fs,std.os.Libc } {
+    if args.len() != 4 { return 2 }
+    let kind = args[1]
+    let root = args[2]
+    let result = ReadResult {}
+    if kind == "files" {
+        let found = platform.files(args[3],root)
+        if found is .Some(list) {
+            result.text = list.paths.clone()
+            if list.git && list.paths.is_empty() { result.issue = "No files. Git lists none here." }
+        } else { result.issue = "File search failed" }
+    } else {
+        if kind == "diff" {
+            let patch = platform.worktree(root)
+            result.text = move patch.text
+            result.issue = move patch.issue
+        } else if kind == "branches" || kind == "commits" {
+            let found = if kind == "branches" { platform.branches(root) } else { platform.commits(root) }
+            result.text = move found.text
+            result.issue = move found.issue
+        }
+        result.branch = platform.capture("git",["branch","--show-current"],root).trim()
+    }
+    std.os.print(std.json.encode(result)) ?? { return 1 }
+    0
+}
+
+priv fn read_result(mut w: desk.Workspace,kind: str,move data: ReadResult) {
+    if kind == "files" {
+        w.files.issue = data.issue.clone()
+        w.files.list.clear()
+        w.files.truncated = false
+        for name in data.text.split("\u{0}") {
+            if name.is_empty() { continue }
+            if w.files.list.len() >= 40000 { w.files.truncated = true; break }
+            w.files.list.push(session.Choice { label:name.clone(),description:"" })
+        }
+        desk.files_ready(mut w)
+    } else if kind == "branches" || kind == "commits" {
+        if data.issue.is_empty() { w.a.branch = data.branch.clone() }
+        desk.targets_ready(mut w,data.text,data.issue)
+    } else {
+        w.load.branch = false
+        if !data.branch.is_empty() || data.issue.is_empty() { w.a.branch = data.branch.clone() }
+        if kind == "diff" {
+            w.a.working_diff = move data.text
+            w.a.working_issue = move data.issue
+            w.load.diff = false
+            w.diff_turn = if w.a.busy { "running" } else { w.a.last_turn.clone() }
+            desk.revalidate(mut w)
+            w.a.version += 1
+        }
+    }
+}
+
+// Forgets the reads that nothing on screen waits for any more.
+priv fn drop_reads(mut w: desk.Workspace) {
+    if w.load.diff && !desk.wants_diff(w) { w.load.diff = false }
+    if w.load.files && w.files.from_picker && w.menu != desk.FILES_MENU {
+        w.load.files = false
+        w.files.from_picker = false
+        w.files.issue = ""
+    }
+    if !w.load.review.is_empty() && !desk.wants_targets(w) { w.load.review = "" }
+}
+priv fn next_read(w: desk.Workspace) -> str {
+    if !w.load.review.is_empty() { w.load.review.clone() } else if w.load.diff { "diff" } else if w.load.files { "files" } else if w.load.branch { "branch" } else { "" }
+}
+priv fn outdated(w: desk.Workspace,job: ReadJob,kind: str,owner: u64) -> bool {
+    kind != job.kind || owner != job.owner || w.a.generation != job.generation || kind == "files" && job.revision != w.files.revision
+}
+priv fn read_error(kind: str) -> str {
+    match kind { "files" => "File search failed", "branches" | "commits" => "Could not read the $kind", _ => "Could not read working tree" }
+}
+
+priv fn poll_read(mut w: desk.Workspace,mut reader: Job,mut job: ReadJob,owner: u64,now: u64) -> bool
+    needs { std.sys.Process,std.os.Libc } {
+    drop_reads(mut w)
+    let kind = next_read(w)
+    if reader.running() && outdated(w,job,kind,owner) { reader.stop() }
+    if kind.is_empty() { return false }
+    if !reader.running() {
+        let cmd = worker(["--workspace-read",kind.clone(),if w.a.demo { "" } else { w.a.project.clone() },w.prefs.value(.Finder)])
+        if reader.start(cmd,.None,READ_ROOM,READ_LIMIT,now) { job = ReadJob { owner,generation:w.a.generation,revision:w.files.revision,kind:kind.clone() } }
+        else { read_result(mut w,kind,ReadResult { issue:read_error(kind) }) }
+        return true
+    }
+    let raw = reader.tick(now).text() ?? { return false }
+    read_result(mut w,kind,std.json.decode<ReadResult>(raw) ?? ReadResult { issue:read_error(kind) })
+    true
+}

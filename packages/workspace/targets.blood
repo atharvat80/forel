@@ -1,0 +1,68 @@
+namespace desk
+
+// What `/review` can look at, in the order of the stock menu.
+
+priv fn review_menu(mut w: Workspace) {
+    open(mut w,TARGETS,[
+        session.Choice { label:"Against a base branch",description:"Like a pull request",value:"branches" },
+        session.Choice { label:"Uncommitted changes",description:"Staged, unstaged and new files",value:"changes" },
+        session.Choice { label:"A commit",description:"",value:"commits" },
+        session.Choice { label:"Your own instructions",description:"",value:"custom" }])
+}
+
+priv fn choose_target(mut w: Workspace,value: str) {
+    if blocked(mut w,"review") { return }
+    if value == "changes" { start_review(mut w,"Review uncommitted changes","") }
+    else if value == "custom" {
+        if !w.prompt.is_empty() { w.a.hint = "Finish or clear your draft first"; return }
+        compose(mut w,"review")
+        w.a.hint = "Say what to look for, then press Enter"
+    } else {
+        open(mut w,if value == "branches" { BRANCHES } else { COMMITS },[])
+        w.load.review = value.clone()
+        w.review_issue = ""
+    }
+}
+
+priv fn start_review(mut w: Workspace,prompt: str,target: str) {
+    if blocked(mut w,"review") { return }
+    w.a.review_instructions = ""
+    w.a.review_target = target.clone()
+    run(mut w,prompt,.Review,"/review")
+    // A run that could not start must not leave its target to the next one.
+    w.a.review_target = ""
+}
+
+priv fn review_branch(mut w: Workspace,name: str) {
+    start_review(mut w,"Review changes since $name","{\"type\":\"baseBranch\",\"branch\":${std.json.encode(name)}}")
+}
+priv fn review_commit(mut w: Workspace,item: session.Choice) {
+    let short = item.value[0..paint.min(7,item.value.len())]
+    start_review(mut w,"Review commit $short: ${item.label}","{\"type\":\"commit\",\"sha\":${std.json.encode(item.value)},\"title\":${std.json.encode(item.label)}}")
+}
+
+pub fn wants_targets(w: Workspace) -> bool { w.menu == (if w.load.review == "commits" { COMMITS } else { BRANCHES }) }
+
+// Takes what the reader found. One line for each branch, or for each commit
+// its ID, time and subject.
+pub fn targets_ready(mut w: Workspace,text: str,issue: str) {
+    let commits = w.load.review == "commits"
+    w.load.review = ""
+    w.review_issue = issue.clone()
+    if w.menu != (if commits { COMMITS } else { BRANCHES }) { return }
+    w.items.clear()
+    for line in text.split("\n") {
+        if line.trim().is_empty() { continue }
+        if !commits { w.items.push(session.Choice { label:line.trim().clone(),description:"",value:line.trim().clone() }); continue }
+        let parts = line.split("\u{1f}")
+        if parts.len() < 3 { continue }
+        let then = (std.num.parse_u64(parts[1]) ?? 0)*1000
+        let age = if then > 0 && w.a.now_ms > then { "   ${session.age(w.a.now_ms-then)}" } else { "" }
+        w.items.push(session.Choice { label:parts[2].clone(),description:"${parts[0][0..paint.min(7,parts[0].len())]}$age",value:parts[0].clone() })
+    }
+    refilter(mut w)
+}
+priv fn targets_empty(w: Workspace) -> str {
+    let what = if w.menu == BRANCHES { "branches" } else { "commits" }
+    if !w.load.review.is_empty() { "Loading $what…" } else if !w.review_issue.is_empty() { w.review_issue.clone() } else { "No $what" }
+}

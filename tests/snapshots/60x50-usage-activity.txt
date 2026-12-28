@@ -1,0 +1,50 @@
+
+  ‹ Back  Usage
+
+    All your chats
+
+    Lifetime tokens                 152M
+    Busiest day                     1.9M
+    Longest turn                  1h 31m
+    Current streak                5 days
+    Longest streak               19 days
+
+
+    Daily activity   last 12 months, UTC
+
+        Aug Sep  Oct Nov Dec  Jan Feb Mar  Apr May
+    Mon   ░░▒░▒░▒▓▒▓▒▓▒▓▒▓░▓░▓░▓░▓░▓█▓█▓█▓█▒█▒█▒█▒█░█
+          ░▒░▒░▒░▒░▒░▒▓▒▓▒█▒█▒█▒█░█░▓░▓░▓█▓█▓█▓█▓█▒█▒
+    Wed   ▒░▒░▒░▒░▒░▓░▓░▓░▓█▒█▒█▒█▒█▒█▒█░█░█░██▓█▓█▓█
+          ░░░▒░▓▒▓░▓░▓░▓░▓░▓░▓░▓█▓█▓█▓█▒█▒█▒█▒█░█░█ █    ▌
+    Fri   ░▒░▒░▒░▒▓▒▓▒▓▒▓▒▓▒▓░▓░▓░▓░▓ ▓█▓█▓█▓█▒█▒█▒█░    ▌
+          ▒  ░  ▒  ░  ▒  █  ▒  █  ▒  █  ░  ▓  █  ▓       ▌
+            ░  ▓  ░  ▓  ░  ▓  █  ▒  █  ▒  █  ░  █  █     ▌
+        None     Less ░▒▓█ More                          ▌
+                                                         ▌
+                                                         ▌
+    How you use Codex                                    ▌
+                                                         ▌
+    Chats                            184                 ▌
+    Fast mode                        12%                 ▌
+    Usual reasoning            high  61%                 ▌
+    Skill runs                        77                 ▌
+
+
+    Tokens by model   19M in 30 days
+
+      1.3M        ▒     ░          ▒     ░
+             ▒    ▓░    ▒     ▒    ▓░    ▒
+             ▓░   ▓▓    ▓▒    ▓░   ▓▓    ▓
+             ▓▓   █▓▒   █▓▒   ▓▓   █▓▒   █
+      640k   █▓▓  ██▓▒  ██▓   █▓▓  ██▓▒  █
+             ██▓▒ ███▓  ███▓  ██▓▒ ███▓  █
+             ████ ████▓ ████▓ ████ ████  █
+         0   ████████████████ █████████ ██
+            14 May        28 May   11 Jun
+    1 day without a report.
+
+
+  r Refresh   d 30 days   g By model           ← → Sections
+  Code   ▷ Replay   OpenAI gpt-5.4 high   10% context
+

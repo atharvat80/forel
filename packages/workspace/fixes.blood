@@ -1,0 +1,266 @@
+namespace desk
+
+// The corrections for one marked word, in a small list beside it. The draft
+// stays in view and gets every key that the list has no use for.
+const MOST_FIXES: u64 = 3
+// An Enter or Tab this soon after the last correction was meant for the list.
+const SETTLE: u64 = 400_000_000
+
+// The list is open, and the keyboard belongs to the text that it is about.
+priv fn fixing(w: Workspace) -> bool {
+    if !w.spell.open || w.spell.selected >= w.spell.issues.len() || w.passive || w.pane_focus || w.a.cols < 36 || w.a.rows < 13 { return false }
+    let field = if w.spell.note { "note-cursor" } else if w.spell.plan { "draft" } else { "cursor" }
+    editor_field(w) == field && same_place(w) && written(w) == w.spell.snapshot
+}
+priv fn same_word(w: Workspace,issue: session.Typo) -> u64 {
+    let n = 0u64
+    for one in w.spell.issues { if !one.grammar && one.word == issue.word { n += 1 } }
+    n
+}
+priv fn fix_row(label: str,value: str,description: str = "") -> session.Choice { session.Choice { label:label.clone(),description:description.clone(),value:value.clone() } }
+priv fn fix_rows(w: Workspace) -> Vec<session.Choice> {
+    let issue = w.spell.issues[w.spell.selected]
+    let rows: Vec<session.Choice> = []
+    if w.spell.more {
+        rows.push(fix_row("This session","ignore"))
+        if !issue.grammar {
+            if !w.a.project.is_empty() && !w.a.demo { rows.push(fix_row("This project","project")) }
+            rows.push(fix_row("Add to dictionary","learn"))
+        }
+        return rows
+    }
+    if !known_fixes(issue) { rows.push(fix_row("Finding suggestions…","wait")) }
+    for guess in issue.guesses {
+        if rows.len() == MOST_FIXES { break }
+        rows.push(fix_row(if guess.is_empty() { "Remove" } else { guess.replace("\n"," ") },"fix/$guess"))
+    }
+    let same = if issue.grammar || issue.guesses.is_empty() { 0u64 } else { same_word(w,issue) }
+    if same > 1 { rows.push(fix_row("Fix all $same","all/${issue.guesses[0]}",issue.guesses[0])) }
+    rows.push(fix_row("Ignore…","more"))
+    rows
+}
+priv fn fix_head(w: Workspace) -> str {
+    let issue = w.spell.issues[w.spell.selected]
+    if w.spell.more { "Ignore ${issue.word.replace("\n"," ")}" }
+    else if !issue.message.is_empty() { issue.message.clone() }
+    else if known_fixes(issue) && issue.guesses.is_empty() { "No suggestions" } else { "" }
+}
+priv fn chosen_fix(w: Workspace) -> str {
+    if !w.spell.open || w.spell.selected >= w.spell.issues.len() { return "" }
+    let rows = fix_rows(w)
+    if w.spell.choice < rows.len() { rows[w.spell.choice].value.clone() } else { "" }
+}
+// The rows changed behind the selection.
+priv fn choose_again(mut w: Workspace,value: str) {
+    w.spell.choice = 0
+    let rows = fix_rows(w)
+    for j in 0..rows.len() { if rows[j].value == value { w.spell.choice = j } }
+}
+
+priv fn suggest(mut w: Workspace,i: u64,review: bool = false) {
+    if i >= w.spell.issues.len() { return }
+    if !review { w.spell.done = 0; w.spell.trail.clear() }
+    w.spell.review = review
+    w.spell.selected = i
+    w.spell.wanted = !known_fixes(w.spell.issues[i])
+    w.spell.open = true
+    w.spell.more = false
+    w.spell.choice = 0
+    w.inline_menu = .None
+    w.find.open = false
+}
+priv fn close_fixes(mut w: Workspace) {
+    w.spell.open = false
+    w.spell.more = false
+    w.spell.review = false
+    w.spell.wanted = false
+}
+priv fn take_fix(mut w: Workspace) {
+    let value = chosen_fix(w)
+    if value == "more" { w.spell.more = true; w.spell.choice = 0 }
+    else if !value.is_empty() && value != "wait" { apply_suggestion(mut w,value) }
+}
+priv fn leave_fixes(mut w: Workspace) {
+    if w.spell.more { w.spell.more = false; choose_again(mut w,"more") } else { close_fixes(mut w) }
+}
+priv fn step_fix(mut w: Workspace,up: bool) {
+    w.spell.choice = if up { paint.sub(w.spell.choice,1) } else { paint.min(w.spell.choice+1,fix_rows(w).len()-1) }
+}
+
+// Typing goes on at the word that the list was about.
+priv fn land(mut w: Workspace) {
+    let issue = w.spell.issues[w.spell.selected].clone()
+    let end = issue.offset+issue.word.len()
+    if w.spell.note { composer.place(mut w.note,end) }
+    else if w.spell.plan { composer.place(mut w.draft,end) }
+    // A Vim command acts on the character under the caret.
+    else { composer.place(mut w.prompt,if w.vim_normal { issue.offset } else { end }) }
+}
+priv fn edits_word(k: tui.KeyEvent) -> bool {
+    let c = k.code
+    if c == terminal.KEY_BACKSPACE || c == terminal.KEY_DELETE || composer.navigation(c) { return true }
+    if (k.mods & (terminal.MOD_CTRL | terminal.MOD_SUPER | terminal.MOD_ALT)) != 0 { return c == 'w' && (k.mods & terminal.MOD_CTRL) != 0 }
+    c == terminal.KEY_ENTER || c >= 32 && c <= 0x10ffff && !(c >= 0xe000 && c <= 0xf8ff)
+}
+// The list just closed. Its last key can still be on the way.
+priv fn late_fix_key(mut w: Workspace,accept: bool,press: bool) -> bool {
+    if !accept || w.guard.clock >= w.spell.settled { return false }
+    // A key that is held down stays with the list.
+    if !press { w.spell.settled = w.guard.clock+SETTLE }
+    true
+}
+// Enter takes a fix. Tab and Ctrl-G go on to another word.
+priv fn pass_fix(mut w: Workspace,k: tui.KeyEvent) {
+    if k.mods == 0 && k.code == terminal.KEY_ENTER { take_fix(mut w) }
+    else if k.code == terminal.KEY_TAB && k.mods == terminal.MOD_SHIFT { unskip(mut w) }
+    // From one clicked word to all of them.
+    else if k.mods != 0 && !w.spell.review { let i = w.spell.selected; suggest(mut w,i,true) }
+    else { apply_suggestion(mut w,"skip") }
+    if !w.spell.open { w.spell.settled = w.guard.clock+SETTLE }
+}
+// Whether the list used the key. Any other key closes it and goes on.
+priv fn fix_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let c = k.code
+    let press = k.kind == terminal.KEY_PRESS
+    let accept = k.mods == 0 && (c == terminal.KEY_ENTER || c == terminal.KEY_TAB)
+    if !fixing(w) { return late_fix_key(mut w,accept,press) }
+    let command = (k.mods & (terminal.MOD_CTRL | terminal.MOD_SUPER)) != 0
+    if k.mods == 0 && (c == terminal.KEY_UP || c == terminal.KEY_DOWN) { step_fix(mut w,c == terminal.KEY_UP); return true }
+    if accept || c == terminal.KEY_TAB && k.mods == terminal.MOD_SHIFT || command && c == 'g' {
+        if press { pass_fix(mut w,k) }
+        return true
+    }
+    if c == terminal.KEY_ESCAPE { if press { leave_fixes(mut w) }; return true }
+    if edits_word(k) { land(mut w) }
+    close_fixes(mut w)
+    // The draft is not what this key was for.
+    command && c == 'c' && !w.a.busy
+}
+priv fn fix_click(mut w: Workspace,hit: paint.Hit) {
+    if !fixing(w) { return }
+    if hit.action == .Spell(.Row) { if hit.index < fix_rows(w).len() { w.spell.choice = hit.index; take_fix(mut w) } }
+    else if hit.action == .Spell(.Take) { take_fix(mut w) }
+    else if hit.action == .Spell(.Skip) { apply_suggestion(mut w,"skip") }
+    else if hit.action == .Spell(.Leave) { leave_fixes(mut w) }
+}
+
+// Scrolls just far enough to show the word.
+priv fn aim(mut e: composer.Editor,lines: composer.Lines,height: u64,at: u64) {
+    let row = 0u64
+    for i in 0..lines.rows.len() { if lines.rows[i].start <= at { row = i } }
+    let top = paint.max(paint.sub(row+1,height),paint.min(e.top,row))
+    e.look(top)
+}
+
+// Marks the word where the text shows it. Returns its first cell and last row.
+priv fn mark_issue(mut s: paint.Scene,w: Workspace,e: composer.Editor) -> (u64,u64,u64) {
+    let issue = w.spell.issues[w.spell.selected]
+    let lines = composer.wrap(e,e.width)
+    let at: Option<(u64,u64)> = .None
+    let last = e.y
+    for i in 0..paint.min(e.height,paint.sub(lines.rows.len(),e.top)) {
+        let line = lines.rows[e.top+i]
+        let a = paint.max(issue.offset,line.start)
+        let b = paint.min(issue.offset+issue.word.len(),line.end)
+        if a >= b { continue }
+        let left = e.x+paint.width(lines.text[line.start..a])
+        last = e.y+i
+        if at is .None { at = .Some((left,last)) }
+        s.put(left,last,paint.width(lines.text[a..b]),lines.text[a..b].clone(),if issue.grammar { .Gold } else { .Error },.Select,true,.Typo)
+    }
+    let (x,y) = at ?? (e.x,e.y)
+    (x,y,last)
+}
+priv fn draw_fix(mut s: paint.Scene,row: session.Choice,i: u64,active: bool,x: u64,y: u64,size: u64) {
+    let bg: paint.Ink = paint.surface(s.hover.action == .Spell(.Row) && s.hover.index == i,if active { .Select } else { .Panel })
+    s.fill(x,y,size,1,bg)
+    s.hit(x,y,size,.Spell(.Row),i)
+    if active { s.put(x,y,1,paint.FOCUS,.Bright,bg,true) }
+    let label = paint.clip(row.label,size-3)
+    let quiet = row.value == "wait" || row.value == "more"
+    s.put(x+2,y,size-3,label,if active { .Bright } else if quiet { .Muted } else { .Text },bg,active)
+    let after = x+4+paint.width(label)
+    if !row.description.is_empty() && after+1 < x+size { s.put(after,y,x+size-after-1,paint.clip(row.description,x+size-after-1),.Muted,bg) }
+}
+// The keys from column `x`, as far as they fit before `stop`.
+priv fn draw_fix_keys(mut s: paint.Scene,keys: [(str,str,paint.Action); 3],x: u64,y: u64,stop: u64,gap: u64) {
+    let col = x
+    for key in keys {
+        let name = paint.width(key.0)
+        // A narrow window has room for the key alone.
+        let full = name+1+paint.width(key.1)
+        let used = if col+full <= stop { full } else { name }
+        if col+used > stop { break }
+        let bg: paint.Ink = paint.surface(s.hover.action == key.2,.Panel)
+        s.put(col,y,name,key.0,.Text,bg)
+        if used == full { s.put(col+name,y,full-name," ${key.1}",.Muted,bg) }
+        s.hit(col,y,used,key.2)
+        col += used+gap
+    }
+}
+
+priv fn fix_verb(value: str) -> str { if value.starts_with("fix/") || value.starts_with("all/") || value == "wait" { "Fix" } else { "Select" } }
+// The first row and the height of a list of `want` rows.
+priv fn fix_place(want: u64,roof: u64,from: u64,floor: u64,word: u64,last: u64) -> (u64,u64) {
+    if roof >= from+want { return (roof-want,want) }
+    if word >= from+want { return (word-want,want) }
+    if last+1+want <= floor { return (last+1,want) }
+    let up = paint.sub(word,from)
+    let down = paint.sub(floor,last+1)
+    let h = paint.min(want,paint.max(up,down))
+    (if up >= down { word-h } else { last+1 },h)
+}
+
+// Marks the word and draws the list next to it: above `roof`, the first row
+// that the draft uses, or as close to the word as there is room.
+priv fn fix_list(mut s: paint.Scene,w: Workspace,e: composer.Editor,roof: u64) {
+    let (word_x,word_y,last) = mark_issue(mut s,w,e)
+    let rows = fix_rows(w)
+    let head = fix_head(w)
+    let total = w.spell.done+w.spell.issues.len()
+    let place = if w.spell.review && total > 1 { "${w.spell.done+1} of $total" } else { "" }
+    let small = s.cols < 44 || s.rows < 18
+    // Without colors only a frame sets the list apart.
+    let edge = if s.theme.framed() { 1u64 } else { 0 }
+    let gap = if small { 2u64 } else { 3 }
+
+    let leave = if w.spell.more { "Back" } else { "Close" }
+    let keys: [(str,str,paint.Action); 3] = [("↵",fix_verb(chosen_fix(w)),.Spell(.Take)),("Tab","Skip",.Spell(.Skip)),("Esc",leave,.Spell(.Leave))]
+    // Sized for the longest names, so choosing a row never moves the frame.
+    let inner = 4+25+2*gap+(if place.is_empty() { 0 } else { paint.width(place)+gap })
+    for row in rows { inner = paint.max(inner,paint.width(row.label)+paint.width(row.description)+6) }
+    inner = paint.max(inner,paint.min(60,paint.width(head)+4))
+    let width = if small { s.cols-4 } else { paint.min(s.cols-4,inner+2*edge) }
+
+    let from = s.header_height
+    let floor = s.rows-1
+    let want = rows.len()+1+(if head.is_empty() { 0 } else { 1 })+2*edge
+    let (y,h) = fix_place(want,roof,from,floor,word_y,last)
+    let shown = paint.sub(h,1+2*edge)
+    if shown == 0 { return }
+    let titled = !head.is_empty() && shown > 1
+    if titled { shown -= 1 }
+    let x = if small { 2u64 } else { paint.max(1,paint.min(paint.sub(word_x,2+edge),paint.sub(s.cols,width+1))) }
+    s.hit(x,y,width,.Spell(.List),0,h)
+    // A margin keeps it clear of the text behind it, but not of the word.
+    let above = y <= word_y
+    let first = if above { paint.max(from,y-1) } else { y }
+    if edge == 0 { s.fill(x-1,first,width+2,y+h-first+(if above || y+h >= floor { 0 } else { 1 }),.Base) }
+    if edge > 0 { s.box_panel(x,y,width,h,.Edge) } else { s.fill(x,y,width,h,.Panel) }
+    let left = x+edge
+    let size = width-2*edge
+    let row = y+edge
+    if titled { s.put(left+2,row,size-3,paint.clip(head,size-3),.Muted,.Panel); row += 1 }
+    let start = window(w.spell.choice,rows.len(),shown)
+    for i in start..paint.min(rows.len(),start+shown) {
+        draw_fix(mut s,rows[i],i,i == w.spell.choice,left,row,size)
+        row += 1
+    }
+    draw_fix_keys(mut s,keys,left+2,row,left+size-1-(if place.is_empty() { 0 } else { paint.width(place)+1 }),gap)
+    if !place.is_empty() { s.put(left+size-1-paint.width(place),row,paint.width(place),place,.Muted,.Panel) }
+}
+// In a plan or a comment nothing else stands above the text.
+priv fn page_fixes(mut s: paint.Scene,w: Workspace) {
+    if !fixing(w) { return }
+    if w.spell.note { fix_list(mut s,w,w.note,0) } else if w.spell.plan { fix_list(mut s,w,w.draft,0) }
+}

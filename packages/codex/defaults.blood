@@ -1,0 +1,83 @@
+namespace engine
+
+// The model picker saves its choice as Codex's default, as stock does, so the
+// next Codex or Forel starts with it. A typed /model is for this session.
+
+// Changing only the level of a conversation that has begun says nothing about
+// the next one. Side chats and Plan mode have needs of their own.
+pub fn keeps_default(a: session.App,model: str) -> bool {
+    if a.demo || a.side.serial != 0 || model == "gpt-reserve" { return true }
+    if model != a.model { return false }
+    if a.busy || a.planning { return true }
+    for e in a.entries { if e.role == .User { return true } }
+    false
+}
+
+// The levels to ask for after this model. With fewer than two there is no question.
+pub fn model_levels(a: session.App,name: str) -> Vec<session.Choice> {
+    let out: Vec<session.Choice> = []
+    if !models_ready(a) { return out }
+    for m in models(a) {
+        if m.name != name || m.efforts.len() < 2 { continue }
+        for one in m.efforts {
+            out.push(session.Choice { label:if one.value == m.normal { "${one.value} (default)" } else { one.value.clone() },
+                description:one.description.clone(),value:one.value.clone(),current:name == a.model && one.value == a.effort })
+        }
+        break
+    }
+    out
+}
+pub fn normal_level(a: session.App,name: str) -> str { for m in models(a) { if m.name == name { return m.normal.clone() } } else { "" } }
+
+pub fn choose_default(mut a: session.App,model: str,effort: str,session_only: bool) {
+    let keep = session_only || keeps_default(a,model)
+    pick_model(mut a,model)
+    if !effort.is_empty() { pick_effort(mut a,effort) }
+    if keep { a.hint = "${picked(model,effort)}   for this session only"; return }
+    a.hint = picked(model,effort)
+    ask(mut a,"config/read","{\"includeLayers\":false}","default/$model\n$effort")
+}
+priv fn picked(model: str,effort: str) -> str { "Model  $model${if effort.is_empty() { "" } else { "   $effort" }}" }
+
+priv fn default_reply(mut a: session.App,method: str,context: str,result: std.json.Value,err: std.json.Value) {
+    let cut = context.find("\n") ?? context.len()
+    let model = context[8..cut].clone()
+    // The level used here, and the one that was saved where that is another.
+    let words = context.split("\n")
+    let effort = if words.len() > 1 { words[1].clone() } else { "" }
+    let kept = if words.len() > 2 { words[2].clone() } else { "" }
+    let why = field(err,"message")
+    if !err.is_null() {
+        a.hint = "The default model was not saved"
+        session.notice(mut a,"${picked(model,effort)} is used here, but was not saved as default. $why")
+        return
+    }
+    if method == "config/batchWrite" {
+        // The Settings page has to name the version it changes.
+        if !a.config_version.is_empty() { a.config_version = field(result,"version") }
+        a.hint = if field(result,"status") == "okOverridden" { "Saved, but another Codex config layer takes precedence" } else if kept.is_empty() { "${picked(model,effort)}   saved as default" }
+            else { "${picked(model,effort)} here, $kept saved as default" }
+        return
+    }
+    let config = result.get("config") ?? .Null
+    let provider = field(config,"model_provider")
+    if config.is_null() || a.provider != (if provider.is_empty() { "openai" } else { provider }) {
+        // The default belongs to another provider, which may not have this model.
+        a.hint = "${picked(model,effort)}   for this session only"
+        return
+    }
+    let saved = if effort == ULTRA { lasting_effort(a,model,field(config,"model_reasoning_effort")) } else { effort.clone() }
+    let level = if saved.is_empty() { "null" } else { std.json.encode(saved) }
+    ask(mut a,"config/batchWrite","{\"edits\":[{\"keyPath\":\"model\",\"value\":${std.json.encode(model)},\"mergeStrategy\":\"replace\"},{\"keyPath\":\"model_reasoning_effort\",\"value\":$level,\"mergeStrategy\":\"replace\"}],\"reloadUserConfig\":true}",
+        if saved == effort { context.clone() } else { "$context\n${if saved.is_empty() { "the model’s own level" } else { saved }}" })
+}
+// Ultra is chosen for one piece of work. The default stays a level below it.
+priv fn lasting_effort(a: session.App,model: str,now: str) -> str {
+    for m in models(a) {
+        if m.name != model { continue }
+        for one in m.efforts { if one.value == now && now != ULTRA { return now.clone() } }
+        if m.normal != ULTRA { return m.normal.clone() }
+        for one in m.efforts { if one.value != ULTRA { return one.value.clone() } }
+    }
+    ""
+}

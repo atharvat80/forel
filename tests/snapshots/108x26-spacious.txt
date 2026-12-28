@@ -1,0 +1,26 @@
+
+  relay                    Fix reconnect handling
+  fix/reconnect            › The activity list sometimes duplicates a command when I wake my Mac. Can yo…
+
+  Open               1         ts
+  ◐ Fix reconnect              if (event.id <= cursor) continue
+    handling                   cursor = event.id
+  + New thread                 publish(event)
+
+  ⌕ Search sessions          Scenario          Before         After
+                             ──────────────────────────────────────
+  Recent                     Wake from sleep   2 duplicates   Clean
+    Offline replay           New session       Clean          Clean
+
+                             The three reconnect tests pass. I still need to run the full integration
+                             suite.
+                                                                                                          ▌
+                           ▪ Changed 2 files  +6  −2                                            View diff ▌
+                               src/client.ts      ■■■■■  +4  −2                                           ▌
+                               test/reconnect.ts  ■■■■■  +2                                               ▌
+
+
+                           › Ask Codex or type / for commands
+
+  Settings   Shortcuts     Code   ▷ Replay   gpt-5.4 high   10% context   Shift-Tab mode   Ctrl-P commands
+

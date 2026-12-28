@@ -1,0 +1,12 @@
+Package {
+    caps: [.Env]
+    name: "composer"
+    deps: [
+        Dep { name: "session" }
+        Dep { name: "paint", caps: [.Env] }
+        Dep { name: "tui", caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "ui.doc" }
+    ]
+}

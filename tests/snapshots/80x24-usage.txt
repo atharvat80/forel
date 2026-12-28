@@ -1,0 +1,24 @@
+  ‹ Back  Usage
+
+    Context   12.4k of 128k   10%                                            ▌
+    ████▏█████████████████████████████████████████                           ▌
+    ■ Cached                       6,400                                     ▌
+    ■ New                          3,900
+    ■ Output                       2,112
+    ■ Free                       115,588
+
+    Context per turn   latest +3.5k
+     12.4k                                █████
+                              ▆▆▆▆▆ ▇▇▇▇▇ █████
+      6.2k        ▃▃▃▃▃ █████ █████ █████ █████
+         0  ▅▅▅▅▅ █████ █████ █████ █████ █████
+
+    Tokens in this thread   14,726
+    Input                         12,520
+    Output                         2,206
+    Cached input                   8,192
+    Reasoning                        930
+    Cache writes                       —
+
+  r Refresh   d 30 days   g By model   a Daily                     ← → Sections
+  Code   ▷ Replay   OpenAI gpt-5.4 high   10% context

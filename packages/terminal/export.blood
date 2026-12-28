@@ -1,0 +1,58 @@
+namespace platform
+
+@derive(Copy,std.Eq)
+pub enum Written { Done, Exists, Failed }
+
+// What stands at a path, so that a file the user agreed to replace is not
+// another one by the time it is replaced. Empty when it is not a plain file.
+pub fn identity(path: str) -> str needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? { return "" }
+    if info.kind != .File { return "" }
+    "${info.dev}/${info.inode_hi}/${info.inode}/${info.len}/${info.modified.ns}"
+}
+
+// Whether nothing is left at the path. Callers that only tidy up may ignore it.
+pub fn erase(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => !(std.sys.Fs.exists(path) ?? true) }
+}
+
+priv fn write_new(path: str,data: str) -> Written needs { std.sys.Fs } {
+    // Conversations can hold private text, so only the user may read the file.
+    let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)
+    match opened {
+        .Ok(fd) => {
+            let bytes = std.bytes.of_str(data)
+            let result = try std.sys.Fs.write_all(fd,bytes.view_of())
+            let closed = try std.sys.Fs.close(move fd)
+            if result is .Ok(_) && closed is .Ok(_) { return .Done }
+            let _ = erase(path)
+            .Failed
+        }
+        .Err(_) => if std.sys.Fs.exists(path) ?? false { .Exists } else { .Failed }
+    }
+}
+
+// Never writes over anything, unless it is still the file with this identity.
+pub fn export(path: str,data: str,replace: str = "") -> Written needs { std.sys.Fs, std.sys.Clock } {
+    if replace.is_empty() { return write_new(path,data) }
+    let temp = "$path.${std.sys.Clock.now()}.tmp"
+    if write_new(temp,data) != .Done { return .Failed }
+    if identity(path) == replace {
+        let moved = try std.sys.Fs.rename(temp,path)
+        if moved is .Ok(_) { return .Done }
+    }
+    let _ = erase(temp)
+    .Failed
+}
+
+// The next free name: talk.md, talk-2.md, talk-3.md.
+pub fn spare(path: str) -> str needs { std.sys.Fs } {
+    let slash = path.rfind("/") ?? 0
+    let dot = path.rfind(".") ?? path.len()
+    if dot <= slash+1 { dot = path.len() }
+    for n in 2..1000 {
+        let name = "${path[0..dot]}-$n${path[dot..]}"
+        if !(std.sys.Fs.exists(name) ?? true) { return name }
+    }
+    path.clone()
+}

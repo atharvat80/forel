@@ -1,0 +1,184 @@
+namespace desk
+
+priv fn stashed(mut a: session.App) -> str {
+    let e = session.Entry { role:.Tool,images:["data:image/png;base64,AAAA"] }
+    session.stash(mut a.blobs,mut e)
+    e.images[0].clone()
+}
+
+test "no two conversations give an inline image the same name" {
+    let b = idle_bench()
+    let names: Vec<str> = [stashed(mut b.w.a),stashed(mut b.w.a)]
+    b.write("/new")
+    b.tap(terminal.KEY_ENTER)
+    assert b.d.mains.len() == 1
+    names.push(stashed(mut b.w.a))
+    b.w.a.thread_id = "second"
+    b.w.a.ready = true
+    let _ = b.draw()
+    for _ in 0..2 {
+        b.w.side_question = "Look at this"
+        launch(mut b.w,mut b.d)
+    }
+    assert b.d.chats.len() == 2
+    names.push(stashed(mut b.d.chats[0].a))
+    names.push(stashed(mut b.d.chats[1].a))
+    names.push(stashed(mut b.d.mains[0].a))
+    for i in 0..names.len() { for j in 0..i { assert names[i] != names[j] } }
+}
+
+// An agent's transcript with a tool that returned two images.
+priv fn reading_pictures() -> Bench {
+    let w = fixture()
+    let b = Bench { w,d:Sides {},now:10*SECOND,cols:140,rows:40 }
+    let _ = windows(mut b.w,mut b.d,140,40)
+    engine.inspect_agent(mut b.w.a,"nova")
+    sample_agent(mut b.w.a,"nova")
+    b.w.a.info.transcript.push(session.Entry { key:"shots",role:.Assistant,text:"Two pictures",images:[] })
+    b.w.a.info.transcript.insert(0,session.Entry { key:"before",role:.User,text:"Look at these",images:["/tmp/one.png","blob:0/9"] }) ?? {}
+    b.w.a.info.transcript_version += 1
+    b.d.panes.reader = true
+    b.d.panes.agent.diagrams.images.shown = true
+    let _ = windows(mut b.w,mut b.d,140,40)
+    b
+}
+// What the runtime does with every image that has neither a picture nor an error.
+priv fn load(mut b: Bench) -> bool {
+    let changed = false
+    for i in 0..b.d.panes.agent.diagrams.images.shots.len() {
+        if b.d.panes.agent.diagrams.images.shots[i].id != 0 || !b.d.panes.agent.diagrams.images.shots[i].issue.is_empty() { continue }
+        if b.d.panes.agent.diagrams.images.shots[i].source == "/tmp/one.png" {
+            b.d.panes.agent.diagrams.images.shots[i].id = 77
+            b.d.panes.agent.diagrams.images.shots[i].w = 80
+            b.d.panes.agent.diagrams.images.shots[i].h = 40
+        } else { b.d.panes.agent.diagrams.images.shots[i].issue = "Not found" }
+        changed = true
+    }
+    if changed { reflow_agent(mut b.d) }
+    changed
+}
+priv fn tile_shown(s: paint.Scene,id: u32) -> bool { for r in s.runs { if r.tile.id == id { return true } } else { false } }
+
+test "a picture in an agent transcript loads once and stays" {
+    let b = reading_pictures()
+    assert load(mut b)
+    for frame in 0..4 {
+        let s = windows(mut b.w,mut b.d,140,40)
+        b.d.panes.agent.top = 0
+        s = windows(mut b.w,mut b.d,140,40)
+        assert tile_shown(s,77) && has(s,"Not found")
+        assert !load(mut b)
+        // New history, a new width and older pages keep them too.
+        if frame == 1 { b.w.a.info.transcript_version += 1 }
+        if frame == 2 { b.d.panes.agent.cache.width = 0 }
+    }
+    // Another agent starts without them.
+    b.w.a.info.transcript.clear()
+    refresh_reader(mut b.d.panes.agent,b.w.a,"atlas",100,transcript.Layout { collapsed:false,times:false,metrics:paint.metrics("Comfortable",40) })
+    assert b.d.panes.agent.diagrams.images.shots.is_empty()
+}
+
+test "text selected in an agent transcript survives an image above it" {
+    let b = reading_pictures()
+    let row = for i in 0..b.d.panes.agent.cache.rows.len() { if paint.row_text(b.d.panes.agent.cache.rows[i]).contains("check how the retry") { break i } } else { 0u64 }
+    assert row > 0
+    b.d.panes.agent.marked = true
+    b.d.panes.agent.start_row = row
+    b.d.panes.agent.end_row = row
+    b.d.panes.agent.start_col = 4
+    b.d.panes.agent.end_col = 16
+    let (before,_) = agent_selection(b.d.panes.agent,row)
+    assert !before.is_empty() && load(mut b)
+    let _ = windows(mut b.w,mut b.d,140,40)
+    assert b.d.panes.agent.marked && b.d.panes.agent.start_row > row
+    let (after,_) = agent_selection(b.d.panes.agent,b.d.panes.agent.start_row)
+    assert after == before
+    // Once the text is gone, so is the selection.
+    for e in mut b.w.a.info.transcript { if e.role == .Assistant { e.text = "Something else" } }
+    b.w.a.info.transcript_version += 1
+    let _ = windows(mut b.w,mut b.d,140,40)
+    assert !b.d.panes.agent.marked
+}
+
+test "an image over the limit says so and never opens another" {
+    let book = transcript.Images { shown:true }
+    let rows: Vec<paint.Row> = []
+    for i in 0..transcript.MOST+1 { transcript.picture(mut rows,"/tmp/$i.png","","entry/$i",60,mut book) }
+    assert rows.len() == transcript.MOST+1 && book.shots.len() == transcript.MOST
+    let last = rows[transcript.MOST]
+    assert paint.row_text(last).contains("400.png") && paint.row_text(last).contains("Too many images") && last.action == .None
+    assert transcript.shot(mut book,"/tmp/new.png","composer","") is .None
+    assert transcript.shot(mut book,"/tmp/399.png","entry/399","") is .Some(399)
+}
+
+test "an empty inline image is refused when it arrives" {
+    let blobs = session.Blobs {}
+    let e = session.Entry { role:.User,images:["data:image/png;base64,","data:image/png;base64, \n","data:image/png;base64,AAAA"] }
+    session.stash(mut blobs,mut e)
+    assert blobs.list.len() == 3 && blobs.bytes == 4
+    assert blobs.list[0].issue == "This image is empty" && blobs.list[1].issue == "This image is empty" && blobs.list[2].issue.is_empty()
+}
+
+priv fn blind_model() -> Workspace {
+    let w = live_composer()
+    w.a.model = "words"
+    w.a.catalog = session.Catalog { provider:w.a.provider.clone(),state:.Ready,models:[session.Model { name:"words",display:"Words",blind:true },session.Model { name:"eyes" }] }
+    w.a.attachments = ["/tmp/a.png"]
+    w.prompt.set_text("What is this?")
+    w
+}
+
+test "pictures stay in the draft while the model reads none" {
+    for how in ["send","steer","queue","plan"] {
+        let w = blind_model()
+        if how == "steer" || how == "queue" { w.a.busy = true; w.a.turn_id = "u" }
+        if how == "plan" { w.prompt.set_text("/plan What is this?") }
+        let text = w.prompt.text()
+        submit(mut w,how == "queue")
+        assert w.a.outbox.is_empty() && w.a.queued.is_empty() && w.a.steering.is_empty()
+        assert w.prompt.text() == text && w.a.attachments == ["/tmp/a.png"] && w.a.hint.contains("Words reads no images")
+    }
+    // Another model takes them, and so does one that nobody knows.
+    for name in ["eyes","new"] {
+        let w = blind_model()
+        w.a.model = name.clone()
+        submit(mut w)
+        assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("/tmp/a.png")
+    }
+    let w = blind_model()
+    w.a.catalog.state = .Failed
+    submit(mut w)
+    assert w.a.outbox.len() == 1
+}
+
+test "a queued picture waits when the model was changed to one that reads none" {
+    let w = blind_model()
+    w.a.attachments.clear()
+    w.prompt.clear()
+    w.a.queued = [session.Queued { text:"Look",kind:.Code,images:["/tmp/a.png"] }]
+    deliver_queue(mut w,true)
+    assert w.a.outbox.is_empty() && w.a.queued.len() == 1 && w.a.queue_paused && w.a.hint.contains("reads no images")
+}
+
+test "commands of a turn can write where Codex says, and nowhere else" {
+    let w = live_composer()
+    w.a.project = "/work"
+    w.a.guard = session.Guard { profile:":workspace",roots:"[\"/work\",\"/more\"]",sandbox:"{\"type\":\"workspaceWrite\",\"writableRoots\":[\"/cache\"],\"excludeSlashTmp\":true}" }
+    let list = open_folders(w,"/var/tmp")
+    for one in ["/work","/more","/cache","/var/tmp"] { assert list.contains(one) }
+    assert !list.contains("/tmp")
+    w.a.guard = session.Guard { profile:":read-only",roots:"[\"/work\"]" }
+    assert open_folders(w,"/var/tmp").is_empty()
+}
+
+test "a pasted line with an open quote is text and escaped paths are files" {
+    for text in ["don't do that","say \"hi","'","it's \"x","'/tmp/a.png"] {
+        assert dropped(text).is_empty()
+        let w = fixture()
+        paste(mut w,text)
+        assert w.prompt.text() == text && w.effects.is_empty()
+    }
+    assert dropped("/tmp/a\\ b.png '/tmp/c d.jpg' \"/tmp/e.gif\"") == ["/tmp/a b.png","/tmp/c d.jpg","/tmp/e.gif"]
+    assert dropped("/tmp/it\\'s.png") == ["/tmp/it's.png"]
+    assert dropped("/tmp/a.png and text").is_empty()
+}

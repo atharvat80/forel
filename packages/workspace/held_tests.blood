@@ -1,0 +1,125 @@
+namespace desk
+
+priv fn idle_thread() -> Workspace {
+    let w = live_composer()
+    w.a.guard = session.Guard { profile:":workspace",policy:"\"on-request\"",reviewer:"user" }
+    w.loaded_thread = w.a.thread_id.clone()
+    w
+}
+priv fn typed_out(mut w: Workspace,text: str) { w.prompt.set_text(text.clone()); submit(mut w); sync(mut w) }
+priv fn respond(mut w: Workspace,body: str) {
+    let call = std.json.Value.parse(w.a.outbox[w.a.outbox.len()-1]) ?? .Null
+    let id = (call.get("id") ?? .Null).encode()
+    engine.receive(mut w.a,"{\"id\":$id,$body}")
+    sync(mut w)
+}
+priv fn begin(mut w: Workspace,what: str) {
+    if what == "review" { start_review(mut w,"Review uncommitted changes","") }
+    else if what == "target" { start_review(mut w,"Review changes since main","{\"type\":\"baseBranch\",\"branch\":\"main\"}") }
+    else if what == "edit" { w.a.info.goal = "Old"; w.a.goal.edit = true; w.prompt.set_text("/goal Ship it"); submit(mut w) }
+    else { typed_out(mut w,what) }
+}
+
+test "a choice that no message carried goes out before a review or a goal" {
+    for (what,method,holds) in [("review","review/start","uncommittedChanges"),("target","review/start","baseBranch"),("/goal Ship it","thread/goal/get","threadId"),
+        ("edit","thread/goal/set","Ship it"),("/goal resume","thread/goal/set","active")] {
+        let w = idle_thread()
+        engine.pick_permission(mut w.a,":read-only")
+        engine.pick_policy(mut w.a,"never")
+        begin(mut w,what)
+        assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("thread/settings/update") && !w.a.busy
+        assert w.a.outbox[0].contains("\"permissions\":\":read-only\"") && w.a.outbox[0].contains("\"approvalPolicy\":\"never\"")
+        // A message sent meanwhile stays behind it.
+        typed_out(mut w,"later")
+        assert w.a.outbox.len() == 1 && w.a.queued.len() == 1
+        respond(mut w,"\"result\":{}")
+        assert w.a.outbox.len() > 1 && w.a.outbox[1].contains("\"$method\"") && w.a.outbox[1].contains(holds)
+        assert w.a.guard.profile == ":read-only" && w.a.guard.policy == "\"never\"" && w.a.reviewing == (method == "review/start")
+        // It is said once.
+        let again = idle_thread()
+        begin(mut again,what)
+        assert again.a.outbox.len() == 1 && again.a.outbox[0].contains("\"$method\"")
+    }
+}
+
+test "a review or a goal does not start without the access chosen for it" {
+    for (what,text) in [("review","/review"),("target","/review"),("/goal Ship it","/goal Ship it"),("edit","/goal Ship it"),("/goal resume","")] {
+        for how in ["refused","silent","gone"] {
+            let w = idle_thread()
+            engine.pick_permission(mut w.a,":read-only")
+            begin(mut w,what)
+            if how == "refused" { respond(mut w,"\"error\":{\"message\":\"managed\"}"); assert w.a.hint.contains("Not started") && w.a.hint.contains("managed") }
+            else if how == "silent" {
+                let _ = engine.check_choice(mut w.a,1)
+                assert engine.check_choice(mut w.a,13_000_000_000)
+                sync(mut w)
+                assert w.a.hint.contains("Not started") && w.a.hint.contains("did not answer")
+            } else { session.disconnected(mut w.a); sync(mut w) }
+            for line in w.a.outbox { assert line.contains("thread/settings/update") }
+            assert !w.a.busy && !engine.settling(w.a) && w.prompt.text() == text
+            // The choice still waits for the next message.
+            assert w.a.permission == ":read-only" && session.unsent(w.a).permission
+        }
+    }
+}
+
+test "a choice made while the first one is on its way goes out as well" {
+    let w = idle_thread()
+    engine.pick_permission(mut w.a,":danger-full-access")
+    begin(mut w,"review")
+    engine.pick_permission(mut w.a,":read-only")
+    respond(mut w,"\"result\":{}")
+    assert w.a.outbox.len() == 2 && w.a.outbox[1].contains("thread/settings/update") && w.a.outbox[1].contains(":read-only")
+    respond(mut w,"\"result\":{}")
+    assert w.a.outbox.len() == 3 && w.a.outbox[2].contains("review/start") && w.a.guard.profile == ":read-only"
+}
+
+test "a refused goal is saved in the queue when something else was typed meanwhile" {
+    let w = idle_thread()
+    engine.pick_permission(mut w.a,":read-only")
+    begin(mut w,"/goal Ship it")
+    w.prompt.set_text("Half a thought")
+    respond(mut w,"\"error\":{\"message\":\"no\"}")
+    assert w.prompt.text() == "Half a thought" && w.a.queued.len() == 1
+    assert w.a.queued[0].text == "/goal Ship it" && w.a.queued[0].recover_only && w.a.outbox.len() == 1
+}
+
+test "the pictures of a refused goal come back with its text" {
+    for busy in [false,true] {
+        let w = idle_thread()
+        w.a.attachments = ["/tmp/a.png"]
+        begin(mut w,"/goal Match this")
+        assert w.a.attachments.is_empty()
+        if busy { w.prompt.set_text("Half a thought") }
+        respond(mut w,"\"error\":{\"message\":\"no\"}")
+        if busy { assert w.a.queued[0].text == "/goal Match this" && w.a.queued[0].images == ["/tmp/a.png"] && w.a.attachments.is_empty() }
+        else { assert w.prompt.text() == "/goal Match this" && w.a.attachments == ["/tmp/a.png"] }
+    }
+}
+
+test "a model, level and speed go out before what Codex starts by itself" {
+    for (what,method) in [("review","review/start"),("/goal resume","thread/goal/set"),("/goal Ship it","thread/goal/get"),("/compact","thread/compact/start")] {
+        for how in ["accepted","refused","both"] {
+            let w = idle_thread()
+            w.a.catalog = session.Catalog { provider:w.a.provider.clone(),state:.Ready,models:[session.Model { name:"m2",tiers:[session.Choice { label:"Fast",description:"",value:"priority" }],fast:"priority" }] }
+            engine.pick_model(mut w.a,"m2")
+            engine.pick_effort(mut w.a,"high")
+            engine.set_fast(mut w.a,"on")
+            if how == "both" { engine.pick_permission(mut w.a,":read-only") }
+            begin(mut w,what)
+            let sent = w.a.outbox[0].clone()
+            assert w.a.outbox.len() == 1 && sent.contains("thread/settings/update") && !w.a.busy
+            assert sent.contains("\"model\":\"m2\"") && sent.contains("\"reasoning_effort\":\"high\"") && sent.contains("\"serviceTier\":\"priority\"") && sent.contains("\"mode\":\"default\"")
+            assert sent.contains("\"permissions\"") == (how == "both")
+            if how == "refused" {
+                respond(mut w,"\"error\":{\"message\":\"no such model\"}")
+                assert w.a.outbox.len() == 1 && w.a.hint.contains("no such model") && !w.a.busy && !w.a.compacting && session.unsent(w.a).model
+                continue
+            }
+            respond(mut w,"\"result\":{}")
+            assert w.a.outbox.len() == 2 && w.a.outbox[1].contains(method)
+            let left = session.unsent(w.a)
+            assert !left.model && !left.effort && !left.tier && !left.permission && w.a.model == "m2" && w.a.effort == "high" && w.a.picks.model == "m2"
+        }
+    }
+}

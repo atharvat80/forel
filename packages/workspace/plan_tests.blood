@@ -1,0 +1,334 @@
+namespace desk
+
+priv fn proposed(text: str) -> Workspace {
+    let w = live_composer()
+    w.prefs.set(.Pet,"Off")
+    mode(mut w,true)
+    w.a.entries.push(session.Entry { role:.User,text:"Plan it",turn:"u" })
+    w.a.entries.push(session.Entry { role:.Plan,key:"plan/u/p",turn:"u",status:.Completed,text:text.clone(),original:text.clone() })
+    w.a.version += 1
+    w
+}
+priv fn long_plan() -> str { "${paint.repeat("- one step\n",40)}- the end" }
+
+test "a finished plan offers its actions above the composer and enter never picks one" {
+    let w = proposed("Short plan")
+    let s = frame(mut w,100,30)
+    let strip = hit_of(s,.ImplementReady)
+    assert strip.w > 0 && strip.y < hit_of(s,.Focus).y && has(s," Comment ") && has(s," Edit ") && has(s,"Plan ready") && has(s,"Or type what to change")
+    assert hit_of(s,.ApplyEntry).w == 0
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.is_empty() && w.a.pending_plan.is_empty()
+    click(mut w,strip,strip.x)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("Implement the following plan") && w.a.outbox[0].contains("Short plan")
+    assert !has(frame(mut w,100,30),"Plan ready")
+}
+
+test "the implement shortcut takes two keys and a long plan must be read first" {
+    let w = proposed("Short plan")
+    let _ = frame(mut w,100,30)
+    press(mut w,'x',terminal.MOD_CTRL)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.len() == 1
+    let long = proposed(long_plan())
+    let s = frame(mut long,100,30)
+    assert has(s," Read full plan ") && !has(s," Implement ") && has(s," Edit ")
+    press(mut long,'x',terminal.MOD_CTRL)
+    press(mut long,terminal.KEY_ENTER)
+    assert long.a.outbox.is_empty() && long.a.focus == .Plan
+    let _ = frame(mut long,100,30)
+    press(mut long,terminal.KEY_ESCAPE)
+    assert has(frame(mut long,100,30)," Read full plan ")
+    open_plan(mut long,1)
+    let _ = frame(mut long,100,30)
+    press(mut long,terminal.KEY_END)
+    let _ = frame(mut long,100,30)
+    press(mut long,terminal.KEY_ESCAPE)
+    let after = frame(mut long,100,30)
+    assert has(after," Implement ") && !has(after," Read full plan ")
+}
+
+test "outside Plan mode the strip offers to keep planning before the composer asks for changes" {
+    let w = proposed("Short plan")
+    mode(mut w,false)
+    let s = frame(mut w,100,30)
+    assert !has(s,"Or type what to change")
+    click(mut w,hit_of(s,.KeepPlanning),0)
+    let next = frame(mut w,100,30)
+    assert w.a.planning && w.a.focus == .Chat && w.a.outbox.is_empty() && has(next,"Or type what to change") && !has(next,"Keep planning")
+}
+
+test "later work or a new message withdraws the offer" {
+    let w = proposed("Short plan")
+    assert session.ready_plan(w.a) is .Some(_)
+    w.a.entries.push(session.Entry { role:.User,text:"Never mind" })
+    assert session.ready_plan(w.a) is .None
+    w.a.entries[2].role = .Tool
+    assert session.ready_plan(w.a) is .None
+    w.a.entries.truncate(2)
+    w.a.busy = true
+    assert session.ready_plan(w.a) is .None
+}
+
+test "a written reply becomes one card at once and keeps its place after a resume" {
+    let w = live_composer()
+    w.a.entries.push(session.Entry { role:.User,text:"Plan it",turn:"u" })
+    w.a.entries.push(session.Entry { role:.Assistant,text:"Try a test first.",turn:"u",key:"plan/u/reply",can_plan:true })
+    w.a.version += 1
+    current_plan(mut w)
+    assert w.menu.is_empty() && w.a.focus == .Plan && w.a.entries.len() == 2 && w.a.entries[1].role == .Plan
+    let saved = w.a.book.clone()
+    let next = live_composer()
+    next.a.entries.push(session.Entry { role:.User,text:"Plan it",turn:"u" })
+    next.a.entries.push(session.Entry { role:.Assistant,text:"Try a test first.",turn:"u" })
+    next.a.entries.push(session.Entry { role:.User,text:"Later",turn:"v" })
+    session.restore_book(mut next.a,move saved)
+    assert next.a.entries.len() == 3 && next.a.entries[1].role == .Plan && next.a.entries[1].text == "Try a test first." && !next.a.entries[1].edited
+}
+
+test "one Plan edge runs down the whole card and the checklist is called Steps" {
+    let w = proposed("Short plan\n\nSecond paragraph")
+    w.a.entries.push(session.Entry { role:.Progress,steps:[session.ProgressStep { step:"Look",status:"completed" }] })
+    w.a.version += 1
+    let s = frame(mut w,100,40)
+    let rows = 0u64
+    for r in w.history.rows { if r.anchor == 1 && r.surface == .Panel { assert r.mark == "▌" && r.mark_ink == .Plan; rows += 1 } }
+    assert rows >= 5 && has(s,"Steps") && !has(s,"Proposed plan")
+}
+
+priv fn steps(from: u64,to: u64) -> str {
+    let out = ""
+    for i in from..to { out.push("- step $i\n") }
+    out
+}
+priv fn stream(mut w: Workspace,delta: str) {
+    session.update_proposal(mut w.a,"p",delta,false)
+    w.a.version += 1
+}
+// A plan that Codex is writing, in a turn of its own.
+priv fn writing(text: str) -> Workspace {
+    let w = live_composer()
+    w.prefs.set(.Pet,"Off")
+    mode(mut w,true)
+    request_plan(mut w,"u")
+    stream(mut w,text)
+    w
+}
+priv fn request_plan(mut w: Workspace,turn: str) {
+    w.a.kind = .Plan
+    w.a.turn_id = turn.clone()
+    w.a.turn_start = w.a.entries.len()
+    w.a.entries.push(session.Entry { role:.User,text:"Plan it",turn:turn.clone() })
+    w.a.busy = true
+}
+priv fn finish_plan(mut w: Workspace,text: str) {
+    session.update_proposal(mut w.a,"p",text,true)
+    session.complete_turn(mut w.a,true)
+    session.finish_turn(mut w.a)
+    w.a.version += 1
+    sync(mut w)
+}
+priv fn cut_off(mut w: Workspace) {
+    session.finish_turn(mut w.a)
+    w.a.version += 1
+    sync(mut w)
+}
+priv fn open_newest(mut w: Workspace) { press(mut w,'x',terminal.MOD_CTRL); press(mut w,'p') }
+priv fn at_cursor(w: Workspace) -> str { paint.row_text(w.view.doc.rows[w.view.cursor]) }
+priv fn locked_page(s: paint.Scene) -> bool {
+    let buttons: Vec<paint.Action> = [.Edit,.Comment,.Apply,.AddNote,.SendNotes]
+    for action in buttons { if hit_of(s,action).w > 0 { return false } }
+    !has(s,"Plan unavailable")
+}
+
+test "a plan opens while it is written, holds the place and follows its end" {
+    let w = writing(steps(1,40))
+    let s = frame(mut w,100,30)
+    let more = hit_of(s,.ReadPlan)
+    assert more.w > 0
+    click(mut w,more,more.x)
+    let page = frame(mut w,100,30)
+    assert w.a.focus == .Plan && has(page,"Drafting…") && has(page,"step 1") && locked_page(page)
+    for _ in 0..30 { press(mut w,'j') }
+    let _ = frame(mut w,100,30)
+    let (line,top,cursor) = (at_cursor(w),w.view.top,w.view.cursor)
+    assert line.ends_with("step 31")
+    assert top > 0
+    stream(mut w,steps(40,60))
+    let next = frame(mut w,100,30)
+    assert at_cursor(w) == line && w.view.top == top && w.view.cursor == cursor && has(next,"31 / 59")
+    press(mut w,terminal.KEY_END)
+    let _ = frame(mut w,100,30)
+    assert at_cursor(w).ends_with("step 59")
+    stream(mut w,steps(60,90))
+    assert has(frame(mut w,100,30),"step 89") && at_cursor(w).ends_with("step 89")
+    // The wheel reaches the end as well.
+    show_doc(mut w,0)
+    show_doc(mut w,1000)
+    stream(mut w,steps(90,120))
+    assert has(frame(mut w,100,30),"step 119")
+    show_doc(mut w,5)
+    let _ = frame(mut w,100,30)
+    line = at_cursor(w)
+    stream(mut w,steps(120,150))
+    let _ = frame(mut w,100,30)
+    assert at_cursor(w) == line && w.view.top == 5
+}
+
+test "nothing can be done with a draft, and every action says why" {
+    let w = writing(steps(1,40))
+    open_newest(mut w)
+    let _ = frame(mut w,100,30)
+    for c in ["e","c","a","s","v"] {
+        w.a.hint = ""
+        press(mut w,c.byte(0).to_u32())
+        assert w.a.hint == "Codex is still writing this plan"
+        assert w.a.focus == .Plan && w.menu.is_empty() && w.feedback.writing.is_empty() && w.a.outbox.is_empty()
+    }
+    let buttons: Vec<paint.Action> = [.Edit,.Comment,.Apply,.AddNote,.SendNotes,.Versions,.ImplementReady]
+    for action in buttons {
+        w.a.hint = ""
+        click(mut w,paint.Hit { action:action.clone(),index:3 },0)
+        assert w.a.hint == "Codex is still writing this plan" && w.a.focus == .Plan && w.a.outbox.is_empty()
+    }
+    // Beside the conversation nothing promises that it can be implemented.
+    let _ = frame(mut w,180,40)
+    w.room = 180
+    w.a.hint = ""
+    press(mut w,'a')
+    assert w.a.hint == "Codex is still writing this plan" && locked_page(frame(mut w,180,40))
+}
+
+test "an open draft turns into the finished plan and its end must still be read" {
+    let w = writing(steps(1,40))
+    open_newest(mut w)
+    let _ = frame(mut w,100,30)
+    press(mut w,terminal.KEY_END)
+    let _ = frame(mut w,100,30)
+    for _ in 0..19 { press(mut w,'k') }
+    let _ = frame(mut w,100,30)
+    assert at_cursor(w).ends_with("step 20")
+    // The final text says more before and after this line.
+    let text = "# Plan\n\nWhy this order\n\n${steps(1,80)}"
+    let line = w.view.cursor-w.view.top
+    finish_plan(mut w,text)
+    let s = frame(mut w,100,30)
+    assert at_cursor(w).ends_with("step 20") && w.view.cursor-w.view.top == line
+    assert w.view.text == text && has(s,"Proposal 1") && !has(s,"Drafting…")
+    let buttons: Vec<paint.Action> = [.Edit,.Comment,.Apply,.Versions,.AddNote]
+    for action in buttons { assert hit_of(s,action).w > 0 }
+    // Only the end of the draft has been on screen.
+    press(mut w,'q')
+    let chat = frame(mut w,100,30)
+    assert has(chat,"Plan ready") && has(chat," Read full plan ") && !has(chat," Implement ")
+    press(mut w,'x',terminal.MOD_CTRL)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.is_empty() && w.a.focus == .Plan
+    let _ = frame(mut w,100,30)
+    press(mut w,terminal.KEY_END)
+    let _ = frame(mut w,100,30)
+    press(mut w,'q')
+    let read = frame(mut w,100,30)
+    assert has(read," Implement ") && !has(read," Read full plan ")
+}
+
+test "the end of a draft does not unlock a longer plan that nobody drew" {
+    // The card was last drawn while the plan still fit on it.
+    let w = writing("Short plan")
+    let _ = frame(mut w,100,30)
+    open_newest(mut w)
+    let _ = frame(mut w,100,30)
+    finish_plan(mut w,long_plan())
+    press(mut w,'q')
+    press(mut w,'x',terminal.MOD_CTRL)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.is_empty() && w.a.focus == .Plan
+    // Someone reading along at the end does see it.
+    let along = writing(steps(1,40))
+    open_newest(mut along)
+    let _ = frame(mut along,100,30)
+    press(mut along,terminal.KEY_END)
+    let _ = frame(mut along,100,30)
+    finish_plan(mut along,"${steps(1,60)}- the end")
+    assert has(frame(mut along,100,30),"the end")
+    press(mut along,'q')
+    assert has(frame(mut along,100,30)," Implement ")
+}
+
+test "an interrupted plan can be read but not used" {
+    let w = writing(steps(1,40))
+    open_newest(mut w)
+    let _ = frame(mut w,100,30)
+    cut_off(mut w)
+    let s = frame(mut w,100,30)
+    assert has(s,"Incomplete") && has(s,"Read-only") && locked_page(s)
+    press(mut w,'a')
+    assert w.a.outbox.is_empty() && w.a.hint.contains("incomplete")
+    press(mut w,'q')
+    let card = frame(mut w,100,30)
+    assert has(card,"Read full plan") && !has(card,"Plan ready")
+    // Its title opens it as well.
+    click(mut w,hit_of(card,.OpenPlan),0)
+    assert w.view.text == steps(1,40) && w.a.focus == .Plan
+}
+
+test "an amended plan can be read while its card only says that it is updating" {
+    let w = writing(steps(1,40))
+    finish_plan(mut w,steps(1,40))
+    request_plan(mut w,"v")
+    session.update_proposal(mut w.a,"p","",false)
+    w.a.version += 1
+    // Until it has text, the plan before it opens.
+    open_newest(mut w)
+    assert w.view.key == "plan/u/p" && w.a.hint == "Codex is still writing the next plan"
+    close_doc(mut w)
+    stream(mut w,"${steps(1,40)}- one more")
+    let s = frame(mut w,100,30)
+    assert has(s,"Updating…") && !has(s,"one more")
+    open_newest(mut w)
+    let page = frame(mut w,100,30)
+    assert w.view.key == "plan/v/p" && has(page,"Drafting…") && hit_of(page,.Versions).w > 0 && w.view.fresh.is_empty()
+    finish_plan(mut w,"${steps(1,40)}- one more")
+    let done = frame(mut w,100,30)
+    assert has(done,"Proposal 2") && w.view.fresh.len() == 1 && !has(done," n Open ")
+}
+
+test "a draft without text gives a hint and a finished page never follows another plan" {
+    let w = writing("")
+    let _ = frame(mut w,100,30)
+    open_newest(mut w)
+    assert w.a.focus == .Chat && w.a.hint == "Codex is still writing this plan"
+    let old = proposed(long_plan())
+    open_plan(mut old,1)
+    let _ = frame(mut old,100,30)
+    request_plan(mut old,"v")
+    stream(mut old,steps(1,40))
+    let _ = frame(mut old,100,30)
+    assert old.view.text == long_plan()
+    // Nor does an edit of it.
+    edit(mut old)
+    old.draft.set_text("My own words")
+    stream(mut old,steps(40,80))
+    let _ = frame(mut old,100,30)
+    toggle_preview(mut old)
+    assert has(frame(mut old,100,30),"My own words") && old.draft.text() == "My own words"
+}
+
+test "text that arrives leaves a selection in the draft alone" {
+    let w = writing(steps(1,10))
+    open_newest(mut w)
+    let _ = frame(mut w,100,30)
+    press(mut w,terminal.KEY_DOWN,terminal.MOD_SHIFT)
+    assert w.doc_select.selected
+    let parses = w.view.doc.parses
+    stream(mut w,steps(10,20))
+    let _ = frame(mut w,100,30)
+    assert w.doc_select.selected && w.view.doc.parses == parses+1
+    // The same text is not read again.
+    w.a.version += 1
+    let _ = frame(mut w,100,30)
+    assert w.view.doc.parses == parses+1
+    session.update_proposal(mut w.a,"p","Another plan",true)
+    let _ = frame(mut w,100,30)
+    assert !w.doc_select.selected && w.view.text == "Another plan"
+}

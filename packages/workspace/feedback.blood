@@ -1,0 +1,352 @@
+namespace desk
+
+priv struct Feedback {
+    open: bool = false
+    writing: str = ""
+    pending: session.Comment = session.Comment {}
+    selected: u64 = 0
+    top: u64 = 0
+    scroll: u64 = 0
+    end: u64 = 0
+    index: u64 = 0
+    quit: bool = false
+}
+
+// Historical notes address an immutable version. Active notes continue to
+// follow their unique source excerpt until it moves ambiguously.
+priv fn plan_source(a: session.App,key: str,revision: u64) -> str {
+    if revision > 0 { return session.revision_text(a,key,revision) ?? "" }
+    for e in a.entries {
+        if e.key == key && e.role == .Plan { return if e.original.is_empty() { e.text.clone() } else { e.original.clone() } }
+    }
+    ""
+}
+
+// Plans need Markdown block ranges. Patches need only the logical lines.
+priv fn load_source(mut doc: review.Document,a: session.App,c: session.Comment,mut charts: transcript.Diagrams) {
+    if c.side == "plan" {
+        let text = plan_source(a,c.key,c.revision)
+        review.refresh(mut doc,c.key,text,80,"Unified","Compact",0,mut charts)
+        doc.revision = c.revision
+        return
+    }
+    if c.key == "worktree" { doc = review.patch_source(c.key,a.working_diff); return }
+    for e in a.entries {
+        if e.key != c.key || e.role != .Changes { continue }
+        doc = review.patch_source(c.key,e.text)
+        return
+    }
+    doc = review.Document { key:c.key.clone() }
+}
+
+priv struct NoteSource { key: str, revision: u64, index: u64 }
+pub fn revalidate(mut w: Workspace,validate_tree: bool = true) {
+    if w.a.book.comments.is_empty() { return }
+    let order: Vec<NoteSource> = []
+    for i in 0..w.a.book.comments.len() {
+        // A comment on its way stays as it was sent.
+        let c = w.a.book.comments[i]
+        if c.resolved || c.sent || c.key == "worktree" && (!validate_tree || w.load.diff) { continue }
+        let revision = if c.side == "plan" && !c.pinned { revision_number(w.a,c.key) } else { c.revision }
+        order.push(NoteSource { key:c.key.clone(),revision,index:i })
+    }
+    // Keep just one source in memory and preserve the visible comment order.
+    order.sort_by(|a: NoteSource,b: NoteSource| -> std.Ordering {
+        if a.key == b.key { a.revision.cmp(b.revision) } else { a.key.cmp(b.key) }
+    })
+    let doc = review.Document {}
+    let charts = transcript.Diagrams {}
+    for note in order {
+        let c = w.a.book.comments[note.index].clone()
+        c.revision = note.revision
+        if c.key != doc.key || c.revision != doc.revision { load_source(mut doc,w.a,c,mut charts) }
+        if c.key == "worktree" && !w.a.working_issue.is_empty() {
+            // An incomplete read proves the lines it has and nothing about others.
+            c.unverified = true
+            for j in 0..doc.lines.len() { if review.matches(c,doc,j) { c.unverified = false; break } }
+        } else { review.reconcile(mut c,doc); c.unverified = false }
+        w.a.book.comments[note.index] = move c
+    }
+    // Reattaching a quote doesn't change the count on a transcript card.
+}
+priv fn location(a: session.App,c: session.Comment) -> str {
+    if c.side == "plan" { return plan_label(a,c.key,c.revision) }
+    let name = if c.path.is_empty() { "Patch" } else { c.path.clone() }
+    let prefix = if c.comparison.is_empty() { "" } else { "${c.comparison}  " }
+    "$prefix$name:${c.position} (${c.side})"
+}
+priv fn start_comment(mut w: Workspace) {
+    if w.view.key == "worktree" && w.load.diff { w.a.hint = "Loading working tree…"; return }
+    if w.view.key.starts_with("plan/") && !writable(w) { w.a.hint = locked(w); return }
+    let width = doc_width(w)
+    prepare_doc(mut w,width)
+    if w.view.missing { w.a.hint = "Line changed. Choose a line."; return }
+    // Between two blocks, c means the one above. The editor shows which it is.
+    // Keys typed next must never fall through to the page.
+    if w.view.kind == .Plan && w.view.cursor < w.view.doc.rows.len() {
+        let i = w.view.cursor
+        while i > 0 && w.view.doc.rows[i].end <= w.view.doc.rows[i].start { i -= 1 }
+        while i+1 < w.view.doc.rows.len() && w.view.doc.rows[i].end <= w.view.doc.rows[i].start { i += 1 }
+        w.view.cursor = i
+    }
+    let c = review.target(w.view.doc,w.view.cursor,w.view.left)
+    if c.quote.is_empty() { w.a.hint = "Choose a section or patch line"; return }
+    if c.side == "plan" { c.pinned = w.view.historical }
+    w.feedback.pending = move c
+    w.feedback.index = w.a.book.comments.len()
+    w.feedback.writing = "Comment"
+    w.view.reveal = true
+    w.note = composer.Editor {}
+}
+priv fn note_saved(mut w: Workspace) {
+    w.a.version += 1
+    w.a.dirty = true
+    w.history.width = 0
+    w.feedback.writing = ""
+}
+priv fn save_note(mut w: Workspace) {
+    let body = w.note.text().trim()
+    if w.feedback.writing == "Instructions" {
+        let group = extra_group(w)
+        set_extra(mut w,group,body)
+        w.feedback.writing = ""
+        return
+    }
+    if body.is_empty() { w.a.hint = "Write a comment first"; return }
+    let c = w.feedback.pending.clone()
+    c.body = body.clone()
+    let gone = writing_here(w) && writing_at(w) is .None
+    if gone { c.outdated = true; c.checked = false }
+    let i = w.feedback.index
+    if i < w.a.book.comments.len() { w.a.book.comments[i] = move c }
+    else { w.a.book.comments.push(move c) }
+    w.feedback.selected = i
+    note_saved(mut w)
+    w.a.hint = if gone { "Comment saved. Its line has changed    f Comments" } else if !w.feedback.pending.side.is_empty() && w.feedback.pending.side == "plan" && !w.feedback.open { "Comment saved    s Send" } else { "Comment saved    f Comments" }
+}
+priv fn feedback(mut w: Workspace) {
+    // Never validate a working-tree note against yesterday's in-memory patch.
+    for c in w.a.book.comments {
+        if c.key == "worktree" && !c.resolved { w.load.diff = true; break }
+    }
+    revalidate(mut w)
+    w.feedback.open = true
+    w.inline_menu = .None
+    w.feedback.selected = paint.min(w.feedback.selected,paint.sub(w.a.book.comments.len(),1))
+}
+priv fn annotation(mut w: Workspace,action: str) {
+    let i = w.feedback.selected
+    if action == "extra" {
+        w.feedback.writing = "Instructions"
+        w.note = composer.Editor {}
+        w.note.set_text(extra_text(w,extra_group(w)))
+        return
+    }
+    if i >= w.a.book.comments.len() { return }
+    let c = w.a.book.comments[i].clone()
+    if c.sent { w.a.hint = "Codex is working on this comment"; return }
+    if session.submitted(w.a,c.key) || c.key == w.a.pending_plan { w.a.hint = "This plan is read-only"; return }
+    if action == "change" {
+        w.feedback.pending = c.clone()
+        w.feedback.index = i
+        w.feedback.writing = "Comment"
+        w.view.reveal = true
+        w.note = composer.Editor {}
+        w.note.set_text(c.body.clone())
+        return
+    } else if action == "delete" { simple(mut w,DELETE_COMMENT_MENU,"Cancel|Delete"); return }
+    else if action == "resolve" {
+        w.a.book.comments[i].resolved = !c.resolved
+        w.a.book.comments[i].checked = false
+        revalidate(mut w)
+    } else if action == "check" && !c.outdated && !c.resolved { w.a.book.comments[i].checked = !c.checked }
+    else { return }
+    note_saved(mut w)
+}
+priv struct Scope {
+    plans: u64 = 0
+    code: u64 = 0
+    key: str = ""
+    revision: u64 = 0
+    mixed: bool = false
+}
+
+// Instructions belong to the code comments or to those on one plan.
+const CODE: str = "code"
+priv struct Extra { group: str, text: str }
+priv fn extra_text(w: Workspace,group: str) -> str {
+    for e in w.extras { if e.group == group { return e.text.clone() } }
+    ""
+}
+priv fn set_extra(mut w: Workspace,group: str,text: str) {
+    w.extras.retain(|e| e.group != group)
+    if !text.is_empty() { w.extras.push(Extra { group:group.clone(),text:text.clone() }) }
+}
+priv fn extra_group(w: Workspace) -> str {
+    let scope = feedback_scope(w)
+    if !scope.mixed && scope.plans > 0 { return scope.key }
+    if !scope.mixed && scope.code > 0 { return CODE.clone() }
+    let i = w.feedback.selected
+    if i < w.a.book.comments.len() && w.a.book.comments[i].side == "plan" { w.a.book.comments[i].key.clone() } else { CODE.clone() }
+}
+
+priv fn chosen(c: session.Comment) -> bool { c.checked && !c.resolved && !c.outdated && !c.sent }
+// Selected, and its lines are known to be there.
+priv fn going(c: session.Comment) -> bool { chosen(c) && !c.unverified }
+// Selected code comments that can't go before their lines are seen again.
+priv fn unverified(w: Workspace) -> u64 {
+    let n = 0u64
+    for c in w.a.book.comments { if chosen(c) && c.unverified { n += 1 } }
+    n
+}
+priv fn held_label(w: Workspace) -> str {
+    let n = unverified(w)
+    let why = if w.a.working_issue.is_empty() { "Its lines need a new look" } else { w.a.working_issue.clone() }
+    "${if n == 1 { "1 comment" } else { "$n comments" }} held back. $why"
+}
+
+priv fn feedback_scope(w: Workspace) -> Scope {
+    let scope = Scope {}
+    for c in w.a.book.comments {
+        if !going(c) { continue }
+        if c.side != "plan" { scope.code += 1; continue }
+        if scope.plans > 0 && (scope.key != c.key || scope.revision != c.revision) { scope.mixed = true }
+        scope.key = c.key.clone()
+        scope.revision = c.revision
+        scope.plans += 1
+    }
+    if scope.plans > 0 && scope.code > 0 { scope.mixed = true }
+    scope
+}
+
+priv fn keep_group(mut w: Workspace) {
+    if w.feedback.selected >= w.a.book.comments.len() { return }
+    let current = w.a.book.comments[w.feedback.selected].clone()
+    if !current.checked || current.resolved || current.outdated { w.a.hint = "Choose a checked comment"; return }
+    for c in mut w.a.book.comments {
+        if current.side == "plan" {
+            if c.key != current.key || c.revision != current.revision { c.checked = false }
+        } else if c.side == "plan" { c.checked = false }
+    }
+    note_saved(mut w)
+}
+
+priv fn open_review_target(mut w: Workspace,plan: bool) {
+    w.feedback.open = false
+    if plan { current_plan(mut w) } else { execute(mut w,"diff","turn") }
+}
+
+priv fn confirm(mut w: Workspace,action: str,text: str) {
+    if w.a.busy || w.a.sending { w.a.hint = "Finish the current turn first"; return }
+    w.previous = w.a.focus
+    w.confirming = action.clone()
+    w.preview_text = text.clone()
+    w.a.request_scroll = 0
+    w.a.request_end = 1
+    w.a.focus = .Confirm
+}
+priv fn note_text(a: session.App,c: session.Comment) -> str {
+    let context = if c.context.is_empty() { "" } else { "   ${c.context}" }
+    "\n\n${location(a,c)}$context${session.note_body(c)}"
+}
+priv fn revision_prompt(w: Workspace,key: str,revision: u64,text: str) -> str {
+    let out = "${session.REVISE}\n\n${plan_label(w.a,key,revision)}:\n$text"
+    for c in w.a.book.comments { if sendable(c,key,revision) { out.push(note_text(w.a,c)) } }
+    let more = extra_text(w,key)
+    if !more.is_empty() { out.push("\n\nAdditional instructions:\n$more") }
+    out
+}
+priv fn preview_feedback(mut w: Workspace,fix: bool) {
+    if w.a.busy { w.a.hint = "Finish the current turn first"; return }
+    if w.load.diff { w.a.hint = "Loading working tree…"; return }
+    if w.diff_turn != w.a.last_turn {
+        // Codex has worked since the tree was read.
+        for c in w.a.book.comments {
+            if c.key == "worktree" && chosen(c) { w.load.diff = true; w.a.hint = "Loading working tree…"; return }
+        }
+    }
+    revalidate(mut w)
+    let scope = feedback_scope(w)
+    if scope.mixed { w.a.hint = "Choose one feedback group"; return }
+    if scope.plans+scope.code == 0 {
+        if unverified(w) == 0 { w.a.hint = "Select at least one current comment"; return }
+        w.a.hint = "${held_label(w)}. Trying again…"
+        w.load.diff = true
+        return
+    }
+    let action = if scope.plans > 0 { "Revise" } else if fix { "Fix" } else { "Discuss" }
+    let prompt = feedback_prompt(w,action)
+    if prompt.is_empty() { w.a.hint = "This version is unavailable"; return }
+    confirm(mut w,action,prompt)
+}
+priv fn feedback_prompt(w: Workspace,action: str) -> str {
+    let scope = feedback_scope(w)
+    if action == "Revise" {
+        let text = plan_source(w.a,scope.key,scope.revision)
+        return if text.is_empty() || scope.mixed { "" } else { revision_prompt(w,scope.key,scope.revision,text) }
+    }
+    let prompt = if action == "Fix" { "Address the following code review feedback." }
+        else { "Discuss this review feedback without changing files." }
+    for c in w.a.book.comments { if going(c) { prompt.push(note_text(w.a,c)) } }
+    let more = extra_text(w,CODE)
+    if !more.is_empty() { prompt.push("\n\nAdditional instructions:\n$more") }
+    prompt
+}
+priv fn send_preview(mut w: Workspace) {
+    if w.a.busy || !w.a.ready || w.a.demo || engine.settling(w.a) {
+        w.a.hint = if engine.settling(w.a) { engine.SETTLING } else { "Requires an idle live connection" }
+        w.a.focus = w.previous
+        return
+    }
+    // A read can finish while the preview is open. Only what it shows is sent.
+    if w.load.diff || feedback_prompt(w,w.confirming) != w.preview_text {
+        w.a.hint = "The comments changed. Preview them again"
+        w.a.focus = w.previous
+        w.confirming = ""
+        w.preview_text = ""
+        return
+    }
+    let is_plan = w.confirming == "Discuss" || w.confirming == "Revise"
+    let text = w.preview_text.clone()
+    let scope = feedback_scope(w)
+    w.sent_extra = if scope.plans > 0 { scope.key.clone() } else { CODE.clone() }
+    for c in mut w.a.book.comments { c.sent = going(c) }
+    send_feedback(mut w,text,is_plan)
+}
+priv fn send_feedback(mut w: Workspace,text: str,is_plan: bool) {
+    mode(mut w,is_plan)
+    w.confirming = ""
+    w.preview_text = ""
+    w.feedback.open = false
+    w.view = View {}
+    w.a.focus = .Chat
+    w.a.sending = true
+    engine.begin_turn(mut w.a,text,if is_plan { .Plan } else { .Code },true)
+}
+// Without comments the page only leads to something to comment on.
+priv fn empty_feedback_key(mut w: Workspace,c: u32) {
+    if c == 'p' && session.latest(w.a,.Plan) < w.a.entries.len() { open_review_target(mut w,true) }
+    else if c == 'd' && session.latest(w.a,.Changes) < w.a.entries.len() { open_review_target(mut w,false) }
+}
+priv fn feedback_key(mut w: Workspace,k: tui.KeyEvent) {
+    if !reader_key(k) { return }
+    let c = k.code
+    if c == terminal.KEY_PAGE_UP { w.feedback.scroll = paint.sub(w.feedback.scroll,4); return }
+    if c == terminal.KEY_PAGE_DOWN { w.feedback.scroll = paint.min(w.feedback.scroll+4,w.feedback.end); return }
+    w.feedback.scroll = 0
+    let index = w.feedback.selected
+    if c == terminal.KEY_ESCAPE || c == 'q' { w.feedback.open = false; return }
+    if w.a.book.comments.is_empty() { empty_feedback_key(mut w,c); return }
+    if c == 's' && feedback_scope(w).mixed { keep_group(mut w); return }
+    if c == terminal.KEY_UP || c == 'k' { w.feedback.selected = paint.sub(index,1) }
+    else if c == terminal.KEY_DOWN || c == 'j' { w.feedback.selected = paint.min(index+1,paint.sub(w.a.book.comments.len(),1)) }
+    else if c == ' ' { annotation(mut w,"check") }
+    else if c == 'e' { annotation(mut w,"change") }
+    else if c == 'r' { annotation(mut w,"resolve") }
+    else if c == 'd' { annotation(mut w,"delete") }
+    else if c == 'i' { annotation(mut w,"extra") }
+    else if c == 'p' || c == 'f' || c == terminal.KEY_ENTER {
+        let fix = c == 'f' || c == terminal.KEY_ENTER && !w.a.planning
+        preview_feedback(mut w,fix)
+    }
+}

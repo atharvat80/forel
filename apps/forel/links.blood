@@ -1,0 +1,84 @@
+namespace forel
+
+// Only rows on screen reach the disk. Answers last long enough to cover
+// scrolling and typing, and short enough to notice a new file.
+priv struct Checked {
+    known: Map<str,bool> = Map.new<str,bool>()
+    until: u64 = 0
+}
+
+priv fn exists(mut c: Checked,link: str,project: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = platform.locate(paint.target(link).path,project)
+    if c.known.get_view(path) is .Some(known) { return known.to_owned() }
+    let answer = platform.is_file(path)
+    c.known.insert(path.clone(),answer)
+    answer
+}
+
+priv fn check_links(mut s: paint.Scene,mut c: Checked,project: str,now: u64) needs { std.sys.Fs, std.sys.Env } {
+    if now >= c.until || c.known.len() > 4096 {
+        c.known.clear()
+        c.until = now+5_000_000_000
+    }
+    for r in mut s.runs { if paint.is_file_link(r.link) && !exists(mut c,r.link,project) {
+        // Nothing to open, so it should not look as if there were.
+        r.link = ""
+        if r.fg == .Accent { r.fg = .Text }
+        if r.decoration == .Underline { r.decoration = .Plain }
+    } }
+    for spot in mut s.spots { if paint.is_file_link(spot.link) && !exists(mut c,spot.link,project) { spot.link = "" } }
+}
+
+// Opens the page Codex asked for. It can come at any time, not only after a key.
+priv fn visit(mut a: session.App) -> bool needs { std.sys.Process } {
+    if a.browse.is_empty() { return false }
+    let url = std.mem.take(mut a.browse)
+    if !paint.web(url) || !platform.open_url(url) { a.hint = "Could not open the link" }
+    true
+}
+
+// Reads a file and shows it in the window. Empty once it is there, and
+// otherwise why it has to go to the editor. The read is bounded and takes far
+// less than a frame, so it needs no helper process.
+priv fn preview(mut w: desk.Workspace,t: paint.Target,path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? { return "Can’t read this file to preview." }
+    if info.len > desk.PREVIEW_LIMIT { return "Too large to preview." }
+    let bytes = std.sys.Fs.read_regular_bounded(path,desk.PREVIEW_LIMIT) ?? { return "Can’t read this file to preview." }
+    let text = desk.file_text(bytes) ?? { return "Not a text file, so no preview." }
+    let label = desk.file_label(path,w.a.project,std.os.env("HOME") ?? "")
+    if desk.show_file(mut w,desk.Linked { link:t.path.clone(),path:path.clone(),label,line:t.line,col:t.col },text) { "" } else { BUSY.clone() }
+}
+// Something else in the window has the keyboard, which needs no explaining.
+const BUSY: str = "busy"
+
+// Follows a link the user chose. Returns the file when an editor needs the
+// terminal for it.
+priv fn follow(mut w: desk.Workspace) -> Option<desk.Effect> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    // `direct` was asked for from a preview. It counts for this link only.
+    let (link,direct) = match w.take_link() { .Some(.Open { link,editor }) => (link,editor), _ => { return .None } }
+    let t = paint.target(link)
+    if !t.url.is_empty() {
+        if !paint.web(t.url) || !platform.open_url(t.url) { w.a.hint = "Could not open the link" }
+        return .None
+    }
+    let path = platform.locate(t.path,w.a.project)
+    if !platform.is_file(path) { w.a.hint = "File not found"; return .None }
+    if desk.image_name(path) && image_issue(path).is_empty() {
+        if !platform.view_image(path) { w.a.hint = "Could not open the image" }
+        return .None
+    }
+    let why = if direct || !desk.previews(w) { BUSY.clone() } else { preview(mut w,t,path) }
+    if why.is_empty() { return .None }
+    // Only a file that was meant to open here says why it did not.
+    let told = why != BUSY
+    let named = desk.editor_command(w)
+    match platform.open_file(path,t.line,t.col,named) {
+        .NeedsTerminal => { if told { w.a.hint = "$why Opened in your editor." }; return .Some(desk.Effect.Edit { path,line:t.line,col:t.col }) }
+        .Failed => {
+            w.a.hint = if told { "$why No editor could be opened either." }
+                else if named.is_empty() { "Could not open the editor" } else { "Could not open the editor. Check Editor command in /settings." }
+        }
+        .Done => { w.a.hint = if told { "$why Opened in your editor." } else { "Opened ${paint.describe(link)}" } }
+    }
+    .None
+}

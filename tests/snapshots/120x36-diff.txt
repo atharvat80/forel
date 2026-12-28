@@ -1,0 +1,36 @@
+
+  ‹ Back  Turn diff                                                  1 / 13   Turn   Tree   g Files ▾   l Layout  Auto
+
+› ▾ src/client.ts  +4  −2
+    @@ -42,3 +42,5 @@
+      42 -   const stream = open(url)                       │   42 +   const stream = open(url, cursor)
+      43     for await (const event of stream) {            │   43     for await (const event of stream) {
+                                                            │   44 +     if (event.id <= cursor) continue
+                                                            │   45 +     cursor = event.id
+      44       publish(event)                               │   46       publish(event)
+    @@ -84,2 +86,2 @@
+      84 -   return reconnect(url)                          │   86 +   return reconnect(url, cursor)
+  ▾ test/reconnect.ts  +2
+    @@ -11,2 +11,4 @@
+                                                            │   11 +   await disconnectAfter(41)
+                                                            │   12 +   expect(ids).toEqual([40, 41, 42])
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ↵ Fold file
+  c Add comment   f Comments    Tab Switch side   y Copy   [ ] Switch file   x Fold files     p Prev hunk  n Next hunk
+  Code   ▷ Replay   OpenAI gpt-5.4 high   10% context   14.7k tokens
+

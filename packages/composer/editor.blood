@@ -1,0 +1,185 @@
+namespace composer
+
+pub struct Lines {
+    rows: Vec<ui.tokens.TextLine> = []
+    line: u64 = 0
+    column: u64 = 0
+    caret: u64 = 0
+    text: str
+}
+pub fn wrap(editor: Editor, width: u64) -> Lines {
+    let out = Lines { text: editor.text(), caret: editor.caret() }
+    let at = 0u64
+    let scan = paint.Scan {}
+    while at <= out.text.len() {
+        let line = paint.wrapped_line(out.text, paint.sub(width, 1), mut at, mut scan)
+        if line.start <= out.caret {
+            out.line = out.rows.len()
+            out.column = paint.width(out.text[line.start..paint.min(line.end, out.caret)])
+        }
+        out.rows.push(line)
+    }
+    out
+}
+
+// Whether the word at the caret is still being typed.
+@derive(Copy,std.Eq)
+pub enum Word { Finished, Unfinished }
+
+pub fn draw(mut s: paint.Scene, mut e: Editor, lines: Lines, x: u64, y: u64, w: u64, h: u64, focused: bool, bg: paint.Ink, target: paint.Action, issues: Vec<session.Typo> = [], placeholder: str = "", word: Word = .Finished) {
+    let hint = lines.text.is_empty() && !placeholder.is_empty()
+    if hint { s.put(x,y,w,placeholder,.Muted,bg) }
+    e.x = x
+    e.y = y
+    e.width = w
+    e.height = h
+    e.drawn_rows = lines.rows.len()
+    e.top = paint.min(e.top,paint.sub(lines.rows.len(),h))
+    // The wheel can look elsewhere until the text or the caret changes.
+    e.looking = e.looking && e.seen_caret == lines.caret && e.seen_rev == e.buffer.rev()
+    if !e.looking { e.top = paint.max(paint.sub(lines.line+1,h),paint.min(e.top,lines.line)) }
+    let first = e.top
+    let (start,end) = e.bounds()
+    s.hit(x,y,w,target,0,h)
+    for i in 0..paint.min(h, paint.sub(lines.rows.len(), first)) {
+        let line = lines.rows[first+i]
+        s.put(x, y+i, w, lines.text[line.start..line.end].clone(), .Bright, bg)
+        draw_typos(mut s,lines,first+i,x,y+i,bg,issues,word)
+        let a = paint.max(start,line.start)
+        let b = paint.min(end,line.end)
+        if a < b {
+            let left = x+paint.width(lines.text[line.start..a])
+            s.put(left,y+i,paint.width(lines.text[a..b]),lines.text[a..b].clone(),.Bright,.Select)
+        }
+        if start <= line.end && line.end < end && first+i+1 < lines.rows.len() && line.end < lines.rows[first+i+1].start {
+            s.put(x+line.cols,y+i,1," ",.Bright,.Select)
+        }
+        if focused && !e.marked() && first+i == lines.line {
+            let ch = under_caret(lines,if hint { placeholder } else { "" })
+            s.put(x + lines.column, y+i, 2, if ch == "\t" { " " } else { ch }, .Base, .Accent)
+        }
+    }
+}
+priv fn draw_typos(mut s: paint.Scene,lines: Lines,row: u64,x: u64,y: u64,bg: paint.Ink,issues: Vec<session.Typo>,word: Word) {
+    let line = lines.rows[row]
+    for j in 0..issues.len() {
+        let issue = issues[j]
+        // Nobody has misspelled a word that they are still typing.
+        if word == .Unfinished && lines.caret >= issue.offset && lines.caret <= issue.offset+issue.word.len() { continue }
+        let a = paint.max(issue.offset,line.start)
+        let b = paint.min(issue.offset+issue.word.len(),line.end)
+        if a >= b || !lines.text.is_char_boundary(a) || !lines.text.is_char_boundary(b) { continue }
+        let left = x+paint.width(lines.text[line.start..a])
+        let size = paint.width(lines.text[a..b])
+        s.put(left,y,size,lines.text[a..b].clone(),if issue.grammar { .Gold } else { .Error },bg,false,.Typo)
+        s.hit(left,y,size,.Spelling,j)
+    }
+}
+priv fn under_caret(lines: Lines,hint: str) -> str {
+    if !hint.is_empty() { return hint[0..std.text.next_grapheme(hint,0)].clone() }
+    if lines.caret >= lines.rows[lines.line].end { return " " }
+    lines.text[lines.caret..std.text.next_grapheme(lines.text, lines.caret)].clone()
+}
+
+// One typed or deleted character, and where it now is or was.
+@derive(Copy)
+priv struct Step { at: u64, size: u64, added: bool, letter: bool, space: bool }
+
+priv fn back_step(mut e: tui.TextInputState,redo: bool,mut log: Vec<tui.InputEdit>) -> Option<Step> {
+    let before = e.text()
+    let _ = e.handle_key(tui.KeyEvent { code:if redo { 'y' } else { 'z' },mods:terminal.MOD_CTRL })
+    let edit = e.take_last_edit() ?? { return .None }
+    log.push(edit)
+    let d = edit.delta
+    let text = if d.inserted_len > 0 { e.text() } else { before }
+    let size = d.inserted_len+d.deleted_len
+    let letter = (d.inserted_len == 0 || d.deleted_len == 0) && std.text.next_grapheme(text,d.at) == d.at+size
+    .Some(Step { at:d.at,size,added:d.inserted_len > 0,letter,space:letter && text[d.at..d.at+size].trim().is_empty() })
+}
+
+// The library records every character. One step here covers a typed word with
+// the space after it, or as much of a run of deleted characters.
+const STEPS: u64 = 40
+priv fn travel(mut e: tui.TextInputState,redo: bool,mut log: Vec<tui.InputEdit>,most: u64 = STEPS) {
+    if most == 0 { return }
+    let last = back_step(mut e,redo,mut log) ?? { return }
+    for _ in 1..paint.min(STEPS,most) {
+        if !last.letter { return }
+        let caret = e.caret()
+        let next = back_step(mut e,redo,mut log) ?? { return }
+        let touching = next.added == last.added && (next.at == last.at || next.at+next.size == last.at || last.at+last.size == next.at)
+        // Going back through typed text meets the space before a word. Every
+        // other direction meets the first letter after a space.
+        let back = next.at < last.at
+        let word = if back { !last.space && next.space } else { last.space && !next.space }
+        if next.letter && touching && !word { last = next; continue }
+        let _ = back_step(mut e,!redo,mut log)
+        while e.caret() != caret {
+            let at = e.caret()
+            let _ = e.handle_key(tui.KeyEvent { code:if at < caret { terminal.KEY_RIGHT } else { terminal.KEY_LEFT } })
+            if e.caret() == at { break }
+        }
+        return
+    }
+}
+
+// The usual keys that delete a word or a line, in terms the library knows.
+priv fn erasing(k: tui.KeyEvent) -> bool {
+    k.code == terminal.KEY_BACKSPACE || k.code == terminal.KEY_DELETE || k.code == 'd' && (k.mods == terminal.MOD_CTRL || k.mods == terminal.MOD_ALT)
+}
+priv fn erase(mut e: tui.TextInputState,k: tui.KeyEvent) {
+    let word = (k.mods & (terminal.MOD_ALT | terminal.MOD_CTRL)) != 0
+    let line = (k.mods & terminal.MOD_SUPER) != 0
+    let ev = k
+    if k.code == terminal.KEY_BACKSPACE {
+        if line || word { ev.code = if line { 'u' } else { 'w' }; ev.mods = terminal.MOD_CTRL } else { ev.mods = 0 }
+    } else if k.code == 'd' && k.mods == terminal.MOD_CTRL { ev.code = terminal.KEY_DELETE; ev.mods = 0 }
+    else if line { ev.code = 'k'; ev.mods = terminal.MOD_CTRL }
+    else if word {
+        let from = e.caret()
+        let _ = e.handle_key(tui.KeyEvent { code:terminal.KEY_RIGHT,mods:terminal.MOD_CTRL })
+        let to = e.caret()
+        if to > from { let _ = e.replace_range(from,to,"") }
+        return
+    } else { ev.mods = 0 }
+    let _ = e.handle_key(ev)
+}
+
+priv fn replaying(k: tui.KeyEvent) -> bool {
+    (k.mods & (terminal.MOD_CTRL | terminal.MOD_SUPER)) != 0 && (k.mods & terminal.MOD_ALT) == 0 && (k.code == 'z' || k.code == 'Z' || k.code == 'y')
+}
+priv fn forward(k: tui.KeyEvent) -> bool { k.code != 'z' || (k.mods & terminal.MOD_SHIFT) != 0 }
+
+pub fn key(mut e: tui.TextInputState, k: tui.KeyEvent) {
+    if k.kind == terminal.KEY_RELEASE { return }
+    if erasing(k) { erase(mut e,k); return }
+    if replaying(k) { let log: Vec<tui.InputEdit> = []; travel(mut e,forward(k),mut log); return }
+    let ev = k
+    if (ev.mods & terminal.MOD_SUPER) != 0 {
+        if k.code == terminal.KEY_LEFT || k.code == terminal.KEY_RIGHT {
+            ev.code = if k.code == terminal.KEY_LEFT { terminal.KEY_HOME } else { terminal.KEY_END }
+            ev.mods = 0
+        } else {
+            ev.mods = (ev.mods & ~terminal.MOD_SUPER) | terminal.MOD_CTRL
+        }
+    }
+    let _ = e.handle_key(ev)
+}
+
+pub fn reorder(mut e: Editor, up: bool) {
+    let text = e.text()
+    let start = e.caret()
+    while start > 0 && text.byte(start-1) != '\n' { start -= 1 }
+    let end = std.bytes.find_byte(text, start, text.len(), '\n')
+    if up && start > 0 {
+        let prev = start - 1
+        while prev > 0 && text.byte(prev-1) != '\n' { prev -= 1 }
+        let replacement = "${text[start..end]}\n${text[prev..start-1]}"
+        let _ = e.replace_range(prev, end, replacement)
+        place(mut e, prev)
+    } else if !up && end < text.len() {
+        let next = std.bytes.find_byte(text, end+1, text.len(), '\n')
+        let replacement = "${text[end+1..next]}\n${text[start..end]}"
+        let _ = e.replace_range(start, next, replacement)
+    }
+}

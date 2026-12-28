@@ -1,0 +1,133 @@
+namespace forel
+
+// Only one outstanding line on the private worker pipe. The UI checks the
+// generation after polling so old ranges never land in a newer document.
+priv struct Query {
+    owner: u64 = 0
+    generation: u64 = 0
+    started: u64 = 0
+    sent: u64 = 0
+    op: str = ""
+    payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    reply: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+// The words that people saved, for the project they were read for.
+priv struct Kept { ready: bool = false, project: str = "", words: Vec<str> = [] }
+
+priv fn deliver(mut w: desk.Workspace,mut job: Query,mut kept: Kept,result: session.Spelling) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let op = job.op.clone()
+    let generation = job.generation
+    job = Query { owner:job.owner }
+    if op == "suggest" { desk.receive_guesses(mut w,generation,result) }
+    else if op == "languages" { desk.receive_languages(mut w,result) }
+    else if op == "learn" {
+        let word = std.mem.take(mut w.spell.keep)
+        // Without a system dictionary, keep the word ourselves.
+        if result.source == "Unavailable" { save_word(mut w,mut kept,word,"") }
+        else if w.a.hint.is_empty() { w.a.hint = "Added $word to your dictionary" }
+    } else { desk.receive_spelling(mut w,generation,result) }
+}
+priv fn save_word(mut w: desk.Workspace,mut kept: Kept,word: str,project: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    kept.ready = false
+    if !platform.save_word(std.text.lower(word),project) { w.a.hint = "Could not save $word. Ignored for this session." }
+    else if w.a.hint.is_empty() { w.a.hint = if project.is_empty() { "Added $word to your dictionary" } else { "Ignoring $word in this project" } }
+}
+priv fn spawn_worker(name: str) -> Option<std.sys.IoChild> needs { std.sys.Process, std.os.Libc } {
+    let cmd = std.sys.command(std.os.self_path() ?? "")
+    cmd.args = [name.clone()]
+    let started = try std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture,
+        stderr: .Null, own_group: true, reset_sigpipe: true })
+    match started { .Ok(c) => .Some(move c), .Err(_) => .None }
+}
+// What to ask for next. A dialog that waits for suggestions goes first. Nothing
+// here counts as done before its answer is in, because a change of conversation
+// drops the question and the way back has to ask it again.
+priv fn next_request(mut w: desk.Workspace,mut kept: Kept,now: u64) -> Option<session.SpellRequest> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !w.spell.keep.is_empty() {
+        if !w.spell.keep_here { return .Some(session.SpellRequest { op:"learn",text:w.spell.keep.clone() }) }
+        let word = std.mem.take(mut w.spell.keep)
+        save_word(mut w,mut kept,word,w.a.project)
+    }
+    if w.spell.wanted && w.spell.selected < w.spell.issues.len() {
+        let issue = w.spell.issues[w.spell.selected]
+        return .Some(session.SpellRequest { op:"suggest",text:w.spell.snapshot.clone(),language:desk.writing_language(w),offset:issue.offset,length:issue.word.len() })
+    }
+    if w.spell.list_languages { return .Some(session.SpellRequest { op:"languages" }) }
+    if w.spell.due == 0 || now < w.spell.due { return .None }
+    let prose = composer.prose(w.spell.snapshot)
+    // Nothing is left to mark, and nothing to ask.
+    if prose.trim().is_empty() { desk.receive_spelling(mut w,w.spell.generation,session.Spelling { source:"" }); return .None }
+    .Some(session.SpellRequest { op:"check",text:move prose,language:desk.writing_language(w) })
+}
+priv fn take_request(mut w: desk.Workspace,mut job: Query,mut kept: Kept,now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if w.spell.saved != kept.words { w.spell.saved = kept.words.clone() }
+    let request = next_request(mut w,mut kept,now) ?? { return false }
+    job.started = now
+    job.op = request.op.clone()
+    job.generation = w.spell.generation
+    job.payload.push_str(std.json.encode(request))
+    job.payload.push_byte('\n')
+    true
+}
+priv fn spelling(mut w: desk.Workspace,mut worker: Option<std.sys.IoChild>,mut job: Query,mut kept: Kept,now: u64) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let settled = desk.settle_spelling(mut w,now)
+    if !kept.ready || kept.project != w.a.project {
+        kept = Kept { ready:true,project:w.a.project.clone(),words:platform.saved_words(w.a.project) }
+    }
+    if job.started == 0 && !take_request(mut w,mut job,mut kept,now) { return settled }
+    let current = take_child(move worker)
+    let held: Option<std.sys.IoChild> = match current { .Some(c) => .Some(move c), .None => spawn_worker("--spell-worker") }
+    match held {
+        .None => { worker = .None; deliver(mut w,mut job,mut kept,session.Spelling { source: "Unavailable" }); true }
+        .Some(c) => {
+            let failed = now >= job.started+5_000_000_000
+            if job.sent < job.payload.len() {
+                let bytes = job.payload.view_of()
+                let n: u64 = try { c.write_some(bytes[job.sent..bytes.len])? } catch {
+                    e => { if !(e.kind is std.sys.IoKind.WouldBlock) { failed = true }; 0u64 }
+                }
+                job.sent += n
+            }
+            let n: u64 = try { c.read_stdout_within(mut job.reply,0)? } catch {
+                e => { if !(e.kind is std.sys.IoKind.TimedOut) { failed = true }; 1u64 }
+            }
+            if failed || n == 0 || job.reply.len() > 524288 {
+                std.sys.IoChild.abort(move c)
+                worker = .None
+                deliver(mut w,mut job,mut kept,session.Spelling { source: "Unavailable" })
+                return true
+            }
+            worker = .Some(move c)
+            let end = std.bytes.find_byte(job.reply.view_of(),0,job.reply.len(),'\n')
+            if end == job.reply.len() { return settled }
+            let raw = job.reply.to_str_range(0,end) ?? ""
+            let result = std.json.decode<session.Spelling>(raw) ?? session.Spelling { source: "Unavailable" }
+            deliver(mut w,mut job,mut kept,result)
+            true
+        }
+    }
+}
+
+// Newer developer terms, in a process of its own. It starts after a check, so
+// it never competes with the first one or with opening the window.
+@derive(Copy)
+priv struct WordUpdate { due: u64 = 0, changed: bool = false }
+// The worker says something only when a list is new.
+priv fn update_words(w: desk.Workspace,mut updater: Job,mut update: WordUpdate,now: u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if !updater.running() {
+        if update_is_due(w,mut update) { let _ = updater.start(worker(["--words-worker"]),.None,Room {},0,now) }
+        return
+    }
+    let said = updater.tick(now).text() ?? { return }
+    if !said.is_empty() { update.changed = true }
+}
+priv fn update_is_due(w: desk.Workspace,mut update: WordUpdate) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let now = w.a.now_ms/1000
+    if w.a.demo || now == 0 || now < update.due || w.spell.source.is_empty() || w.prefs.value(.WordUpdates) != "Automatic" { return false }
+    let due = platform.words_due(now)
+    // Look again in an hour, also when the worker can't start or save.
+    update.due = if due > now { due } else { now+3600 }
+    due != 0 && due <= now
+}

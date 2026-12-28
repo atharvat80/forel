@@ -1,0 +1,233 @@
+namespace platform
+
+// The macOS helper stays open between checks, because starting AppKit takes
+// longer than a check. It ends when this process does.
+@derive(Copy)
+priv struct Native {
+    failures: u64 = 0
+    asked: u64 = 0
+}
+priv fn start_native() -> Option<std.sys.IoChild> needs { std.os.Libc, std.sys.Process } {
+    let executable = std.os.self_path() ?? ""
+    let slash = executable.rfind("/") ?? 0
+    if slash == 0 { return .None }
+    let started = try std.sys.spawn_io(std.sys.command("${executable[0..slash]}/forel-spell"),std.sys.SpawnOptions {
+        stdin: .Pipe,stdout: .Capture,stderr: .Null,own_group: true,reset_sigpipe: true })
+    match started { .Ok(child) => .Some(move child), .Err(_) => .None }
+}
+priv fn held(move child: Option<std.sys.IoChild>) -> Option<std.sys.IoChild> { child }
+
+@derive(Copy, std.Eq)
+priv enum Heard { Answer, Gone, Silent }
+priv fn exchange(mut child: std.sys.IoChild,line: str,mut reply: str) -> Heard {
+    if (try child.write_all(line)) is .Err(_) { return .Gone }
+    let input = std.bytes.Bytes.new()
+    // A silent helper gets two seconds in all, in steps, so a slow start and a
+    // long answer both fit.
+    let waited = 0u64
+    while waited < 40 {
+        let n: u64 = try { child.read_stdout_within(mut input,50_000_000)? } catch {
+            e => { if !(e.kind is std.sys.IoKind.TimedOut) { return .Gone }; waited += 1; continue }
+        }
+        if n == 0 { return .Gone }
+        let end = std.bytes.find_byte(input.view_of(),0,input.len(),'\n')
+        if end < input.len() { reply = input.to_str_range(0,end) ?? { return .Gone }; return .Answer }
+        if input.len() > 1_048_576 { return .Gone }
+    }
+    .Silent
+}
+// Returns the helper only when it can take another request.
+priv fn attempt(move old: Option<std.sys.IoChild>,line: str,mut reply: str,mut heard: Heard) -> Option<std.sys.IoChild> needs { std.os.Libc, std.sys.Process } {
+    let ready: Option<std.sys.IoChild> = match old { .Some(c) => .Some(move c), .None => start_native() }
+    match ready {
+        .None => { heard = .Silent; .None }
+        .Some(c) => {
+            heard = exchange(mut c,line,mut reply)
+            // A helper that lost the system service needs a fresh start too.
+            if heard == .Answer && !reply.contains("\"source\":\"Unavailable\"") { return .Some(move c) }
+            std.sys.IoChild.abort(move c)
+            .None
+        }
+    }
+}
+// One failure says nothing about the next check. A helper that is missing or
+// broken for good is tried less and less, so it can't slow every check down.
+priv fn ask_native(mut helper: Option<std.sys.IoChild>,mut n: Native,request: session.SpellRequest) -> Option<session.Spelling> needs { std.os.Libc, std.sys.Process } {
+    if !std.os.macos() { return .None }
+    n.asked += 1
+    if n.failures >= 3 && n.asked%10 != 0 { return .None }
+    let line = "${std.json.encode(request)}\n"
+    // A helper that has just ended gets replaced at once.
+    for _ in 0..2 {
+        let reply = ""
+        let heard = Heard.Gone
+        helper = attempt(held(move helper),line,mut reply,mut heard)
+        if heard == .Gone { continue }
+        if heard == .Answer {
+            let result = try std.json.decode<session.Spelling>(reply)
+            if result is .Ok(value) && value.source != "Unavailable" { n.failures = 0; return .Some(value.clone()) }
+        }
+        break
+    }
+    n.failures += 1
+    .None
+}
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+// The worker owns this index for its lifetime. Candidate generation is bounded
+// by word length, rather than a full scan of the dictionary per keystroke.
+priv struct Dictionary {
+    words: Set<str> = Set.new<str>()
+    common: Set<str> = Set.new<str>()
+    // Developer terms, right in every mode.
+    terms: Set<str> = Set.new<str>()
+    loaded: bool = false
+}
+priv fn add_words(mut words: Set<str>,text: str) {
+    let i = 0u64
+    while i < text.len() {
+        let end = std.bytes.find_byte(text,i,text.len(),'\n')
+        if end > i && end-i <= 32 { let _ = words.insert(std.text.lower(text[i..end])) }
+        i = end+1
+    }
+}
+priv fn known(d: Dictionary,word: str) -> bool {
+    if d.words.contains(word) || d.common.contains(word) || is_term(d.terms,word) { return true }
+    let n = word.len()
+    if n <= 3 { return false }
+    for ending in ["s","es","ed","ing","ly"] {
+        if word.ends_with(ending) && n > ending.len()+2 {
+            let stem = word[0..n-ending.len()].clone()
+            if d.words.contains(stem) { return true }
+            if (ending == "ed" || ending == "ing") && d.words.contains("${stem}e") { return true }
+        }
+    }
+    if word.ends_with("ies") && d.words.contains("${word[0..n-3]}y") { return true }
+    false
+}
+priv fn candidate(d: Dictionary,mut best: Vec<str>,mut rest: Vec<str>,word: str) {
+    if d.common.contains(word) {
+        if !best.contains(word) { best.push(word.clone()) }
+    } else if rest.len() < 6 && d.words.contains(word) && !rest.contains(word) { rest.push(word.clone()) }
+}
+priv fn suggestions(d: Dictionary,word: str) -> Vec<str> {
+    let best: Vec<str> = []
+    let rest: Vec<str> = []
+    let n = word.len()
+    for i in 1..n {
+        candidate(d,mut best,mut rest,"${word[0..i-1]}${word[i..i+1]}${word[i-1..i]}${word[i+1..]}")
+    }
+    let alphabet = "etaoinshrdlucmfwypvbgkjqxz"
+    for i in 0..n+1 {
+        let prefix = word[0..i].clone()
+        if i < n { candidate(d,mut best,mut rest,"$prefix${word[i+1..]}") }
+        for j in 0..alphabet.len() {
+            let ch = alphabet[j..j+1].clone()
+            candidate(d,mut best,mut rest,"$prefix$ch${word[i..]}")
+            if i < n { candidate(d,mut best,mut rest,"$prefix$ch${word[i+1..]}") }
+        }
+    }
+    for item in rest { if best.len() < 6 { best.push(item.clone()) } }
+    if best.len() > 6 { best.truncate(6) }
+    best
+}
+
+priv fn apostrophe(text: str,i: u64) -> u64 {
+    let size = if text.byte(i) == 39 { 1u64 } else if text[i..].starts_with("’") { 3 } else { return 0 }
+    if i+size < text.len() && letter(text.byte(i+size)) { size } else { 0 }
+}
+
+priv fn word_stop(text: str,start: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        if letter(text.byte(i)) { i += 1; continue }
+        let size = if text.is_char_boundary(i) { apostrophe(text,i) } else { 0u64 }
+        if size == 0 { break }
+        i += size
+    }
+    i
+}
+// Without the system's checker: a plain word list, which has no contractions.
+priv fn scan(d: Dictionary,text: str,mut result: session.Spelling) {
+    let i = 0u64
+    while i < text.len() && result.issues.len() < 64 {
+        if !letter(text.byte(i)) { i += 1; continue }
+        let start = i
+        i = word_stop(text,start)
+        if i-start < 3 || i-start > 26 { continue }
+        if (start > 0 && text.byte(start-1) >= 128) || (i < text.len() && text.byte(i) >= 128) { continue }
+        let word = std.text.lower(text[start..i]).replace("’","'")
+        if word.contains("'") || known(d,word) { continue }
+        result.issues.push(session.Typo { word: text[start..i].clone(), offset: start, guesses: suggestions(d,word), ready:true })
+    }
+}
+// Drop developer terms, and advice about a phrase that has a misspelled word.
+// It comes back once the word is right.
+priv fn sift(d: Dictionary,native: session.Spelling) -> session.Spelling {
+    let kept: Vec<session.Typo> = []
+    for issue in native.issues { if !issue.grammar && !is_term(d.terms,issue.word) { kept.push(issue.clone()) } }
+    let result = session.Spelling { source:native.source.clone() }
+    let k = 0u64
+    let last = 0u64
+    for issue in native.issues {
+        let clear = true
+        if issue.grammar {
+            for word in kept { if word.offset < issue.offset+issue.word.len() && issue.offset < word.offset+word.word.len() { clear = false; break } }
+        } else {
+            if k >= kept.len() || kept[k].offset != issue.offset { continue }
+            k += 1
+        }
+        if !clear || issue.offset < last || result.issues.len() >= 64 { continue }
+        last = issue.offset+issue.word.len()
+        result.issues.push(issue.clone())
+    }
+    result
+}
+
+priv fn load_terms(mut d: Dictionary) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if d.terms.len() == 0 { d.terms = developer_words() }
+}
+priv fn check(mut d: Dictionary,mut helper: Option<std.sys.IoChild>,mut n: Native,request: session.SpellRequest) -> session.Spelling
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } {
+    load_terms(mut d)
+    let native = ask_native(mut helper,mut n,request)
+    if native is .Some(value) {
+        return sift(d,value)
+    }
+    // The word list is English. Don't mark every word of another language.
+    if !request.language.is_empty() && !request.language.starts_with("en") { return session.Spelling { source:"Unavailable" } }
+    if !d.loaded {
+        d.loaded = true
+        add_words(mut d.words,read("/usr/share/dict/words"))
+        if d.words.len() == 0 { add_words(mut d.words,read("/usr/share/dict/american-english")) }
+        add_words(mut d.common,read("/usr/share/dict/connectives"))
+    }
+    if d.words.len() == 0 { return session.Spelling { source:"Unavailable" } }
+    let result = session.Spelling { source:"Dictionary" }
+    scan(d,request.text,mut result)
+    result
+}
+
+pub fn spell_worker() -> u8 needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let d = Dictionary {}
+    let helper: Option<std.sys.IoChild> = .None
+    let native = Native {}
+    let input = std.bytes.Bytes.new()
+    let open = true
+    while open && (std.sys.Stdio.read_in(mut input) ?? 0) > 0 {
+        // One read can bring several requests, or part of one.
+        while open {
+            let stop = std.bytes.find_byte(input.view_of(),0,input.len(),'\n')
+            if stop == input.len() { open = input.len() <= 400000; break }
+            let line = input.to_str_range(0,stop) ?? ""
+            input.consume(stop+1)
+            let request = std.json.decode<session.SpellRequest>(line) ?? { open = false; break }
+            let result = if request.op == "check" { check(mut d,mut helper,mut native,request) }
+                else { ask_native(mut helper,mut native,request) ?? session.Spelling { source:"Unavailable" } }
+            std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? { open = false; break }
+        }
+    }
+    match helper { .Some(c) => std.sys.IoChild.abort(move c), .None => () }
+    0
+}

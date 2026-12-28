@@ -1,0 +1,88 @@
+namespace engine
+
+// Another client can archive or delete the conversation that is open here.
+// Codex then lets go of it. What is on screen stays to read, and everything
+// that was typed stays where it was, but nothing more can be sent there.
+pub const ARCHIVED: str = "archived"
+pub const DELETED: str = "deleted"
+// It came back, but Codex could not open it again.
+pub const UNOPENED: str = "unopened"
+
+pub fn away_reason(a: session.App) -> str {
+    match a.away {
+        "archived" => "Archived in another window    ↵ Go on"
+        "deleted" => "Deleted in another window    ↵ Go on"
+        "unopened" => "Codex did not open this again    ↵ Go on"
+        _ => ""
+    }
+}
+
+// Archiving or deleting it here is announced too, after the reply.
+priv fn leaving(a: session.App) -> bool {
+    if !a.doomed.id.is_empty() || !a.gate.method.is_empty() { return true }
+    for call in a.rpc {
+        if call.method == "thread/archive" || call.method == "thread/start" || call.method == "thread/delete" { return true }
+    }
+    false
+}
+
+// These arrive at any time, also while the conversation is being read again.
+priv fn away_event(mut a: session.App,method: str,thread: str) {
+    a.info.recent_loaded = false
+    if thread != a.thread_id || thread.is_empty() || a.offline || a.ephemeral || a.away == DELETED || leaving(a) { return }
+    if method == "thread/unarchived" {
+        if !a.away.is_empty() { open_again(mut a) }
+        return
+    }
+    let gone = method == "thread/deleted"
+    if !gone && a.away == ARCHIVED { return }
+    if a.away.is_empty() {
+        if a.recap.running { cancel_recap(mut a) }
+        session.halt(mut a)
+        // Their replies must not add again what was just kept.
+        let i = a.rpc.len()
+        while i > 0 {
+            i -= 1
+            let call = a.rpc[i]
+            if call.context.starts_with("agent/") || call.method.starts_with("thread/goal/") || call.method == "turn/steer" || call.method == "thread/shellCommand" { let _ = a.rpc.remove(i) ?? { break } }
+        }
+        session.pause_queue(mut a,if gone { "Conversation deleted" } else { "Conversation archived" })
+    }
+    a.away = if gone { DELETED } else { ARCHIVED }
+    a.hint = ""
+    session.notice(mut a,if gone { "This conversation was deleted in another window. You can still read it here until you leave it." }
+        else { "This conversation was archived in another window." })
+}
+
+pub fn unarchive(mut a: session.App) {
+    if a.away != ARCHIVED || a.offline { return }
+    for call in a.rpc { if call.method == "thread/unarchive" { return } }
+    a.hint = "Unarchiving…"
+    ask(mut a,"thread/unarchive","{\"threadId\":${std.json.encode(a.thread_id)}}","unarchive")
+}
+pub fn open_again(mut a: session.App) {
+    if a.away != ARCHIVED && a.away != UNOPENED || a.offline { return }
+    a.away = ""
+    reload(mut a,"unarchived")
+}
+// The announcement can come first, and then it is being opened already.
+priv fn unarchived(mut a: session.App,err: std.json.Value) {
+    if a.away != ARCHIVED { return }
+    if err.is_null() { open_again(mut a); return }
+    let why = field(err,"message")
+    a.hint = ""
+    session.notice(mut a,if why.is_empty() { "Codex did not unarchive this conversation." } else { "Could not unarchive. $why" })
+}
+
+// Reading the conversation again failed. True if it can still be recovered.
+priv fn kept_away(mut a: session.App,why: str,problem: str) -> bool {
+    let archived = problem.contains("${a.thread_id} is archived")
+    if !archived && why != "unarchived" { return false }
+    a.ready = false
+    a.away = if archived { ARCHIVED } else { UNOPENED }
+    a.hint = ""
+    session.notice(mut a,if archived { "This conversation is archived." }
+        else if problem.is_empty() { "Codex did not open this conversation again." }
+        else { "Could not open this conversation again. $problem" })
+    true
+}

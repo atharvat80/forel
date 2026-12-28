@@ -1,0 +1,434 @@
+namespace engine
+
+// Projections of the Codex 0.180 app-server schema. Only the fields this
+// frontend displays are decoded. Request IDs keep their original JSON type.
+@derive(std.Json)
+struct Problem { message: str }
+@derive(std.Json)
+struct ErrorReply { error: Problem }
+@derive(std.Json)
+struct Identity { id: str }
+@derive(std.Json)
+struct StartedTurn { turn: Identity }
+@derive(std.Json)
+struct TurnReply { result: StartedTurn }
+@derive(std.Json)
+struct Turn {
+    id: str
+    status: str
+    startedAt: Option<u64>
+    error: Option<Problem>
+}
+@derive(std.Json)
+struct Change { path: str, diff: str, kind: Option<std.json.Value> }
+@derive(std.Json)
+struct AsyncQuestion { title: str, options: Option<Vec<str>> }
+@derive(std.Json)
+struct Item {
+    clientId: Option<str>
+    delivery: Option<str>
+    phase: Option<str>
+    questions: Option<Vec<AsyncQuestion>>
+    id: str
+    r#type: str
+    startedAtMs: Option<u64>
+    completedAtMs: Option<u64>
+    text: Option<str>
+    command: Option<str>
+    commandActions: Option<std.json.Value>
+    aggregatedOutput: Option<str>
+    status: Option<str>
+    server: Option<str>
+    tool: Option<str>
+    result: Option<std.json.Value>
+    contentItems: Option<std.json.Value>
+    content: Option<std.json.Value>
+    error: Option<Problem>
+    prompt: Option<str>
+    senderThreadId: Option<str>
+    receiverThreadIds: Option<Vec<str>>
+    agentsStates: Option<std.json.Value>
+    agentThreadId: Option<str>
+    agentPath: Option<str>
+    model: Option<str>
+    kind: Option<str>
+    changes: Option<Vec<Change>>
+    review: Option<str>
+    query: Option<str>
+    summary: Option<std.json.Value>
+    source: Option<str>
+    path: Option<str>
+    savedPath: Option<str>
+    revisedPrompt: Option<str>
+}
+@derive(std.Json)
+struct Params {
+    threadId: str
+    turnId: Option<str>
+    itemId: Option<str>
+    item: Option<Item>
+    startedAtMs: Option<u64>
+    completedAtMs: Option<u64>
+    turn: Option<Turn>
+    delta: Option<str>
+    plan: Option<Vec<session.ProgressStep>>
+    diff: Option<str>
+    changes: Option<Vec<Change>>
+    error: Option<Problem>
+    willRetry: Option<bool>
+    questions: Option<Vec<session.Question>>
+    isBlocking: Option<bool>
+    tokenUsage: Option<std.json.Value>
+}
+@derive(std.Json)
+struct Event { params: Params }
+@derive(std.Json, Copy)
+struct ResolvedNumber { requestId: i64 }
+@derive(std.Json)
+struct ResolvedText { requestId: str }
+@derive(std.Json, Copy)
+struct NumericResolution { params: ResolvedNumber }
+@derive(std.Json)
+struct TextResolution { params: ResolvedText }
+
+priv fn resolution_id(line: str) -> str {
+    let n = try std.json.decode<NumericResolution>(line)
+    if n is .Ok(v) { return std.json.encode(v.params.requestId) }
+    let t = try std.json.decode<TextResolution>(line)
+    if t is .Ok(v) { return std.json.encode(v.params.requestId) }
+    ""
+}
+
+priv fn send_rpc(mut a: session.App, id: str, method: str, params: str) {
+    let name = std.json.encode(method)
+    a.outbox.push("{\"id\":$id,\"method\":$name,\"params\":$params}")
+}
+
+pub fn initialize(mut a: session.App) {
+    send_rpc(mut a, "1", "initialize",
+        "{\"clientInfo\":{\"name\":\"forel\",\"title\":\"Forel\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":true}}")
+}
+
+priv fn next_id(mut a: session.App) -> str {
+    a.sequence += 1
+    if a.client > 0 { return std.json.encode("main-${a.client}-${a.sequence}") }
+    if a.side.serial > 0 { return std.json.encode("side-${a.side.serial}-${a.sequence}") }
+    std.json.encode(a.sequence)
+}
+
+pub fn begin_turn(mut a: session.App, prompt: str, kind: session.TurnKind, isolated: bool = false, editable: str = "", source: str = "") {
+    if a.demo {
+        session.notice(mut a, "Offline replay. Launch without --demo to run a turn.")
+        return
+    }
+    if a.recap.running { cancel_recap(mut a) }
+    let id = next_id(mut a)
+    a.reviewing = kind == .Review
+    let submission = session.Queued { text:prompt.clone(),kind,editable:editable.clone() }
+    if kind == .Review {
+        let params = review_params(mut a,mut submission)
+        send_rpc(mut a, id, "review/start", params)
+    } else {
+        if !isolated {
+            std.mem.swap(mut submission.images,mut a.attachments)
+            std.mem.swap(mut submission.skills,mut a.mentioned)
+        }
+        let params = turn_params(a,submission)
+        send_rpc(mut a, id, "turn/start", params)
+        a.carried = session.unsent(a)
+        a.unsent = session.Unsent {}
+    }
+    a.info.completed = false
+    a.info.failed = false
+    a.info.interrupted = false
+    a.kind = kind
+    a.turn_start = a.entries.len()
+    a.entries.push(session.Entry { role: .User, text: if a.pending_plan.is_empty() { prompt.clone() } else { "Implement this plan" }, own: if source.is_empty() { let no: Option<str> = .None; no } else { .Some(source.clone()) }, started: a.now_ms, images: submission.images.clone(), skills: submission.skills.clone() })
+    a.start_id = move id
+    if !source.is_empty() { submission.text = source.clone() }
+    a.retry = move submission
+    a.busy = true
+    a.following = true
+    a.version += 1
+    a.focus = .Chat
+}
+priv fn review_params(mut a: session.App,mut submission: session.Queued) -> str {
+    if submission.editable.is_empty() {
+        submission.editable = if a.review_instructions.is_empty() { "/review" } else { "/review ${a.review_instructions}" }
+    }
+    let target = std.mem.take(mut a.review_target)
+    if target.is_empty() {
+        target = if a.review_instructions.is_empty() { "{\"type\":\"uncommittedChanges\"}" }
+            else { "{\"type\":\"custom\",\"instructions\":${std.json.encode(a.review_instructions)}}" }
+    }
+    "{\"threadId\":${std.json.encode(a.thread_id)},\"target\":$target}"
+}
+priv fn turn_params(a: session.App,submission: session.Queued) -> str {
+    let model = std.json.encode(a.model)
+    let mode = if submission.kind == .Plan { "plan" } else { "default" }
+    let params = "{\"threadId\":${std.json.encode(a.thread_id)},"
+    params.push(input_json(submission))
+    if !a.summary.is_empty() { params.push(",\"summary\":${std.json.encode(a.summary)}") }
+    if !a.permission.is_empty() { params.push(",\"permissions\":${std.json.encode(a.permission)}") }
+    if !a.policy.is_empty() { params.push(",\"approvalPolicy\":${std.json.encode(a.policy)}") }
+    let tier = wanted_tier(a)
+    if !tier.is_empty() { params.push(",\"serviceTier\":${std.json.encode(tier)}") }
+    let effort = if a.effort.is_empty() { "null" } else { std.json.encode(a.effort) }
+    params.push(",\"model\":$model,\"collaborationMode\":{\"mode\":\"$mode\",\"settings\":{\"model\":$model,\"reasoning_effort\":$effort,\"developer_instructions\":null}}}")
+    params
+}
+
+pub fn send_interrupt(mut a: session.App) {
+    if !a.busy || !a.interrupt.id.is_empty() { return }
+    if a.demo {
+        session.finish_turn(mut a)
+        session.notice(mut a, "Interrupted.")
+        return
+    }
+    if !a.resend { session.pause_queue(mut a,"Interrupted") }
+    a.stopping = true
+    let target = if a.reviewing && !a.delegate_id.is_empty() { a.delegate_id.clone() } else { a.turn_id.clone() }
+    if target.is_empty() { return }
+    a.interrupt.target = target.clone()
+    a.interrupt.retry = false
+    pause_goal(mut a)
+    let id = next_id(mut a)
+    let thread = std.json.encode(a.thread_id)
+    let turn = std.json.encode(target)
+    send_rpc(mut a, id, "turn/interrupt", "{\"threadId\":$thread,\"turnId\":$turn}")
+    a.interrupt.id = move id
+}
+
+// Inline review runs a delegate. The listener accepts its ID for interrupts,
+// while the review result and terminal event belong to the parent.
+priv fn current_turn(a: session.App, id: str) -> bool {
+    a.turn_id.is_empty() || id == a.turn_id || (a.reviewing && id == a.delegate_id)
+}
+priv fn on_turn_id(mut a: session.App, id: str) {
+    if !a.answer_start.is_empty() { finish_answer_start(mut a,true) }
+    choices_sent(mut a)
+    a.turn_id = id.clone()
+    a.last_turn = id.clone()
+    if a.turn_start < a.entries.len() && a.entries[a.turn_start].role == .User && a.entries[a.turn_start].turn.is_empty() {
+        a.entries[a.turn_start].turn = id.clone()
+    }
+    if a.stopping { send_interrupt(mut a) }
+    else if !a.reviewers.wanted.is_empty() { let value = a.reviewers.wanted.clone(); switch_task(mut a,value) }
+}
+
+priv fn on_response(mut a: session.App, target: Destination, line: str) -> bool {
+    let id = target.id
+    if id == a.side.id { a.version += 1; side_response(mut a,line); return true }
+    if id == a.inventory.id { a.version += 1; inventory_reply(mut a,line); return true }
+    for n in 0..a.rpc.len() {
+        if a.rpc[n].id != id { continue }
+        let call = a.rpc.remove(n) ?? { return false }
+        return route_response(mut a,call,target.result,target.error)
+    }
+    if id != "1" && id != "2" && id != a.interrupt.id && id != a.start_id { return false }
+    a.version += 1
+    let error = try std.json.decode<ErrorReply>(line)
+    if error is .Ok(v) { on_refusal(mut a,id,v.error.message,target.error); return true }
+    if id == "1" { on_initialized(mut a,target.result) }
+    else if id == "2" { load_thread(mut a,target.result) } else if id == a.start_id && a.busy {
+        let reply = try std.json.decode<TurnReply>(line)
+        if reply is .Ok(v) {
+            session.accept_plan(mut a,v.result.turn.id)
+            on_turn_id(mut a, v.result.turn.id)
+        } else {
+            session.notice(mut a, "Unrecognized turn response. Waiting for turn/started.")
+        }
+    }
+    true
+}
+priv fn on_initialized(mut a: session.App,result: std.json.Value) {
+    a.outbox.push("{\"method\":\"initialized\"}")
+    a.codex_home = field(result,"codexHome")
+    // Inherit cwd, auth, configured sandbox and approval policy from Codex.
+    if !a.seek.method.is_empty() { open_session(mut a,std.mem.replace(mut a.seek,session.Seek {})); return }
+    if a.gate.early { gate_ready(mut a); return }
+    let method = a.start_method.clone()
+    let params = a.start_params.clone()
+    send_rpc(mut a,"2",method,params)
+}
+priv fn on_refusal(mut a: session.App,id: str,why: str,error: std.json.Value) {
+    if id == a.interrupt.id && a.reviewing && (why.contains("no active turn") || why.contains("expected active turn")) {
+        a.interrupt.id = ""
+        a.interrupt.retry = true
+        if !a.delegate_id.is_empty() && a.interrupt.target != a.delegate_id { send_interrupt(mut a) }
+        return
+    }
+    // The turn ended on its own first. Its completion event follows.
+    if id == a.interrupt.id && why.contains("no active turn") { a.hint = "This turn is already finishing" }
+    else { session.notice(mut a, why) }
+    let thread = dropped_thread(error)
+    if id == "2" && !thread.is_empty() { page_history(mut a,"thread",thread); return }
+    if id == "1" || id == "2" {
+        a.offline = true
+    } else if id == a.start_id {
+        start_refused(mut a)
+    } else if id == a.interrupt.id {
+        a.side.close_after_stop = false
+        a.stopping = false
+        a.interrupt.stop_at = 0
+        a.interrupt.id = ""
+    }
+}
+priv fn start_refused(mut a: session.App) {
+    session.pause_queue(mut a,"Request rejected")
+    if !a.pending_plan.is_empty() {
+        if a.turn_start < a.entries.len() && a.entries[a.turn_start].role == .User {
+            a.entries[a.turn_start].text = "Implementation request rejected"
+        }
+        a.refresh_history = true
+    } else if !a.answer_start.is_empty() {
+        finish_answer_start(mut a,false)
+    } else if !a.sending {
+        a.restore = .Some(a.retry.clone())
+    }
+    session.finish_turn(mut a)
+}
+
+priv fn unsupported(mut a: session.App, id: str, method: str) {
+    a.outbox.push("{\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Unsupported client request\"}}")
+    session.notice(mut a, "No permission granted. Unsupported request: $method")
+}
+
+priv fn remove_request(mut a: session.App, id: str) {
+    for i in 0..a.inbox.len() {
+        if a.inbox[i].id == id {
+            let _ = a.inbox.remove(i) ?? { return }
+            return
+        }
+    }
+    for i in 0..a.requests.len() {
+        if id == a.requests[i].id {
+            let _ = a.requests.remove(i) ?? session.Pending { id: "", title: "", details: "" }
+            if i == 0 { session.clear_request_choice(mut a) }
+            return
+        }
+    }
+}
+
+// Whether declining this request also ends the turn that made it.
+pub fn stops(q: session.Pending,decision: str = "decline") -> bool { answer_for(q,decision) == CANCEL }
+priv fn answer_for(q: session.Pending,decision: str) -> str {
+    if decision == "accept" { return q.accept.clone() }
+    if decision == "decline" { return q.decline.clone() }
+    for choice in q.choices { if choice.name == decision { return choice.result.clone() } }
+    ""
+}
+
+// Send one of the results prepared when the request arrived. An unknown
+// name sends nothing, so a caller cannot invent a wider grant.
+pub fn decide(mut a: session.App, decision: str) {
+    if a.requests.is_empty() { return }
+    let result = answer_for(a.requests[0],decision)
+    if result.is_empty() { return }
+    if decision == "open" {
+        // Only the user knows when the page has got what it wanted.
+        a.browse = a.requests[0].link.clone()
+        a.requests[0].accept = "{\"action\":\"accept\",\"content\":null,\"_meta\":null}"
+        a.requests[0].allows = "Finished there"
+        return
+    }
+    let id = a.requests[0].id.clone()
+    if a.requests[0].thread.is_empty() && stops(a.requests[0],decision) {
+        pause_goal(mut a)
+        session.pause_queue(mut a,"Interrupted")
+    }
+    a.outbox.push("{\"id\":$id,\"result\":$result}")
+    remove_request(mut a, id)
+    a.info.agents_version += 1
+}
+
+priv fn on_request(mut a: session.App, id: str, method: str, p: Params, line: str) {
+    let cmd = method == "item/commandExecution/requestApproval"
+    let file = method == "item/fileChange/requestApproval"
+    let grant = method == "item/permissions/requestApproval"
+    let form = method == "mcpServer/elicitation/request"
+    let turn = value_or_empty(p.turnId)
+    let ask = method == "item/tool/requestUserInput"
+    if (!cmd && !file && !ask && !grant && !form) || !may_ask(a,p.threadId,turn) || turn.is_empty() && !form {
+        unsupported(mut a, id, method)
+        return
+    }
+    if already_asked(a,id) { return }
+    let child = p.threadId != a.thread_id
+    let at = session.agent_index(a,p.threadId)
+    let thread = if child { p.threadId.clone() } else { "" }
+    let agent = if child { session.agent_label(a.info.agents[at]) } else { "" }
+    if child {
+        a.info.agents_version += 1
+        // Its turn can start before the agent is known to belong here.
+        a.info.agents[at].live = true
+        if !turn.is_empty() { a.info.agents[at].turn = turn.clone() }
+    }
+    if ask {
+        let pending = session.Pending { id:id.clone(),title:"",details:"",questions:(p.questions ?? []).clone(),deferred:!(p.isBlocking ?? true),thread,agent }
+        if !ask_questions(mut a,move pending,turn) { unsupported(mut a, id, method) }
+        return
+    }
+    let params = (std.json.Value.parse(line) ?? .Null).get("params") ?? .Null
+    if form { on_elicitation(mut a,params,line,session.Pending { id:id.clone(),title:"",details:"",approval_turn:turn.clone(),thread,agent }); return }
+    let title = if file { "Allow file changes?" } else if grant { "Grant extra access?" } else { command_question(params) }
+    let details = if cmd { field(params,"command") } else if file { patch_to_review(a,value_or_empty(p.itemId),turn,thread) } else { "" }
+    if file && details.is_empty() {
+        a.outbox.push("{\"id\":$id,\"result\":{\"decision\":\"decline\"}}")
+        session.notice(mut a, "Declined a file change with no patch to review.")
+        return
+    }
+    let pending = session.Pending { id:id.clone(), title, details, approval_turn:turn, patch:file,thread,agent,
+        raw:std.json.format_pretty(line) ?? line.clone() }
+    if grant {
+        if !permission_grant(mut pending,params) { unsupported(mut a,id,method); return }
+    } else { approval_choices(mut pending,params,file) }
+    approval_fields(mut pending,params)
+    defer_question(mut a)
+    a.requests.push(move pending)
+    a.bell = true
+    a.prefix = false
+}
+priv fn command_question(params: std.json.Value) -> str { if field(params,"kind") == "writeStdin" { "Send input?" } else { "Run command?" } }
+priv fn already_asked(a: session.App,id: str) -> bool {
+    for old in a.requests { if old.id == id { return true } }
+    for old in a.inbox { if old.id == id { return true } }
+    false
+}
+// A subagent must be a proven descendant, and its request must belong to
+// the turn it is running. Every other thread is refused.
+priv fn may_ask(a: session.App,thread: str,turn: str) -> bool {
+    if thread == a.thread_id { return turn.is_empty() || a.busy && current_turn(a,turn) }
+    let at = session.agent_index(a,thread)
+    session.agent_depth(a,at) > 0 && (a.info.agents[at].turn.is_empty() || turn.is_empty() || a.info.agents[at].turn == turn)
+}
+// False when these cannot be asked here.
+priv fn ask_questions(mut a: session.App,move pending: session.Pending,turn: str) -> bool {
+    if pending.questions.is_empty() { return false }
+    for q in pending.questions { if q.isSecret ?? false { return false } }
+    session.record_questions(mut a,mut pending,turn)
+    if pending.deferred {
+        a.inbox.push(move pending)
+        a.bell = true
+        return true
+    }
+    defer_question(mut a)
+    a.requests.push(move pending)
+    a.prefix = false
+    true
+}
+// The patch that a request to edit is about, from this thread or an agent's.
+priv fn patch_to_review(a: session.App,item: str,turn: str,thread: str) -> str {
+    let text = ""
+    if !thread.is_empty() {
+        for patch in a.info.agents[session.agent_index(a,thread)].patches { if patch.id == item && patch.turn == turn { text.push(patch.text) } }
+        return text
+    }
+    let i = a.entries.len()
+    while i > a.turn_start {
+        i -= 1
+        let e = a.entries[i]
+        if e.role == .Tool && e.id == item { return e.text.clone() }
+    }
+    text
+}

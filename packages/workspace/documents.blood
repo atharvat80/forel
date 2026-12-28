@@ -1,0 +1,601 @@
+namespace desk
+
+priv struct View {
+    doc: review.Document = review.Document {}
+    key: str = ""
+    entry: u64 = 0
+    text: str = ""
+    title: str = ""
+    height: u64 = 1
+    top: u64 = 0
+    cursor: u64 = 0
+    pan: u64 = 0
+    left: bool = false
+    // A selection keeps its side and the offset of each screen endpoint.
+    mark_left: Option<bool> = .None
+    mark_start_pan: u64 = 0
+    mark_end_pan: u64 = 0
+    revision: u64 = 0
+    // An older version that the user chose. Comments on it stay with it.
+    historical: bool = false
+    restore_offset: Option<u64> = .None
+    saved_offset: u64 = 0
+    missing: bool = false
+    // What an amended plan says anew.
+    fresh: Vec<paint.Span> = []
+    // Bring the comment being written back into view.
+    reveal: bool = false
+    preview: bool = false
+    quit: bool = false
+    // Which document is open, even while the conversation has the keyboard.
+    kind: session.Focus = .Chat
+    // Fills the window although there is room beside the conversation.
+    expanded: bool = false
+    width: u64 = 0
+    // The files of a diff that show only their name, by label.
+    folded: Vec<str> = []
+    margin: u64 = 0
+    // The newest plan when this page opened.
+    known: u64 = 0
+    // Still being written, or cut off. The page follows its text, and nothing
+    // can be done with it until it is complete.
+    draft: bool = false
+    // The page took new text since it was last laid out.
+    grown: bool = false
+}
+
+priv fn revision_number(a: session.App,key: str,submitted: str = "") -> u64 {
+    let j = a.book.revisions.len()
+    while j > 0 {
+        let r = a.book.revisions[j-1]
+        if r.key == key && (submitted.is_empty() || r.text == submitted) { return r.id }
+        j -= 1
+    }
+    0
+}
+
+priv fn plan_label(a: session.App,key: str,revision: u64) -> str {
+    let n = 0u64
+    for i in 0..a.entries.len() {
+        let entry = a.entries[i]
+        if entry.role != .Plan { continue }
+        if entry.status != .Completed {
+            if entry.key == key { return if session.underway(a,i) { "Drafting…" } else { "Incomplete" } }
+            continue
+        }
+        n += 1
+        if entry.key == key {
+            if revision == session.NO_REVISION { return "Proposal $n  Version unavailable" }
+            return if revision == 0 { "Proposal $n" } else { "Proposal $n  Revision $revision" }
+        }
+    }
+    "Plan unavailable"
+}
+
+priv fn plan_title(e: session.Entry) -> str {
+    if e.status != .Completed { "Plan" } else if e.submitted { "Submitted plan" } else if e.edited { "Your revision" } else { "Proposed plan" }
+}
+const WRITING: str = "Codex is still writing this plan"
+// Why the actions of the open plan do nothing.
+priv fn locked(w: Workspace) -> str {
+    if !w.view.draft { "This plan is read-only" } else if session.underway(w.a,w.view.entry) { WRITING } else { "This plan is incomplete, so it can only be read" }
+}
+priv fn open_plan(mut w: Workspace,i: u64,original: bool = false) {
+    if i >= w.a.entries.len() || w.a.entries[i].role != .Plan || w.a.entries[i].status != .Completed && w.a.entries[i].text.is_empty() {
+        w.a.hint = if session.blank_plan(w.a) { WRITING } else { "Request a plan with /plan first" }
+        return
+    }
+    let e = w.a.entries[i]
+    let show = original && !e.original.is_empty()
+    let expanded = w.view.expanded
+    w.view = View { kind:.Plan,expanded,entry: i, known: session.latest(w.a,.Plan), key: e.key.clone(), text: if show { e.original.clone() } else { e.text.clone() },
+        revision: if show { 0u64 } else if e.submitted { revision_number(w.a,e.key,e.text) }
+            else { revision_number(w.a,e.key) },
+        title: if show { "Original proposal" } else { plan_title(e) },draft: e.status != .Completed }
+    w.view.historical = original && w.view.revision != revision_number(w.a,e.key)
+    if !show { w.view.fresh = transcript.new_lines(w.a.entries,i) }
+    w.inline_menu = .None
+    w.doc_select.selected = false
+    w.a.focus = .Plan
+}
+// Keep an open draft up to date. The final text can differ from what arrived
+// before it, and only that text gets a version, comments and actions.
+priv fn follow_plan(mut w: Workspace) {
+    let i = w.view.entry
+    if !w.view.draft || i >= w.a.entries.len() || w.a.entries[i].key != w.view.key { return }
+    if w.view.text != w.a.entries[i].text {
+        w.view.text = w.a.entries[i].text.clone()
+        w.view.grown = true
+    }
+    if w.a.entries[i].status != .Completed { return }
+    w.view.draft = false
+    w.view.revision = revision_number(w.a,w.view.key)
+    w.view.title = plan_title(w.a.entries[i])
+    w.view.fresh = transcript.new_lines(w.a.entries,i)
+}
+priv fn current_plan(mut w: Workspace) {
+    // The plan that waits for a decision comes before one that was cut off.
+    let i = session.ready_plan(w.a) ?? session.newest_plan(w.a)
+    if w.view.kind == .Plan && w.view.entry == i && w.a.focus == .Chat { focus_doc(mut w,true); return }
+    let reply = session.latest(w.a,.Assistant)
+    if reply < w.a.entries.len() && w.a.entries[reply].can_plan && (i == w.a.entries.len() || reply > i) {
+        adopt(mut w,reply)
+    } else {
+        open_plan(mut w,i)
+        if i < w.a.entries.len() && session.blank_plan(w.a) { w.a.hint = "Codex is still writing the next plan" }
+    }
+}
+priv fn adopt(mut w: Workspace,i: u64) {
+    if i >= w.a.entries.len() || !w.a.entries[i].can_plan { return }
+    // The reply turns into the card, so its text is never shown twice.
+    let key = w.a.entries[i].key.clone()
+    let text = w.a.entries[i].text.clone()
+    session.use_as_plan(mut w.a.entries[i],key)
+    session.revise(mut w.a,i,text)
+    w.history.width = 0
+    open_plan(mut w,i)
+}
+priv fn versions(mut w: Workspace) {
+    let list: Vec<session.Choice> = []
+    let i = w.a.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = w.a.entries[i]
+        if e.role != .Plan || e.status != .Completed { continue }
+        let j = w.a.book.revisions.len()
+        while j > 0 {
+            j -= 1
+            let r = w.a.book.revisions[j]
+            if r.key == e.key {
+                list.push(session.Choice { label: plan_label(w.a,e.key,r.id),description: ui.tokens.fit(r.text,44,.Right),value: "$i/${r.id}" })
+            }
+        }
+        if !e.original.is_empty() {
+            list.push(session.Choice { label: plan_label(w.a,e.key,0),description: ui.tokens.fit(e.original,44,.Right),value: "$i/0" })
+        }
+    }
+    if list.is_empty() { w.a.hint = locked(w); return }
+    open(mut w,VERSIONS_MENU,move list)
+    show_current(mut w)
+}
+priv fn show_version(mut w: Workspace,item: session.Choice) {
+    let ids = item.value.split("/")
+    if ids.len() != 2 { return }
+    let i = std.num.parse_u64(ids[0]) ?? { return }
+    let j = std.num.parse_u64(ids[1]) ?? { return }
+    open_plan(mut w,i,true)
+    if j > 0 && session.revision_text(w.a,w.view.key,j) is .Some(text) {
+        w.view.text = text.clone()
+        w.view.revision = j
+        w.view.fresh.clear()
+        w.view.title = "Your revision"
+    }
+    w.view.historical = w.view.revision != revision_number(w.a,w.view.key)
+}
+priv fn implement(mut w: Workspace,anyway: bool = false) {
+    if w.a.focus != .Plan || w.view.preview { return }
+    if !writable(w) { w.a.hint = locked(w); return }
+    let text = w.view.text.clone()
+    if text.trim().is_empty() { return }
+    if w.a.busy || w.a.sending { w.a.hint = "Finish the current turn first"; return }
+    if !w.a.ready || w.a.demo { w.a.hint = "Requires an idle live connection"; return }
+    if engine.settling(w.a) { w.a.hint = engine.SETTLING; return }
+    // Once submitted, its comments are read-only and can't be sent.
+    let left = 0u64
+    for c in w.a.book.comments { if c.side == "plan" && c.key == w.view.key && !c.resolved { left += 1 } }
+    if left > 0 && !anyway {
+        let n = note_count(w,w.view.key,w.view.revision)
+        simple(mut w,NOTES_FIRST,"Cancel|${if n > 0 { send_label(n) } else { "Open Comments" }}|Implement without them")
+        return
+    }
+    w.a.pending_plan = w.view.key.clone()
+    w.a.pending_text = text.clone()
+    w.a.refresh_history = true
+    w.view = View {}
+    engine.begin_turn(mut w.a,"Implement the following plan:\n\n$text",.Code,true)
+}
+// Every edit makes a new version, whose end has not been on screen yet.
+priv fn plan_mark(key: str,revision: u64) -> str { "$key $revision" }
+// Nobody should implement a plan whose end they have not seen.
+priv fn plan_seen(w: Workspace,i: u64) -> bool {
+    if plan_mark(w.a.entries[i].key,revision_number(w.a,w.a.entries[i].key)) == w.plan_read { return true }
+    let base: Option<u64> = .None
+    let known = false
+    for card in w.history.cards {
+        if card.entry != i { continue }
+        if card.clipped || card.draft { return false }
+        base = card.base
+        known = w.history.width > 0 && w.history.version == w.a.version
+    }
+    // Comparing plans takes long, so do it only if the card is out of date.
+    if !known { base = transcript.amends(w.a.entries,i) }
+    // Its card shows every change, but only the changes.
+    if base is .Some(j) { return plan_seen(w,j) }
+    true
+}
+priv fn implement_ready(mut w: Workspace) {
+    if w.a.focus == .Plan && (beside(w) || w.view.draft) { implement(mut w); return }
+    let i = session.ready_plan(w.a) ?? { w.a.hint = if w.view.draft { locked(w) } else { "No plan is waiting" }; return }
+    let seen = plan_seen(w,i)
+    open_plan(mut w,i)
+    if seen { implement(mut w) } else { w.a.hint = if beside(w) { "Read to the end, then press Ctrl-X ↵ to implement" } else { "Read to the end, then press a to implement" } }
+}
+// The choices for a finished proposal, on top of the composer because typing
+// is the last of them. Enter while it is empty is deliberately not one.
+priv fn plan_strip(mut s: paint.Scene,w: Workspace,i: u64,x: u64,y: u64,width: u64,pad: u64) {
+    s.fill(x,y-pad,width,pad+1,.Panel)
+    s.hit(x,y-pad,width,.Focus,0,pad+1)
+    let at = x+2
+    if width >= 62 { s.put(at,y,10,"Plan ready",.Plan,.Panel,true); at += 12 }
+    let seen = plan_seen(w,i)
+    let edge = x+width-1
+    let list: Vec<(str,paint.Action,str)> = []
+    let e = w.a.entries[i]
+    let notes = note_count(w,e.key,revision_number(w.a,e.key))
+    if notes > 0 { list.push((send_label(notes),.SendReady,"")) }
+    if seen { list.push(("Implement",.ImplementReady,"Ctrl-X ↵")) } else { list.push(("Read full plan",.ReadPlan,"Ctrl-X p")) }
+    // Outside Plan mode the composer would start work instead.
+    if !w.a.planning { list.push(("Keep planning",.KeepPlanning,"")) }
+    if seen { list.push((if notes > 0 { "Open" } else { "Comment" },.OpenPlan,"Ctrl-X p")) }
+    list.push(("Edit",.EditEntry,""))
+    for j in 0..list.len() {
+        let (label,action,keys) = list[j]
+        let n = paint.width(label)+2
+        if at+n > edge { break }
+        // The key is part of the button, so both light up together.
+        let m = if keys.is_empty() || width < 48 || at+n+paint.width(keys)+1 > edge { 0u64 } else { paint.width(keys)+1 }
+        let over = s.hover.action == action && s.hover.index == i && s.hover.y == y
+        let bg = paint.surface(over,.Panel)
+        s.put(at,y,n," $label ",if j == 0 { .Plan } else { .Text },bg,j == 0)
+        if m > 0 { s.put(at+n,y,m,"$keys ",if over { .Text } else { .Muted },bg) }
+        s.hit(at,y,n+m,action,i)
+        at += n+m+1
+    }
+}
+
+// Arrived while an older one was open.
+priv fn newer_plan(w: Workspace) -> bool {
+    let i = session.latest(w.a,.Plan)
+    w.view.kind == .Plan && i < w.a.entries.len() && i > w.view.entry && i != w.view.known
+}
+priv fn writable(w: Workspace) -> bool {
+    let i = w.view.entry
+    !w.view.draft && i < w.a.entries.len() && w.a.entries[i].key == w.view.key && !w.a.entries[i].submitted && w.a.pending_plan != w.view.key
+}
+priv fn edit(mut w: Workspace) {
+    if w.a.focus != .Plan { let i = session.latest(w.a,.Plan); open_plan(mut w,i) }
+    if w.a.focus != .Plan { return }
+    if !writable(w) { w.a.hint = locked(w); return }
+    w.draft = composer.Editor {}
+    w.draft.set_text(w.view.text.clone())
+    w.doc_select.selected = false
+    w.view.saved_offset = w.view.restore_offset ?? review.offset(w.view.doc,w.view.cursor)
+    w.view.restore_offset = .None
+    composer.place(mut w.draft,w.view.saved_offset)
+    w.a.focus = .Editing
+    w.view.preview = false
+}
+priv fn toggle_preview(mut w: Workspace) {
+    w.view.preview = !w.view.preview
+    if w.view.preview { w.view.restore_offset = .Some(w.draft.caret()) }
+}
+priv fn discard_edit(mut w: Workspace) {
+    if w.a.focus != .Editing { return }
+    let quit = w.view.quit
+    w.view.quit = false
+    w.view.preview = false
+    w.view.restore_offset = .Some(w.view.saved_offset)
+    w.draft = composer.Editor {}
+    w.a.focus = .Plan
+    if quit { w.a.quit = true }
+}
+priv fn cancel_edit(mut w: Workspace,quit: bool = false) {
+    w.view.quit = quit
+    if w.draft.text() != w.view.text { simple(mut w,DISCARD_MENU,"Keep editing|Discard"); return }
+    discard_edit(mut w)
+}
+priv fn save(mut w: Workspace) {
+    let text = w.draft.text()
+    if text.trim().is_empty() { w.a.hint = "A plan needs some text"; return }
+    let i = w.view.entry
+    if !writable(w) { return }
+    if w.a.entries[i].text != text { session.revise(mut w.a,i,text) }
+    open_plan(mut w,i)
+    w.view.restore_offset = .Some(w.draft.caret())
+    w.draft = composer.Editor {}
+    w.history.width = 0
+    let lost = 0u64
+    for c in w.a.book.comments { if c.outdated && !c.resolved { lost += 1 } }
+    revalidate(mut w,false)
+    let now = 0u64
+    for c in w.a.book.comments { if c.outdated && !c.resolved { now += 1 } }
+    lost = paint.sub(now,lost)
+    w.a.hint = if lost > 0 { "Saved. ${if lost == 1 { "1 comment" } else { "$lost comments" }} lost its line    f Comments" } else if w.a.demo { "Saved for this replay" } else { "Saved locally for this thread" }
+}
+priv fn close_doc(mut w: Workspace) {
+    if w.view.kind == .File { close_file(mut w); return }
+    // The usage of a subagent was opened from its transcript.
+    if w.view.kind == .Usage && !w.page.agent.is_empty() { w.agent_target = w.page.agent.clone(); w.pane_action = "agent"; w.page.agent = "" }
+    w.doc_select.selected = false
+    w.a.focus = .Chat
+    w.view = View {}
+    completion(mut w)
+}
+priv fn open_diff(mut w: Workspace,i: u64,working: bool = false) {
+    let expanded = w.view.expanded
+    w.view = View { kind:.Changes,expanded,entry: i, key: "diff/empty", title: "Turn diff" }
+    if working {
+        w.view.key = "worktree"
+        w.view.title = "Working tree diff"
+        w.load.diff = true
+    } else if i < w.a.entries.len() && w.a.entries[i].role == .Changes {
+        w.view.key = w.a.entries[i].key.clone()
+        if w.a.entries[i].status == .Partial { w.view.title = "Recorded changes (partial)" }
+    }
+    w.a.focus = .Changes
+    w.inline_menu = .None
+    w.doc_select.selected = false
+}
+// Open a turn's diff with one of its files at the top.
+priv fn open_file_diff(mut w: Workspace,i: u64,k: u64) {
+    open_diff(mut w,i)
+    let n = doc_width(w)
+    prepare_doc(mut w,n)
+    if i >= w.a.entries.len() || k >= w.a.entries[i].changes.len() { return }
+    let path = w.a.entries[i].changes[k].path.clone()
+    for j in 0..w.view.doc.paths.len() {
+        if w.view.doc.paths[j] == path && j < w.view.doc.files.len() { go_to_file(mut w,j); break }
+    }
+}
+// Lays the diff out with these files folded. The heading of file k keeps its
+// place on screen, and the cursor goes there.
+priv fn refold(mut w: Workspace,move folded: Vec<str>,k: u64) {
+    let line = paint.sub(w.view.doc.files[k],w.view.top)
+    w.view.folded = move folded
+    let n = doc_width(w)
+    prepare_doc(mut w,n)
+    w.doc_select.selected = false
+    w.view.missing = false
+    w.view.cursor = w.view.doc.files[k]
+    w.view.top = paint.sub(w.view.cursor,line)
+}
+priv fn fold_file(mut w: Workspace,k: u64) {
+    if k >= w.view.doc.files.len() { return }
+    let label = w.view.doc.labels[k].clone()
+    let rest: Vec<str> = []
+    for one in w.view.folded { if one != label { rest.push(one.clone()) } }
+    if !w.view.doc.shut[k] { rest.push(move label) }
+    refold(mut w,move rest,k)
+}
+// Folds every file, or opens them all when none is left to fold.
+priv fn fold_files(mut w: Workspace) {
+    let k = review.file_at(w.view.doc,w.view.cursor) ?? { 0 }
+    if k >= w.view.doc.files.len() { return }
+    let all: Vec<str> = if w.view.doc.shut.contains(false) { w.view.doc.labels.clone() } else { [] }
+    refold(mut w,move all,k)
+}
+// Someone who asks for a file wants to see what is in it.
+priv fn go_to_file(mut w: Workspace,k: u64) {
+    if k >= w.view.doc.files.len() { return }
+    if w.view.doc.shut[k] { fold_file(mut w,k) }
+    w.view.missing = false
+    w.view.cursor = w.view.doc.files[k]
+    w.view.top = w.view.cursor
+}
+priv fn source(mut w: Workspace) {
+    let i = w.view.entry
+    let working = w.view.key != "worktree"
+    open_diff(mut w,i,working)
+}
+priv fn jump(mut w: Workspace,file: bool,back: bool) {
+    w.view.missing = false
+    w.view.cursor = if file { review.jump(w.view.doc.files,w.view.cursor,back) }
+        else { review.jump(w.view.doc.hunks,w.view.cursor,back) }
+    w.view.top = w.view.cursor
+}
+priv fn diff_files(mut w: Workspace) {
+    let choices: Vec<session.Choice> = []
+    if w.view.doc.files.is_empty() { w.a.hint = "No changed files"; return }
+    for path in w.view.doc.labels { choices.push(session.Choice { label: path.clone(),description: "" }) }
+    open(mut w,CHANGED_FILES_MENU,move choices)
+    for j in 0..w.view.doc.files.len() { if w.view.doc.files[j] <= w.view.cursor { w.selected = j } }
+    reveal(mut w)
+}
+// Where a position in the old text is in the new one. The final text of a plan
+// can say more or less before it, so look for the line it is on, or for the
+// nearest one above that is still there.
+priv fn new_place(old: str,now: str,pos: u64) -> u64 {
+    if now.starts_with(old) { return pos }
+    let lines = old.split("\n")
+    let i = 0u64
+    let start = 0u64
+    while i+1 < lines.len() && start+lines[i].len() < pos { start += lines[i].len()+1; i += 1 }
+    let j = i+1
+    while j > 0 {
+        j -= 1
+        if lines[j].trim().is_empty() { continue }
+        // Lines can repeat, so count the equal ones before it.
+        let nth = 0u64
+        for k in 0..j { if lines[k] == lines[j] { nth += 1 } }
+        let found: Option<u64> = .None
+        let at = 0u64
+        for line in now.split("\n") {
+            if line == lines[j] { found = .Some(at); if nth == 0 { break }; nth -= 1 }
+            at += line.len()+1
+        }
+        if found is .Some(to) { return if j == i { to+paint.sub(pos,start) } else { to } }
+    }
+    paint.min(pos,now.len())
+}
+// The rows that a selection in the document covers.
+priv fn marked_rows(w: Workspace,n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if !w.doc_select.selected && !(w.select.selecting && w.select.selecting_doc) { return out }
+    let first = paint.min(w.doc_select.start_row,w.doc_select.end_row)
+    for i in first..paint.min(paint.max(w.doc_select.start_row,w.doc_select.end_row)+1,n) {
+        if review.side(w.view.doc,i,w.view.mark_left ?? w.view.left) is .Some(side) { out.push(side.text.clone()) }
+        else { out.push(paint.row_text(w.view.doc.rows[i])) }
+    }
+    out
+}
+// Rows of a diff that show no line of a file, such as the names of files.
+priv fn headings(doc: review.Document,to: u64) -> u64 {
+    let count = 0u64
+    for i in 0..to { if doc.lines[i].old == 0 && doc.lines[i].new_line == 0 { count += 1 } }
+    count
+}
+priv fn heading_row(doc: review.Document,count: u64) -> u64 {
+    let left = count
+    for i in 0..doc.lines.len() {
+        if doc.lines[i].old == 0 && doc.lines[i].new_line == 0 { left -= 1 }
+        if left == 0 { return i }
+    }
+    0
+}
+// The line of a diff that the cursor is on, or how many headings down it is.
+priv fn diff_place(w: Workspace,cursor: u64) -> (session.Comment,u64) {
+    let anchor = if w.view.missing { session.Comment {} } else { review.target(w.view.doc,cursor,w.view.left) }
+    let heading = if anchor.side.is_empty() { headings(w.view.doc,cursor+1) } else { 0u64 }
+    (anchor,heading)
+}
+// Puts the cursor on the same line of a diff, or on the same heading.
+priv fn find_anchor(mut w: Workspace,anchor: session.Comment,heading: u64) {
+    if anchor.side.is_empty() {
+        if heading > 0 { w.view.cursor = heading_row(w.view.doc,heading) }
+        return
+    }
+    if review.locate(anchor,w.view.doc) is .Some(at) {
+        w.view.cursor = at
+        w.view.left = anchor.side == "old"
+    } else { w.view.missing = true }
+}
+// Puts the cursor on the same words of a plan. `cursor` is where it was.
+priv fn restore_place(mut w: Workspace,pos: u64,cursor: u64,grown: bool,along: bool) {
+    if along { w.view.cursor = review.row_for(w.view.doc,w.view.doc.text.len()) }
+    // Several rows can share a position, such as those of a diagram.
+    else if !grown || cursor >= w.view.doc.rows.len() || review.offset(w.view.doc,cursor) != pos { w.view.cursor = review.row_for(w.view.doc,pos) }
+    // Rows can appear above the cursor. Its line stays where it is on screen.
+    if grown { w.view.top = paint.sub(w.view.top+w.view.cursor,cursor) }
+    w.view.restore_offset = .None
+}
+// Resolve the old logical anchor against the new rendering before painting.
+// A dropped line must never make c annotate the next visible row instead.
+priv fn refresh_doc(mut w: Workspace,width: u64,text: str) {
+    let layout = w.prefs.value(.Diff)
+    let density = w.prefs.value(.Density)
+    let pan = w.view.pan
+    let key = w.view.key.clone()
+    let plan = key.starts_with("plan/")
+    let wrap = !plan && w.prefs.value(.DiffLines) == "Wrap"
+    let cursor = w.view.cursor
+    let changed = w.view.doc.width != width || w.view.doc.layout != layout || w.view.doc.density != density ||
+        w.view.doc.key != key || w.view.doc.text != text || w.view.doc.wrap != wrap || w.view.doc.folded != w.view.folded
+    let grown = w.view.grown && changed && w.view.doc.key == key && w.view.restore_offset is .None
+    w.view.grown = false
+    // Someone at the end reads along. A page of one row has no place yet.
+    let along = grown && cursor > 0 && cursor >= review.row_for(w.view.doc,w.view.doc.text.len())
+    let marks = if grown { marked_rows(w,w.view.doc.rows.len()) } else { let none: Vec<str> = []; none }
+    if changed {
+        let folded = w.view.folded.clone()
+        let same = w.view.doc.key == key && cursor < w.view.doc.rows.len()
+        let (anchor,heading) = if same && !plan { diff_place(w,cursor) } else { (session.Comment {},0u64) }
+        if same && plan && w.view.restore_offset is .None { w.view.restore_offset = .Some(new_place(w.view.doc.text,text,review.offset(w.view.doc,cursor))) }
+        review.refresh(mut w.view.doc,key,text,width,layout,density,pan,mut w.diagrams,wrap,folded)
+        // Text that arrives further down is no reason to drop a selection.
+        if !grown || !marks.is_empty() && marked_rows(w,w.view.doc.rows.len()) != marks { w.doc_select.selected = false; w.select.selecting = false }
+        find_anchor(mut w,anchor,heading)
+        // Lines above can take more or fewer rows now. This one stays put.
+        if same && !plan { w.view.top = paint.sub(w.view.top+w.view.cursor,cursor) }
+    }
+    w.view.pan = paint.min(pan,w.view.doc.max_pan)
+    w.view.doc.pan = w.view.pan
+    if plan { w.view.doc.revision = w.view.revision }
+    if plan && w.view.restore_offset is .Some(pos) { restore_place(mut w,pos,cursor,grown,along) }
+}
+priv fn prepare_doc(mut w: Workspace,width: u64) {
+    if w.view.key == "diff/empty" {
+        // Opened before the first change of the turn.
+        let j = session.latest(w.a,.Changes)
+        if j < w.a.entries.len() { w.view.entry = j; w.view.key = w.a.entries[j].key.clone() }
+    }
+    let i = w.view.entry
+    if w.a.focus == .Editing && w.view.preview { refresh_doc(mut w,width,w.draft.text()) }
+    else if w.view.key.starts_with("plan/") { refresh_doc(mut w,width,w.view.text) }
+    else if w.view.key == "worktree" {
+        if w.a.working_diff.is_empty() && !w.a.working_issue.is_empty() { refresh_doc(mut w,width,w.a.working_issue) }
+        else { refresh_doc(mut w,width,w.a.working_diff) }
+    } else if i < w.a.entries.len() && w.a.entries[i].key == w.view.key {
+        refresh_doc(mut w,width,w.a.entries[i].text)
+    } else { refresh_doc(mut w,width,"No recorded turn changes") }
+}
+priv fn move_doc(mut w: Workspace,up: bool,n: u64) {
+    let end = paint.sub(w.view.doc.rows.len(),1)
+    w.view.cursor = if up { paint.sub(w.view.cursor,n) } else { paint.min(end,w.view.cursor+n) }
+}
+priv fn pan_doc(mut w: Workspace,left: bool,n: u64) {
+    w.view.pan = if left { paint.sub(w.view.pan,n) } else { paint.min(w.view.doc.max_pan,w.view.pan+n) }
+    w.view.doc.pan = w.view.pan
+}
+priv fn reader_key(k: tui.KeyEvent) -> bool {
+    k.mods == 0 && (k.kind == terminal.KEY_PRESS || composer.navigation(k.code) ||
+        k.code == terminal.KEY_PAGE_UP || k.code == terminal.KEY_PAGE_DOWN)
+}
+// Keys that move the cursor. False leaves a key to the rest.
+priv fn doc_move(mut w: Workspace,c: u32) -> bool {
+    let up = c == terminal.KEY_UP || c == 'k'
+    let step = up || c == terminal.KEY_DOWN || c == 'j'
+    let page = c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN
+    if !step && !page && c != terminal.KEY_HOME && c != terminal.KEY_END { return false }
+    if w.view.restore_offset is .Some(_) { let n = doc_width(w); prepare_doc(mut w,n) }
+    w.view.missing = false
+    if step { move_doc(mut w,up,1) }
+    else if page { let n = paint.max(1,paint.sub(w.view.height,1)); move_doc(mut w,c == terminal.KEY_PAGE_UP,n) }
+    else { w.view.cursor = if c == terminal.KEY_HOME { 0 } else { paint.sub(w.view.doc.rows.len(),1) } }
+    true
+}
+priv fn plan_key(mut w: Workspace,c: u32) {
+    if c == 'e' { edit(mut w) }
+    else if c == 'a' {
+        // The first letter of a reply must not start the work.
+        if beside(w) && writable(w) { w.a.hint = "Ctrl-X ↵ Implement    Tab Reply" } else { implement(mut w) }
+    }
+    else if c == 'v' { versions(mut w) }
+    else if c == 'n' && newer_plan(w) { let i = session.latest(w.a,.Plan); open_plan(mut w,i) }
+    else if c == 's' { send_notes(mut w) }
+}
+priv fn diff_key(mut w: Workspace,c: u32) {
+    if c == 'n' || c == 'p' { jump(mut w,false,c == 'p') }
+    else if c == '[' || c == ']' { jump(mut w,true,c == '[') }
+    else if c == 'l' { simple(mut w,DIFF_LAYOUT_MENU,"Auto|Unified|Split"); show_current(mut w) }
+    else if c == 'w' { w.prefs.set(.DiffLines,if w.prefs.value(.DiffLines) == "Wrap" { "Scroll" } else { "Wrap" }) }
+    else if c == 'g' { diff_files(mut w) }
+    else if c == 'x' { fold_files(mut w) }
+    else if c == terminal.KEY_ENTER { if review.file_at(w.view.doc,w.view.cursor) is .Some(k) { if w.view.doc.files[k] == w.view.cursor { fold_file(mut w,k) } } }
+    else if c == 'r' && w.view.key == "worktree" { w.load.diff = true }
+    else if c == 't' { source(mut w) }
+    else if c == terminal.KEY_TAB && w.view.doc.split { w.view.left = !w.view.left }
+    else if c == terminal.KEY_LEFT || c == terminal.KEY_RIGHT { pan_doc(mut w,c == terminal.KEY_LEFT,5) }
+}
+priv fn doc_key(mut w: Workspace,k: tui.KeyEvent) {
+    if !w.view.preview && k.mods == terminal.MOD_SHIFT && composer.navigation(k.code) {
+        extend_reader(mut w,k.code)
+        return
+    }
+    if !reader_key(k) { return }
+    let c = k.code
+    if c == terminal.KEY_ESCAPE && w.doc_select.selected { w.doc_select.selected = false; w.select.selecting = false; return }
+    if w.view.kind == .Usage { usage_key(mut w,c); return }
+    if w.view.kind == .File { file_key(mut w,c); return }
+    // A reader and its first navigation key can arrive in one terminal read.
+    if w.view.doc.key != w.view.key && !w.view.key.is_empty() { let n = doc_width(w); prepare_doc(mut w,n) }
+    if doc_move(mut w,c) { return }
+    if w.view.preview { if c == terminal.KEY_ESCAPE || c == 'e' { toggle_preview(mut w) } }
+    else if c == terminal.KEY_ESCAPE || c == 'q' { close_doc(mut w) }
+    else if c == 'c' { start_comment(mut w) }
+    else if c == 'f' { feedback(mut w) }
+    else if c == 'z' { expand_view(mut w) }
+    else if c == 'y' { copy(mut w) }
+    else if c == terminal.KEY_TAB && tab_doc(mut w) { return }
+    else if w.a.focus == .Plan { plan_key(mut w,c) }
+    else { diff_key(mut w,c) }
+}

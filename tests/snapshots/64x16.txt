@@ -1,0 +1,16 @@
+  relay  fix/reconnect  Fix reconnect handling        Settings
+      publish(event)
+
+    Scenario          Before         After
+    ──────────────────────────────────────
+    Wake from sleep   2 duplicates   Clean
+    New session       Clean          Clean
+
+    The three reconnect tests pass. I still need to run the
+    full integration suite.
+
+  ▪ Changed 2 files  +6  −2                         View diff
+      src/client.ts      ■■■■■  +4  −2                        ▌
+      test/reconnect.ts  ■■■■■  +2                            ▌
+  › Ask Codex or type / for commands
+  Code   ▷ Replay   gpt-5.4 high   Ctx 10%     Ctrl-P commands

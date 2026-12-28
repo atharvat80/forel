@@ -1,0 +1,24 @@
+  relay  fix/reconnect  Fix reconnect handling                        Settings
+                ╭─ Pets    1 / 12 ───────────────────────── ✕ ─╮
+                │  Codex                                       │
+                │  This terminal cannot show pets              │
+                │                                              │
+                │                                              │
+                │   Type to filter…                            │
+                │                                              │
+                │ › Codex ✓       /pets codex                  │
+                │   Dewey         /pets dewey                  │
+                │   Fireball      /pets fireball               │
+                │   Rocky         /pets rocky                  │
+                │   Seedy         /pets seedy                  │
+                │   Stacky        /pets stacky                 │
+                │   BSOD          /pets bsod                   │
+                │   Null Signal   /pets null-signal            │
+                │   Boba          /pets boba                   │
+                │   Luma          /pets luma                   │
+                │   Poppy         /pets poppy                  │
+                │   Off           /pets off                    │
+                │                                              │
+                │ ↵ Select    Esc Close                        │
+                ╰──────────────────────────────────────────────╯
+  Code   ▷ Replay   gpt-5.4 high   Ctx 10%    Shift-Tab mode   Ctrl-P commands

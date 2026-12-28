@@ -1,0 +1,154 @@
+namespace engine
+
+priv fn short_path(path: str) -> str {
+    let i = path.rfind("/") ?? { return path.clone() }
+    if i+1 < path.len() { path[i+1..].clone() } else { path.clone() }
+}
+
+// Codex describes a command as several reads, lists or searches. One unknown
+// part makes the whole command an ordinary run, as in Codex's own client.
+priv fn parse_actions(item: Item) -> Vec<session.Action> {
+    let list: Vec<session.Action> = []
+    let raw = item.commandActions ?? { return list }
+    for i in 0..raw.len() {
+        let part = raw.at(i) ?? .Null
+        let kind = field(part,"type")
+        let path = short_path(field(part,"path"))
+        if kind == "read" {
+            let name = short_path(field(part,"name"))
+            list.push(session.Action { kind:"read",text:if name.is_empty() { path.clone() } else { move name } })
+        } else if kind == "listFiles" { list.push(session.Action { kind:"list",text:if path.is_empty() { "files" } else { move path } }) }
+        else if kind == "search" {
+            let query = field(part,"query")
+            if query.is_empty() { query = path.clone() }
+            else if !path.is_empty() { query.push(" in $path") }
+            list.push(session.Action { kind:"search",text:move query })
+        } else { return [] }
+    }
+    list
+}
+
+// One line for work in progress or just finished, shared by agents and the
+// working line. Never includes output.
+pub fn action_label(actions: Vec<session.Action>,kind: str,title: str,live: bool) -> str {
+    if !actions.is_empty() {
+        let first = actions[if live { actions.len()-1 } else { 0u64 }]
+        let more = if actions.len() > 1 { " +${actions.len()-1}" } else { "" }
+        return "${action_verb(first.kind,live)} ${first.text}$more"
+    }
+    let verb = match kind {
+        "commandExecution" => if live { "Running" } else { "Ran" }
+        "fileChange" => if live { "Editing" } else { "Edited" }
+        "webSearch" => if live { "Searching the web" } else { "Searched the web" }
+        "mcpToolCall" | "dynamicToolCall" => if live { "Calling" } else { "Called" }
+        _ => ""
+    }
+    let text = session.command_text(title)
+    if verb.is_empty() { text } else { "$verb $text".trim() }
+}
+priv fn action_verb(kind: str,live: bool) -> str {
+    match kind {
+        "read" => if live { "Reading" } else { "Read" }
+        "list" => if live { "Listing" } else { "Listed" }
+        _ => if live { "Searching" } else { "Searched" }
+    }
+}
+
+priv fn item_label(item: Item,live: bool) -> str {
+    let kind = item.r#type
+    if kind == "agentMessage" { return if live { "Writing" } else { "" } }
+    if kind == "reasoning" { return reasoning_heading(item) }
+    if kind == "contextCompaction" { return if live { "Compacting context" } else { "Compacted context" } }
+    if kind == "collabAgentToolCall" { return collab_label(value_or_empty(item.tool),live) }
+    if kind == "fileChange" && item.changes is .Some(files) && !files.is_empty() {
+        let more = if files.len() > 1 { " +${files.len()-1}" } else { "" }
+        return action_label([],kind,"${short_path(files[0].path)}$more",live)
+    }
+    let title = tool_title(item) ?? { return "" }
+    if kind == "webSearch" { title = value_or_empty(item.query) }
+    action_label(parse_actions(item),kind,title,live)
+}
+
+priv fn collab_label(tool: str,live: bool) -> str {
+    match tool {
+        "spawnAgent" => if live { "Starting an agent" } else { "Started an agent" }
+        "wait" => if live { "Waiting for agents" } else { "Finished waiting for agents" }
+        "sendInput" | "sendMessage" => if live { "Messaging an agent" } else { "Messaged an agent" }
+        "followupTask" => if live { "Assigning a follow-up" } else { "Assigned a follow-up" }
+        "resumeAgent" => if live { "Resuming an agent" } else { "Resumed an agent" }
+        "closeAgent" => if live { "Closing an agent" } else { "Closed an agent" }
+        "interruptAgent" => if live { "Stopping an agent" } else { "Stopped an agent" }
+        "listAgents" => if live { "Checking agents" } else { "Checked agents" }
+        _ => tool.clone()
+    }
+}
+
+priv fn reasoning_text(item: Item) -> str {
+    let parts = item.summary ?? { return "" }
+    let text = ""
+    for i in 0..parts.len() {
+        let part = parts.at(i) ?? .Null
+        let line = part.as_str() ?? ""
+        if line.trim().is_empty() { continue }
+        if !text.is_empty() { text.push("\n\n") }
+        text.push(line.trim())
+    }
+    text
+}
+
+priv fn reasoning_heading(item: Item) -> str {
+    let title = session.heading(reasoning_text(item))
+    if title.is_empty() { "Thinking" } else { title }
+}
+
+// Prefer Codex's parsed intent. A compound command may describe several
+// actions, so surface the first one and keep the full command in detail.
+priv fn activity_summary(item: Item) -> str {
+    if item.r#type == "fileChange" && item.changes is .Some(files) && !files.is_empty() {
+        let more = if files.len() > 1 { " +${files.len()-1}" } else { "" }
+        return "Edit ${short_path(files[0].path)}$more"
+    }
+    if item.r#type != "commandExecution" { return "" }
+    if item.commandActions is .Some(actions) && actions.len() > 0 { command_summary(actions) } else { "" }
+}
+priv fn command_summary(actions: std.json.Value) -> str {
+    let first = actions.at(0) ?? .Null
+    let more = if actions.len() > 1 { " +${actions.len()-1}" } else { "" }
+    let path = short_path(field(first,"path"))
+    match field(first,"type") {
+        "read" => {
+            let name = field(first,"name")
+            let file = if name.is_empty() { path.clone() } else { short_path(name) }
+            if !file.is_empty() { return "Read $file$more" }
+        }
+        "listFiles" => return if path.is_empty() { "List files$more" } else { "List $path$more" }
+        "search" => {
+            let query = field(first,"query")
+            if !query.is_empty() { return "Search $query$more" }
+            if !path.is_empty() { return "Search $path$more" }
+        }
+        _ => ()
+    }
+    ""
+}
+
+// Older histories can omit commandActions. Recognize only a plain file
+// read or a sed line range. Keep complex commands available as written.
+priv fn read_summary(command: str) -> str {
+    if command.contains("\n") { return "" }
+    let words = session.command_text(command).split(" ")
+    if words.len() == 4 && words[0] == "sed" && words[1] == "-n" {
+        let range = words[2].replace("'","").replace("\"","")
+        if !range.ends_with("p") { return "" }
+        let bounds = range[0..range.len()-1].clone().split(",")
+        if bounds.len() > 2 { return "" }
+        for part in bounds { if (std.num.parse_u64(part) ?? 0) == 0 { return "" } }
+    } else if words.len() != 2 || words[0] != "cat" { return "" }
+    let path = words[words.len()-1]
+    if path.is_empty() || path.starts_with("-") { return "" }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '-' && c != '_' && c != '/' { return "" }
+    }
+    "Read ${short_path(path)}"
+}

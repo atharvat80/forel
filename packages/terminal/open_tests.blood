@@ -1,0 +1,96 @@
+namespace platform
+
+priv fn words_of(text: str) -> str {
+    if command_words(text) is .Some(words) { std.text.join(words,"|") } else { "open quote" }
+}
+
+test "an editor setting is split like a command, without a shell" {
+    assert words_of("  vim   -p\t-R ") == "vim|-p|-R"
+    assert words_of("'/Applications/My Editor/bin/ed' --wait") == "/Applications/My Editor/bin/ed|--wait"
+    assert words_of("\"/a b/ed\" -c \"say \\\"hi\\\" \\\\ \\n\"") == "/a b/ed|-c|say \"hi\" \\ \\n"
+    assert words_of("/a\\ b/ed 'it\\s' x'y z'\"w\"") == "/a b/ed|it\\s|xy zw"
+    // Nothing is expanded, joined or run.
+    assert words_of("ed $$HOME ~ *.txt ; echo `x` $$(y) > z") == "ed|$$HOME|~|*.txt|;|echo|`x`|$$(y)|>|z"
+    assert words_of("ed '' \"\"") == "ed||"
+    assert words_of("") == "" && words_of("  ") == ""
+    assert words_of("ed 'x") == "open quote" && words_of("ed \"x\\\"") == "open quote"
+    assert words_of("ed é'ü ö'") == "ed|éü ö" && words_of("ed \\") == "ed|\\"
+}
+
+test "only the newline that an editor adds is taken off" {
+    assert edited_text("a","a\n") == "a" && edited_text("a","a") == "a" && edited_text("a","a\r\n") == "a"
+    // Two spaces are a line break in Markdown, and blank lines were typed.
+    assert edited_text("a  \n\n","a  \n\n") == "a  \n\n" && edited_text("a","a  \n\n") == "a  \n"
+    assert edited_text("a\n","b\n") == "b\n" && edited_text("","\n") == "" && edited_text("a","") == ""
+}
+
+test "every known editor has one entry with its window and its line form" {
+    let seen: Vec<str> = []
+    for kind in EDITORS { for name in kind.names.split(" ") { assert !seen.contains(name); seen.push(name.clone()) } }
+    for (name,args,windowed) in [("/x/code","--goto|f:3:2",true),("zed","f:3:2",true),("hx","f:3:2",false),("nvim","+3|f",false),("bbedit","+3|f",true),("mate","-l|3|f",true),("odd","f",false)] {
+        assert std.text.join(editor_args(name,"f",3,2),"|") == args && windowed_editor(name) == windowed
+        assert std.text.join(editor_args(name,"f",0,0),"|") == "f"
+    }
+}
+
+test "a draft is out of reach only outside the folders that commands can change" {
+    assert within_reach("/work/x/editor","/work") && within_reach("/work/x/editor","/work/") && within_reach("/work/x/editor","/work/x/editor")
+    assert within_reach("/work/editor","/work/editor/deep")
+    assert !within_reach("/home/.codex/editor","/work") && !within_reach("/workshop/editor","/work")
+    // Codex keeps this folder of a root to itself.
+    assert !within_reach("/home/.codex/editor","/home") && within_reach("/home/a/.codex/editor","/home")
+}
+
+test "a draft folder is found without any other program" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.codex")?
+        std.sys.Fs.make_dir_all("/work")?
+        assert draft_folder(["/gone","/home/.codex"],["/work","/nowhere"]) == "/home/.codex/editor"
+        // It is there the next time. Nothing is offered inside what commands can change.
+        assert draft_folder(["/home/.codex"],["/work"]) == "/home/.codex/editor"
+        assert draft_folder(["/home/.codex"],["/"]) == "" && draft_folder(["relative"],[]) == ""
+    }
+}
+
+test "each private folder is new" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let one = private_folder("/tmp/forel-image")
+        let two = private_folder("/tmp/forel-image")
+        assert one.starts_with("/tmp/forel-image.") && two.starts_with("/tmp/forel-image.") && one != two
+        assert std.sys.Fs.lstat(one)?.kind == .Dir
+        assert private_folder("/missing/forel-image") == ""
+    }
+}
+
+priv fn call_of(command: str,path: str,line: u64,col: u64) -> str {
+    let words = command_words(command) ?? { return "open quote" }
+    std.text.join(editor_call(words,path,line,col),"|")
+}
+
+test "an editor command without places gets the file in the form its editor takes" {
+    assert call_of("code --wait","/w/a.ts",47,3) == "code|--wait|--goto|/w/a.ts:47:3"
+    assert call_of("nvim -p","/w/a.ts",47,0) == "nvim|-p|+47|/w/a.ts"
+    assert call_of("'/Applications/My Editor/bin/ed' -w","/w/my file.ts",47,0) == "/Applications/My Editor/bin/ed|-w|/w/my file.ts"
+    // The file stays one argument, whatever is in its name.
+    assert call_of("zed","/w/my file; rm -rf x.ts",2,0) == "zed|/w/my file; rm -rf x.ts:2"
+    assert call_of("vim","/w/a.ts",0,0) == "vim|/w/a.ts"
+}
+
+test "an editor command says where the file, the line and the column go" {
+    assert call_of("myed --line {line} --col {column} {file}","/w/my file.ts",47,3) == "myed|--line|47|--col|3|/w/my file.ts"
+    assert call_of("myed \"+call cursor({line},{column})\" '{file}'","/w/a b.ts",47,3) == "myed|+call cursor(47,3)|/w/a b.ts"
+    assert call_of("idea --line {line} {file}","/w/a.ts",0,0) == "idea|--line|1|/w/a.ts"
+    // Without a place for the file it goes last.
+    assert call_of("myed +{line}","/w/a.ts",9,0) == "myed|+9|/w/a.ts"
+    assert call_of("myed {file}:{line}:{column}","/w/a.ts",9,0) == "myed|/w/a.ts:9:1"
+    // A place is filled once. A path that looks like one stays as it is.
+    assert call_of("myed {file} {line}","/w/{line}{file}.ts",9,0) == "myed|/w/{line}{file}.ts|9"
+    assert call_of("myed {other} {file","/w/a.ts",9,0) == "myed|{other}|{file|/w/a.ts"
+}
+
+test "the file to open is never the program" {
+    assert call_of("{file}","/w/run.sh",1,0) == "" && call_of("{file} --flag","/w/run.sh",1,0) == ""
+    assert call_of("sh{line} {file}","/w/run.sh",1,0) == "" && call_of("'' {file}","/w/run.sh",1,0) == ""
+    assert call_of("","/w/run.sh",1,0) == "" && call_of("ed 'x","/w/run.sh",1,0) == "open quote"
+}

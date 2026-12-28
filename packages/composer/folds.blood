@@ -1,0 +1,90 @@
+namespace composer
+
+// A long paste shows as one label, and what is sent has the whole text. The
+// label is typed over, deleted and stepped across as if it were one letter.
+// It is a place in the text with its own paste behind it. The same words
+// typed by hand are only words.
+const LONG: u64 = 1000
+@derive(Copy)
+priv struct Fold { paste: u64, n: u64, at: u64 = 0, size: u64 }
+priv struct Paste { id: u64, text: str }
+
+priv fn letters(text: str) -> u64 {
+    let n = 0u64
+    for i in 0..text.len() { if text.byte(i) < 128 || text.byte(i) >= 192 { n += 1 } }
+    n
+}
+
+// The text of a range with every long paste that is wholly in it.
+priv fn unfold(e: Editor,a: u64,b: u64) -> str {
+    let text = e.text()
+    let out = ""
+    let from = a
+    for f in e.folds {
+        if f.at < a || f.at+f.size > b { continue }
+        out.push(text[from..f.at])
+        for p in e.past.pastes { if p.id == f.paste { out.push(p.text); break } }
+        from = f.at+f.size
+    }
+    out.push(text[from..b])
+    out
+}
+// The text with every long paste in it, which is what gets sent.
+pub fn Editor.full(e: Editor) -> str { if e.folds.is_empty() { e.text() } else { unfold(e,0,e.text().len()) } }
+
+// The label that a position is inside of, not at its edge.
+priv fn fold_around(e: Editor,at: u64) -> Option<(u64,u64)> {
+    for f in e.folds { if f.at < at && at < f.at+f.size { return .Some((f.at,f.at+f.size)) } }
+    .None
+}
+// An edit covers a label completely or not at all.
+priv fn whole(e: Editor,a: u64,b: u64) -> (u64,u64) {
+    let left = a
+    let right = b
+    if fold_around(e,b) is .Some(span) { right = span.1; if a == b { left = right } }
+    if a != b && fold_around(e,a) is .Some(span) { left = span.0 }
+    (left,right)
+}
+priv fn outside(e: Editor,at: u64,back: bool) -> u64 {
+    if fold_around(e,at) is .Some(span) { if back { span.0 } else { span.1 } } else { at }
+}
+
+// Takes several pieces out as one edit. They are in order, and the pastes
+// between them stay what they are.
+pub fn Editor.cut(mut e: Editor,spans: Vec<(u64,u64)>) {
+    if spans.is_empty() { return }
+    let text = e.text()
+    let start = spans[0].0
+    let kept = ""
+    let into: Vec<Fold> = []
+    let from = start
+    for (a,b) in spans {
+        for f in e.folds {
+            if f.at >= from && f.at+f.size <= a { into.push(Fold { paste:f.paste,n:f.n,at:kept.len()+f.at-from,size:f.size }) }
+        }
+        kept.push(text[from..a])
+        from = b
+    }
+    let _ = splice(mut e,start,from,kept,into)
+    e.unmark()
+}
+
+// Text from the clipboard. A long one is folded. A leading `!` only runs a
+// command when it was typed, so a pasted one gets a space in front.
+pub fn Editor.paste_text(mut e: Editor,raw: str) -> bool {
+    let text = pasted(raw)
+    if text.is_empty() { return false }
+    let (a,b) = e.bounds()
+    let size = letters(text)
+    if size <= LONG { return e.insert(if a == 0 && text.starts_with("!") { " $text" } else { text }) }
+    let n = 1u64
+    for f in e.folds { n = paint.max(n,f.n+1) }
+    let label = "[Pasted text${if n > 1 { " $n" } else { "" }}, $size characters]"
+    e.past.made += 1
+    let id = e.past.made
+    e.past.pastes.push(Paste { id,text:move text })
+    let (left,right) = whole(e,a,b)
+    let changed = splice(mut e,left,right,label,[Fold { paste:id,n,size:label.len() }])
+    e.unmark()
+    changed
+}

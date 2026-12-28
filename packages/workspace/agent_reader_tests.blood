@@ -1,0 +1,91 @@
+namespace desk
+
+test "agent chat shares formatting and isolates tools, copied text and the main draft" {
+    let w = fixture()
+    let d = Sides {}
+    w.prompt.set_text("keep this draft")
+    let _ = windows(mut w,mut d,140,32)
+    let scroll = w.a.scroll
+    engine.inspect_agent(mut w.a,"nova")
+    sample_agent(mut w.a,"nova")
+    d.panes.reader = true
+    let s = windows(mut w,mut d,140,32)
+    assert has(s,"Test duplicate events") && has(s,"Nova") && has(s,"14:33") && !has(s,"14:34") && has(s,"‹ Main")
+    assert has(s,"All three regression tests passed.") && !has(s,"**") && !has(s,"Source")
+    assert !has(s,"keep this draft") && d.panes.agent.cache.width == d.panes.width-4
+    let copied = false
+    for r in s.runs {
+        if !r.text.contains("Test duplicate events") { continue }
+        for kind in [terminal.MOUSE_PRESS,terminal.MOUSE_DRAG,terminal.MOUSE_RELEASE] {
+            let at = r.x-d.panes.dock_left
+            let x = if kind == terminal.MOUSE_PRESS { at } else { at+3 }
+            reader_event(mut w,mut d.panes,terminal.Event.Mouse { kind,button:0,col:x.to_u32(),row:r.y.to_u32(),mods:0,sub_x:0,sub_y:0 },s,3,std.bytes.Bytes.new())
+        }
+        dispatch_key(mut w,mut d,s,'c',terminal.MOD_SUPER)
+        copied = w.copying() == "Test"
+    }
+    assert copied
+    dispatch_key(mut w,mut d,s,'f')
+    let expanded = windows(mut w,mut d,140,32)
+    assert has(expanded,"rg cursor")
+    dispatch_key(mut w,mut d,expanded,terminal.KEY_TAB)
+    dispatch_key(mut w,mut d,expanded,terminal.KEY_ENTER)
+    let child = windows(mut w,mut d,140,32)
+    assert has(child,"client.ts:47")
+    dispatch_key(mut w,mut d,child,terminal.KEY_TAB,terminal.MOD_SHIFT)
+    dispatch_key(mut w,mut d,child,'f')
+    let folded = windows(mut w,mut d,140,32)
+    assert !has(folded,"rg cursor") && !has(folded,"client.ts:47")
+    dispatch_key(mut w,mut d,folded,terminal.KEY_ESCAPE)
+    assert !d.panes.reader && w.prompt.text() == "keep this draft" && w.a.scroll == scroll
+    assert w.a.entries[2].fold == 0 && w.a.entries[2].summary_fold == 0 && w.a.outbox.is_empty()
+}
+
+test "read only plans are complete and prepending history retains the visible paragraph" {
+    let w = fixture()
+    let d = Sides {}
+    let _ = windows(mut w,mut d,80,24)
+    engine.inspect_agent(mut w.a,"nova")
+    sample_agent(mut w.a,"nova")
+    let text = paint.repeat("Line of the plan\n",25)
+    text.push("Final line")
+    w.a.info.transcript.push(session.Entry { role:.Plan,key:"plan",status:.Completed,text:move text })
+    d.panes.reader = true
+    let s = windows(mut w,mut d,80,24)
+    dispatch_key(mut w,mut d,s,terminal.KEY_END)
+    let bottom = windows(mut w,mut d,80,24)
+    assert has(bottom,"Final line") && !has(bottom,"Implement") && !has(bottom,"Review full plan")
+    for hit in bottom.hits { assert hit.action.name().starts_with("agent-") || hit.action is .Team(_) || hit.action == .Scroll("agent") }
+    let at = d.panes.agent.top
+    let offset = d.panes.agent.cache.rows[at].offset
+    let older: Vec<session.Entry> = [session.Entry { key:"older",role:.Assistant,text:"Earlier page" }]
+    older.append_move(std.mem.take(mut w.a.info.transcript))
+    w.a.info.transcript = move older
+    w.a.info.transcript_version += 1
+    let _ = windows(mut w,mut d,80,24)
+    assert d.panes.agent.top > at && d.panes.agent.cache.rows[d.panes.agent.top].offset == offset
+    let _ = windows(mut w,mut d,36,13)
+    assert d.panes.reader && d.panes.agent.cache.width == 32 && d.panes.agent.height > 0
+}
+
+test "the Inspector retains earlier turns across tail deltas but reflows earlier updates" {
+    let w = fixture()
+    let d = Sides {}
+    let _ = windows(mut w,mut d,140,32)
+    engine.inspect_agent(mut w.a,"nova")
+    sample_agent(mut w.a,"nova")
+    w.a.info.transcript.push(session.Entry { role:.User,key:"next",text:"next job" })
+    w.a.info.transcript.push(session.Entry { role:.Assistant,key:"last",text:"reply" })
+    d.panes.reader = true
+    let _ = windows(mut w,mut d,140,32)
+    let i = w.a.info.transcript.len()-1
+    w.a.info.transcript[i].text.push(" continues")
+    session.agent_text_changed(mut w.a.info,i)
+    let _ = windows(mut w,mut d,140,32)
+    assert d.panes.agent.cache.preserved > 0
+    w.a.info.transcript[0].text.push(" updated")
+    session.agent_text_changed(mut w.a.info,0)
+    session.agent_text_changed(mut w.a.info,i)
+    let _ = windows(mut w,mut d,140,32)
+    assert d.panes.agent.cache.preserved == 0
+}

@@ -1,0 +1,458 @@
+namespace desk
+
+// Keys the user has changed. Every press is compared with them first, and the
+// rest of the workspace only ever sees the usual key.
+
+
+// Where a key means its action.
+@derive(Copy,std.Eq)
+priv enum KeyScope { Composer, Editor, Voice }
+// What pressing it amounts to: the usual key again, or what to run where Forel
+// has no key of its own.
+priv enum Act { Key(str), Run(str) }
+
+// `keys` work in Forel and `stock` in Codex, when nothing is changed.
+priv struct KeyAction {
+    id: str, name: str, place: KeyScope, act: Act, keys: Vec<str>, stock: Vec<str>
+    // Keys of stock Codex for it that do something else in Forel.
+    here: Vec<str> = []
+    // Other names a terminal has for the usual keys.
+    also: Vec<str> = []
+}
+
+// The order is only the one on screen. Everything finds an action by its id.
+const ACTIONS: Vec<KeyAction> = [
+    KeyAction { id:"composer.submit",name:"Send",place:.Composer,act:.Key("enter"),keys:["enter"],stock:["enter"] },
+    KeyAction { id:"composer.queue",name:"Queue while Codex works",place:.Composer,act:.Run("queue"),keys:["tab"],stock:["tab"] },
+    KeyAction { id:"editor.insert_newline",name:"New line",place:.Editor,act:.Key("shift-enter"),keys:["shift-enter","ctrl-j","alt-enter"],stock:["ctrl-j","ctrl-m","enter","shift-enter","alt-enter"],here:["ctrl-m"] },
+    KeyAction { id:"chat.interrupt_turn",name:"Stop Codex",place:.Composer,act:.Run("stop"),keys:["esc"],stock:["esc"] },
+    KeyAction { id:"composer.history_search_previous",name:"Earlier messages",place:.Composer,act:.Key("ctrl-r"),keys:["ctrl-r"],stock:["ctrl-r"] },
+    KeyAction { id:"composer.toggle_shortcuts",name:"Show shortcuts",place:.Composer,act:.Run("help"),keys:["?"],stock:["?"] },
+    KeyAction { id:"chat.decrease_reasoning_effort",name:"Less reasoning",place:.Composer,act:.Key("alt-,"),keys:["alt-,"],stock:["alt-,","shift-down"],here:["shift-down"] },
+    KeyAction { id:"chat.increase_reasoning_effort",name:"More reasoning",place:.Composer,act:.Key("alt-."),keys:["alt-."],stock:["alt-.","shift-up"],here:["shift-up"] },
+    KeyAction { id:"chat.toggle_voice",name:"Start or stop voice",place:.Voice,act:.Key("f8"),keys:["f8"],stock:["f8"] },
+    KeyAction { id:"chat.toggle_voice_mute",name:"Mute or talk",place:.Voice,act:.Key("f9"),keys:["f9"],stock:["f9"] },
+    KeyAction { id:"global.find_transcript",name:"Find in the conversation",place:.Composer,act:.Key("f3"),keys:["f3"],stock:["f3"] },
+    KeyAction { id:"global.copy",name:"Copy the last reply",place:.Composer,act:.Run("copy"),keys:[],stock:["ctrl-o"] },
+    KeyAction { id:"global.open_external_editor",name:"Open the draft in your editor",place:.Composer,act:.Run("editor"),keys:[],stock:["ctrl-g"] },
+    KeyAction { id:"global.toggle_side_conversation",name:"Switch main and side chat",place:.Composer,act:.Key("ctrl-/"),keys:["ctrl-/"],stock:["ctrl-/","ctrl-7"],also:["ctrl-7","ctrl-_","super-/"] },
+    KeyAction { id:"global.toggle_vim_mode",name:"Vim keys on or off",place:.Composer,act:.Run("vim"),keys:[],stock:[] },
+    KeyAction { id:"global.toggle_fast_mode",name:"Fast mode on or off",place:.Composer,act:.Run("fast"),keys:[],stock:[] },
+    KeyAction { id:"composer.undo",name:"Undo",place:.Editor,act:.Key("ctrl-z"),keys:["ctrl-z","super-z"],stock:["alt-z","super-z","f7"] },
+    KeyAction { id:"composer.redo",name:"Redo",place:.Editor,act:.Key("ctrl-y"),keys:["ctrl-y","super-y","ctrl-shift-z","shift-super-z"],stock:["alt-shift-z","shift-super-z","shift-f7"] },
+    KeyAction { id:"editor.move_left",name:"Left",place:.Editor,act:.Key("left"),keys:["left"],stock:["left","ctrl-b"] },
+    KeyAction { id:"editor.move_right",name:"Right",place:.Editor,act:.Key("right"),keys:["right"],stock:["right","ctrl-f"] },
+    KeyAction { id:"editor.move_up",name:"Up",place:.Editor,act:.Key("up"),keys:["up"],stock:["up","ctrl-p"],here:["ctrl-p"] },
+    KeyAction { id:"editor.move_down",name:"Down",place:.Editor,act:.Key("down"),keys:["down"],stock:["down","ctrl-n"] },
+    KeyAction { id:"editor.move_word_left",name:"Previous word",place:.Editor,act:.Key("ctrl-left"),keys:["alt-left","ctrl-left"],stock:["alt-b","alt-left","ctrl-left"] },
+    KeyAction { id:"editor.move_word_right",name:"Next word",place:.Editor,act:.Key("ctrl-right"),keys:["alt-right","ctrl-right"],stock:["alt-f","alt-right","ctrl-right"] },
+    KeyAction { id:"editor.move_line_start",name:"Start of the line",place:.Editor,act:.Key("home"),keys:["home","super-left"],stock:["home","ctrl-a","super-left"] },
+    KeyAction { id:"editor.move_line_end",name:"End of the line",place:.Editor,act:.Key("end"),keys:["end","super-right"],stock:["end","ctrl-e","super-right"] },
+    KeyAction { id:"editor.delete_backward",name:"Delete to the left",place:.Editor,act:.Key("backspace"),keys:["backspace"],stock:["backspace","shift-backspace","ctrl-h"] },
+    KeyAction { id:"editor.delete_forward",name:"Delete to the right",place:.Editor,act:.Key("delete"),keys:["delete","ctrl-d"],stock:["delete","shift-delete","ctrl-d"] },
+    KeyAction { id:"editor.delete_backward_word",name:"Delete the previous word",place:.Editor,act:.Key("ctrl-backspace"),keys:["alt-backspace","ctrl-backspace","ctrl-w"],stock:["alt-backspace","ctrl-backspace","ctrl-shift-backspace","ctrl-w","ctrl-alt-h"] },
+    KeyAction { id:"editor.delete_forward_word",name:"Delete the next word",place:.Editor,act:.Key("ctrl-delete"),keys:["alt-delete","ctrl-delete","alt-d"],stock:["alt-delete","ctrl-delete","ctrl-shift-delete","alt-d"] },
+    KeyAction { id:"editor.kill_line_start",name:"Delete to the start of the line",place:.Editor,act:.Key("super-backspace"),keys:["ctrl-u","super-backspace"],stock:["ctrl-u","super-backspace"] },
+    KeyAction { id:"editor.kill_line_end",name:"Delete to the end of the line",place:.Editor,act:.Key("super-delete"),keys:["ctrl-k","super-delete"],stock:["ctrl-k"] }
+]
+
+// Everything else that has a meaning in stock Codex or here. Stock Codex does
+// not start when two of its actions share a key, so none of these may be given.
+const RESERVED_KEYS: str = "ctrl-c ctrl-d ctrl-q ctrl-x ctrl-z ctrl-shift-z ctrl-v ctrl-alt-v ctrl-i ctrl-[ ctrl-m ctrl-_ ctrl-space ctrl-t ctrl-l ctrl-s ctrl-y ctrl-] ctrl-g ctrl-o ctrl-p ctrl-n ctrl-b ctrl-f ctrl-a ctrl-e ctrl-shift-a ctrl-h ctrl-j ctrl-k ctrl-l ctrl-u ctrl-w ctrl-r ctrl-/ ctrl-7 alt-r alt-v alt-up alt-down shift-left shift-right shift-up shift-down shift-tab f2 f3 f4 f7 f8 f9 shift-f7 super-a super-c super-x super-v super-z super-y shift-super-z super-g super-p super-s super-q super-, super-/ super-left super-right super-up super-down super-backspace super-delete alt-left alt-right"
+
+priv fn among(list: str,key: str) -> bool { !key.is_empty() && " $list ".contains(" $key ") }
+priv fn letter(name: str) -> bool { name.len() == 1 && name.byte(0) >= 'a' && name.byte(0) <= 'z' }
+priv fn split_key(key: str) -> (u8,str) {
+    let mods = 0u8
+    let rest = key.clone()
+    for (name,bit) in [("ctrl-",terminal.MOD_CTRL),("alt-",terminal.MOD_ALT),("shift-",terminal.MOD_SHIFT),("super-",terminal.MOD_SUPER)] {
+        if rest.starts_with(name) && rest.len() > name.len() { mods = mods | bit; rest = rest[name.len()..].clone() }
+    }
+    (mods,rest)
+}
+priv fn join_key(mods: u8,name: str) -> str {
+    let out = ""
+    if (mods & terminal.MOD_CTRL) != 0 { out.push("ctrl-") }
+    if (mods & terminal.MOD_ALT) != 0 { out.push("alt-") }
+    // Shift is already part of a sign such as "?".
+    if (mods & terminal.MOD_SHIFT) != 0 && (letter(name) || name.len() > 1 && name != "minus") { out.push("shift-") }
+    if (mods & terminal.MOD_SUPER) != 0 { out.push("super-") }
+    out.push(name)
+    out
+}
+const NAMED: Vec<(str,u32)> = [("enter",terminal.KEY_ENTER),("tab",terminal.KEY_TAB),("esc",terminal.KEY_ESCAPE),("backspace",terminal.KEY_BACKSPACE),("delete",terminal.KEY_DELETE),
+    ("left",terminal.KEY_LEFT),("right",terminal.KEY_RIGHT),("up",terminal.KEY_UP),("down",terminal.KEY_DOWN),("home",terminal.KEY_HOME),("end",terminal.KEY_END),
+    ("page-up",terminal.KEY_PAGE_UP),("page-down",terminal.KEY_PAGE_DOWN),("space",32),("minus",45)]
+const SIGNS: str = "!\"#$$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+priv fn letter_at(code: u32) -> str { let i = code.to_u64()-33; SIGNS[i..i+1].clone() }
+// The name Codex gives a key, or nothing when it has none.
+priv fn key_name(code: u32,mods: u8) -> str {
+    for (name,c) in NAMED { if c == code { return join_key(mods,name) } }
+    if code >= terminal.KEY_F1 && code < terminal.KEY_F1+24 { return join_key(mods,"f${code-terminal.KEY_F1+1}") }
+    if code >= 'A' && code <= 'Z' { return join_key(mods | terminal.MOD_SHIFT,letter_at(code+32)) }
+    if code > 32 && code < 127 { return join_key(mods,letter_at(code)) }
+    ""
+}
+priv fn usual_key(name: str,kind: u8) -> tui.KeyEvent {
+    let (mods,rest) = split_key(name)
+    for (known,code) in NAMED { if known == rest { return tui.KeyEvent { code,mods,kind } } }
+    if rest.len() > 1 && rest.starts_with("f") { return tui.KeyEvent { code:terminal.KEY_F1+(std.num.parse_u64(rest[1..]) ?? 1).to_u32()-1,mods,kind } }
+    tui.KeyEvent { code:rest.byte(0).to_u32(),mods,kind }
+}
+priv fn key_label(name: str) -> str {
+    let (mods,rest) = split_key(name)
+    let out = ""
+    if (mods & terminal.MOD_CTRL) != 0 { out.push("Ctrl-") }
+    if (mods & terminal.MOD_ALT) != 0 { out.push("Alt-") }
+    if (mods & terminal.MOD_SHIFT) != 0 { out.push("Shift-") }
+    if (mods & terminal.MOD_SUPER) != 0 { out.push("Cmd-") }
+    out.push(match rest { "left" => "←", "right" => "→", "up" => "↑", "down" => "↓", "page-up" => "PgUp", "page-down" => "PgDn", "minus" => "-", _ => "${std.text.upper(rest[0..1])}${rest[1..]}" })
+    out
+}
+priv fn key_labels(keys: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for key in keys { out.push(key_label(key)) }
+    std.text.join(out," / ")
+}
+
+// A plain letter would no longer reach the draft, and a few keys must work
+// whatever the settings say. Sequences of two keys only work in stock Codex.
+priv fn bindable(action: KeyAction,key: str) -> bool {
+    if action.stock.contains(key) { return true }
+    if key.contains(" ") || among("ctrl-c ctrl-q ctrl-x esc",key) { return false }
+    let (mods,rest) = split_key(key)
+    (mods & ~terminal.MOD_SHIFT) != 0 || rest.len() > 1 && rest != "minus" && rest != "space"
+}
+// One key that was given to an action, or taken from it.
+priv struct Bind { key: str, base: str, id: str, place: KeyScope, act: Act }
+priv struct Listed { id: str, keys: Vec<str>, changed: bool }
+// The settings, worked out once each time they change. A key press and a hint
+// both read this, so a hint can't name a key that does something else.
+priv struct Keymap {
+    given: Vec<Bind> = []
+    taken: Vec<Bind> = []
+    // Every action with the keys that work for it now.
+    now: Vec<Listed> = []
+    builds: u64 = 0
+}
+priv fn bind(action: KeyAction,key: str) -> Bind { Bind { key:key.clone(),base:split_key(key).1,id:action.id.clone(),place:action.place,act:action.act.clone() } }
+
+priv fn key_ids(action: KeyAction) -> Vec<str> {
+    let ids: Vec<str> = [action.id.clone()]
+    if action.id == "composer.submit" || action.id == "composer.queue" || action.id == "composer.toggle_shortcuts" { ids.push("global.${action.id[9..]}") }
+    ids
+}
+// The keys this action has instead of its usual ones. None when it keeps them.
+priv fn configured(remaps: Vec<session.Remap>,action: KeyAction) -> Option<Vec<str>> {
+    for id in key_ids(action) { for one in remaps {
+        if one.id != id { continue }
+        let out: Vec<str> = []
+        for key in one.keys { let (mods,rest) = split_key(key); let name = join_key(mods,rest); if bindable(action,name) { out.push(name) } }
+        // There must always be a way to send.
+        if out.is_empty() && (!one.keys.is_empty() || action.id == "composer.submit") { return .None }
+        return .Some(move out)
+    } }
+    .None
+}
+priv fn owner(owners: Vec<(str,str)>,key: str) -> str {
+    for (one,id) in owners { if one == key { return id.clone() } }
+    ""
+}
+// A key has one meaning. Sending chooses first, because there must always be
+// a way to send, and then the order in the settings decides.
+priv fn claim_keys(actions: Vec<KeyAction>,remaps: Vec<session.Remap>) -> Vec<(str,str)> {
+    let owners: Vec<(str,str)> = []
+    for action in actions {
+        if action.id == "composer.submit" { for key in configured(remaps,action) ?? action.keys { owners.push((key.clone(),action.id.clone())) } }
+    }
+    for one in remaps { for action in actions {
+        if one.id != action.id && one.id != "global.${action.id[(action.id.find(".") ?? 0)+1..]}" { continue }
+        for key in configured(remaps,action) ?? [] { if owner(owners,key).is_empty() { owners.push((key.clone(),action.id.clone())) } }
+    } }
+    owners
+}
+// The keys that work for an action whose keys were changed.
+priv fn remap_action(mut map: Keymap,owners: Vec<(str,str)>,action: KeyAction,keys: Vec<str>) -> Vec<str> {
+    let list: Vec<str> = []
+    for key in keys { if owner(owners,key) == action.id && !list.contains(key) { list.push(key.clone()); map.given.push(bind(action,key)) } }
+    // Stock Codex can't have these for it, so they are not in its
+    // settings and stay until the action is off.
+    if !keys.is_empty() { for key in action.keys { if !action.stock.contains(key) && owner(owners,key).is_empty() { list.push(key.clone()) } } }
+    for key in action.keys { if !list.contains(key) { map.taken.push(bind(action,key)) } }
+    for key in action.also { if !list.contains(key) { map.taken.push(bind(action,key)) } }
+    list
+}
+priv fn compile_keys(actions: Vec<KeyAction>,remaps: Vec<session.Remap>) -> Keymap {
+    let map = Keymap {}
+    let owners = claim_keys(actions,remaps)
+    for action in actions {
+        let found = configured(remaps,action)
+        let list = Listed { id:action.id.clone(),keys:[],changed:found is .Some(_) }
+        if found is .Some(keys) { list.keys = remap_action(mut map,owners,action,keys) }
+        else {
+            for key in action.keys { let by = owner(owners,key); if by.is_empty() || by == action.id { list.keys.push(key.clone()) } }
+        }
+        map.now.push(move list)
+    }
+    map
+}
+priv fn same_keys(a: Vec<session.Remap>,b: Vec<session.Remap>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].id != b[i].id || a[i].keys != b[i].keys { return false } }
+    true
+}
+// The only way to change the keys of a conversation.
+priv fn set_keys(mut w: Workspace,remaps: Vec<session.Remap>) {
+    let builds = w.keymap.builds
+    w.prefs.keys = remaps.clone()
+    w.keymap = compile_keys(ACTIONS,remaps)
+    w.keymap.builds = builds+1
+}
+priv fn changed(w: Workspace,id: str) -> bool {
+    for one in w.keymap.now { if one.id == id { return one.changed } }
+    false
+}
+// The keys that work for it now.
+priv fn keys_of(w: Workspace,id: str) -> Vec<str> {
+    for one in w.keymap.now { if one.id == id { return one.keys.clone() } }
+    []
+}
+priv fn applies(w: Workspace,place: KeyScope) -> bool {
+    if place == .Voice { return w.menu != NEW_KEY }
+    if w.a.prefix { return false }
+    if place == .Editor { return !editor_field(w).is_empty() }
+    composing(w)
+}
+
+priv enum Route { Pass, Drop, Press(tui.KeyEvent), Run(str) }
+
+// The list under the draft keeps its keys, and a command runs with Enter.
+priv fn plain_enter(w: Workspace) -> bool {
+    let text = w.prompt.text()
+    w.inline_menu != .None || commands.is_command(text) && !text.contains("\n")
+}
+// A usual key whose action has moved away.
+priv fn taken_route(w: Workspace,b: Bind,k: tui.KeyEvent) -> Route {
+    if b.place == .Voice { return if given_away(w,b.key) { .Pass } else { .Drop } }
+    if plain_enter(w) { return .Pass }
+    if b.id == "composer.submit" { return if changed(w,"editor.insert_newline") { .Drop } else { .Press(usual_key("shift-enter",k.kind)) } }
+    if b.id == "composer.queue" && !w.a.busy { return .Pass }
+    if b.id == "chat.interrupt_turn" && (!w.a.busy && !session.recapping(w.a) || w.select.selection || w.prompt.marked() || w.prefs.on(.Vim) && !w.vim_normal) { return .Pass }
+    if b.id == "composer.toggle_shortcuts" { return if draft_free(w) && k.kind == terminal.KEY_PRESS { .Run("?") } else { .Pass } }
+    .Drop
+}
+priv fn find_route(w: Workspace,k: tui.KeyEvent,voice: bool) -> Route {
+    if w.keymap.given.is_empty() && w.keymap.taken.is_empty() { return .Pass }
+    let key = key_name(k.code,k.mods)
+    if key.is_empty() { return .Pass }
+    let base = split_key(key).1
+    for b in w.keymap.given {
+        // Ctrl or Alt may come up before the key itself.
+        let released = voice && k.kind == terminal.KEY_RELEASE && b.base == base
+        if (b.place == .Voice) != voice || b.key != key && !released || !applies(w,b.place) { continue }
+        return match b.act {
+            .Run(name) => if k.kind == terminal.KEY_PRESS { .Run(name.clone()) } else { .Drop }
+            .Key(usual) => .Press(usual_key(usual,k.kind))
+        }
+    }
+    for b in w.keymap.taken {
+        if (b.place == .Voice) != voice || b.key != key || !applies(w,b.place) { continue }
+        return taken_route(w,b,k)
+    }
+    .Pass
+}
+// F8 or F9 now belongs to something that is not about voice.
+priv fn given_away(w: Workspace,key: str) -> bool {
+    for b in w.keymap.given { if b.place != .Voice && b.key == key { return true } }
+    false
+}
+priv fn run_key(mut w: Workspace,name: str) {
+    w.a.hint = ""
+    if name == "queue" { if w.a.busy { submit(mut w,true) } else { primary_action(mut w) } }
+    else if name == "stop" { stop(mut w,true) }
+    else if name == "?" { paste(mut w,name) }
+    else if !blocked(mut w,name) { execute(mut w,name) }
+}
+// What the rest of the workspace gets to see. None when nothing is left to do.
+priv fn translate(mut w: Workspace,ev: terminal.Event,voice: bool) -> Option<terminal.Event> {
+    let terminal.Event.Key { code,mods,kind,key,us_key } = ev else { return .Some(ev) }
+    let physical = if key == 0 { code } else { key }
+    if voice {
+        // The key that opened a hold also ends it, whatever else is down by then.
+        if holding(w) && kind != terminal.KEY_PRESS && physical == w.talk.key { return .Some(terminal.Event.Key { code:TALK_KEY,mods:0,kind,key:TALK_KEY,us_key:.None }) }
+        if !holding(w) && kind == terminal.KEY_PRESS { w.talk.key = physical }
+    }
+    match find_route(w,tui.KeyEvent { code,mods,kind },voice) {
+        .Pass => .Some(ev)
+        // One hold at a time. A second key for the same action waits for it.
+        .Press(k) if voice && k.code == TALK_KEY && holding(w) && physical != w.talk.key => .None
+        .Press(k) => .Some(terminal.Event.Key { code:k.code,mods:k.mods,kind:k.kind,key:k.code,us_key:.None })
+        .Run(name) => { run_key(mut w,name); .None }
+        .Drop => { if kind == terminal.KEY_PRESS { w.a.hint = "This key was changed    /keymap" }; .None }
+    }
+}
+
+// The key to name in a hint. Nothing when no key does it.
+priv fn key_for(w: Workspace,id: str) -> str {
+    for one in w.keymap.now { if one.id == id { return if one.keys.is_empty() { "" } else { key_label(one.keys[0]) } } }
+    ""
+}
+// The same where a sign stands for Enter and Tab.
+priv fn key_sign(w: Workspace,id: str) -> str { key_for(w,id).replace("Enter","↵").replace("Tab","⇥") }
+// A row of the shortcuts. It keeps its own words for the keys until one of them
+// changes, and goes away when no key is left.
+priv fn key_row_for(w: Workspace,ids: Vec<str>,usual: str,does: str) -> str {
+    let same = true
+    let names: Vec<str> = []
+    for id in ids {
+        let name = key_for(w,id)
+        let action = find_action(id) ?? { continue }
+        if action.keys.is_empty() || name != key_label(action.keys[0]) { same = false }
+        if !name.is_empty() { names.push(name) }
+    }
+    if same { "$usual|$does" } else if names.is_empty() { "" } else { "${std.text.join(names," / ")}|$does" }
+}
+// What sends the draft as it is now.
+priv fn send_sign(w: Workspace) -> str { if plain_enter(w) { "↵" } else { key_sign(w,"composer.submit") } }
+priv fn with_key(key: str,text: str) -> str { if key.is_empty() { text.clone() } else { "$key $text" } }
+priv fn undo_key(w: Workspace) -> str { if changed(w,"composer.undo") { key_for(w,"composer.undo") } else { key_hint(w,"Cmd-Z","Ctrl-Z") } }
+// What stops Codex from anywhere. Ctrl-C always does.
+priv fn stop_key(w: Workspace) -> str { let key = key_for(w,"chat.interrupt_turn"); if key.is_empty() { "Ctrl-C" } else { key } }
+priv fn newline_tip(w: Workspace) -> str {
+    let key = key_sign(w,"editor.insert_newline")
+    if key.is_empty() { "" } else { "$key New line" }
+}
+priv fn current_keys(w: Workspace,id: str) -> str {
+    let keys = keys_of(w,id)
+    if !keys.is_empty() { return key_labels(keys) }
+    if changed(w,id) { "Off" } else { "No key" }
+}
+
+priv fn list_keys(mut w: Workspace) {
+    let list: Vec<session.Choice> = []
+    for action in ACTIONS {
+        list.push(session.Choice { label:action.name.clone(),description:"${current_keys(w,action.id)}${if changed(w,action.id) { "   changed" } else { "" }}",value:action.id.clone() })
+    }
+    open(mut w,KEYS,move list)
+}
+priv fn find_action(id: str) -> Option<KeyAction> {
+    for action in ACTIONS { if action.id == id { return .Some(action.clone()) } }
+    .None
+}
+priv fn ask_key(mut w: Workspace,id: str) {
+    let action = find_action(id) ?? { return }
+    w.key_id = id.clone()
+    let changed = changed(w,id)
+    let text = "${action.name}\n\nNow   ${current_keys(w,id)}"
+    if changed && !action.keys.is_empty() { text.push("\nUsually   ${key_labels(action.keys)}") }
+    text.push("\n\nThis also changes the key in stock Codex.")
+    let list: Vec<session.Choice> = [session.Choice { label:"Press a new key",description:move text,value:"set" }]
+    if !keys_of(w,id).is_empty() { list.push(session.Choice { label:"Press one more key",description:"",value:"add" }) }
+    if id != "composer.submit" && (changed || !action.keys.is_empty()) { list.push(session.Choice { label:"Turn off",description:"",value:"off" }) }
+    if changed { list.push(session.Choice { label:"Back to the usual key",description:"",value:"usual" }) }
+    open(mut w,KEY,move list)
+}
+priv fn await_key(mut w: Workspace,why: str = "") {
+    let action = find_action(w.key_id) ?? { return }
+    let text = "${if w.key_more { "One more key for" } else { "The new key for" }} “${action.name}”.\n\n${if why.is_empty() { "Use Ctrl or Alt with a key, or a function key." } else { why.clone() }}"
+    open(mut w,NEW_KEY,[session.Choice { label:"Cancel",description:move text }])
+}
+priv fn choose_key(mut w: Workspace,value: str) {
+    let action = find_action(w.key_id) ?? { return }
+    if value == "set" || value == "add" { w.key_more = value == "add"; await_key(mut w); return }
+    if value == "off" { engine.write_keys(mut w.a,action.id,.Some([]),"${action.name}: off"); return }
+    // The usual key may have gone to something else in the meantime.
+    for key in action.stock {
+        let user = key_user(w,action,key)
+        if !user.is_empty() { w.a.hint = "${key_label(key)} now belongs to “$user”. Change that first"; return }
+    }
+    engine.write_keys(mut w.a,action.id,.None,"${action.name}: usual key")
+}
+// Which other changed action has this key, also as a part of a sequence.
+priv fn key_user(w: Workspace,action: KeyAction,key: str) -> str {
+    for one in w.prefs.keys {
+        if one.id == action.id { continue }
+        for keys in one.keys { if among(keys,key) { return if find_action(one.id) is .Some(other) { other.name.clone() } else { one.id.clone() } } }
+    }
+    ""
+}
+priv fn key_issue(w: Workspace,action: KeyAction,key: str) -> str {
+    if key.is_empty() { return "Codex has no name for this key." }
+    let label = key_label(key)
+    let user = key_user(w,action,key)
+    if !user.is_empty() { return "$label already belongs to “$user”." }
+    if action.stock.contains(key) { return "" }
+    for other in ACTIONS { if other.id != action.id && (other.stock.contains(key) || other.keys.contains(key)) { return "$label is the usual key for “${other.name}”." } }
+    if among(RESERVED_KEYS,key) { return "$label already does something in Forel or in stock Codex." }
+    let (mods,rest) = split_key(key)
+    let function = rest.len() > 1 && rest.starts_with("f")
+    if !function && (mods & ~terminal.MOD_SHIFT) == 0 { return "$label is needed for writing. Use Ctrl or Alt with a key, or a function key." }
+    ""
+}
+// What an action keeps when it gets one more key. The settings are shared, so
+// this is all that works for it here or in stock Codex, except what belongs to
+// another action. Enter sends, although stock Codex also lists it for a new line.
+priv fn more_keys(w: Workspace,action: KeyAction) -> Vec<str> {
+    let out: Vec<str> = []
+    let before = changed(w,action.id)
+    for key in if before { keys_of(w,action.id) } else { action.stock } {
+        if !action.stock.contains(key) && action.keys.contains(key) || !before && action.here.contains(key) { continue }
+        let other = for one in w.keymap.now { if one.id != action.id && one.keys.contains(key) { break true } } else { false }
+        if !other { out.push(key.clone()) }
+    }
+    out
+}
+// What the settings list for it, under its own name or the one it shares.
+priv fn listed_keys(w: Workspace,action: KeyAction) -> Vec<str> {
+    for id in key_ids(action) { for one in w.prefs.keys { if one.id == id { return one.keys.clone() } } }
+    []
+}
+// The same in the order of the settings, with what only works in stock Codex.
+// Enter that sends here only for want of another key is not written for both.
+priv fn kept_keys(w: Workspace,action: KeyAction) -> Vec<str> {
+    let work = more_keys(w,action)
+    let out: Vec<str> = []
+    let listed = listed_keys(w,action)
+    for key in listed {
+        let (mods,rest) = split_key(key)
+        let name = join_key(mods,rest)
+        if key.contains(" ") { out.push(key.clone()) } else if work.contains(name) && !out.contains(name) { out.push(move name) }
+    }
+    if listed.is_empty() { for key in work { if !out.contains(key) { out.push(key.clone()) } } }
+    out
+}
+// Send can have two strokes in stock Codex. One that starts with Ctrl-X must
+// not do something else here.
+priv fn chord_sends(w: Workspace,code: u32) -> bool {
+    let action = find_action("composer.submit") ?? { return false }
+    let name = key_name(code,0)
+    !name.is_empty() && listed_keys(w,action).contains("ctrl-x $name")
+}
+priv fn take_key(mut w: Workspace,k: tui.KeyEvent) {
+    if k.kind != terminal.KEY_PRESS { return }
+    let action = find_action(w.key_id) ?? { return }
+    if k.code == terminal.KEY_ESCAPE { leave_picker(mut w); return }
+    // Shift or Ctrl alone arrives as a key of its own.
+    if k.code >= 57440 && k.code < 57460 { return }
+    let key = key_name(k.code,k.mods)
+    let why = key_issue(w,action,key)
+    if !why.is_empty() { await_key(mut w,why); return }
+    let keys: Vec<str> = []
+    if w.key_more {
+        keys = kept_keys(w,action)
+        for one in keys { if one == key { leave_picker(mut w); return } }
+    }
+    keys.push(key.clone())
+    dismiss(mut w)
+    engine.write_keys(mut w.a,action.id,.Some(move keys),"${action.name}: ${key_label(key)}")
+}
+// The list opens once Codex has said what the keys are now.
+priv fn sync_keys(mut w: Workspace) -> bool {
+    if !w.a.keys_changed { return false }
+    for call in w.a.rpc { if call.context == "keys" { return false } }
+    w.a.keys_changed = false
+    let keys = w.a.keymap.clone()
+    set_keys(mut w,keys)
+    if w.keys_wanted { w.keys_wanted = false; w.a.hint = ""; if w.menu.is_empty() || w.menu == SETTINGS_MENU { w.from = way_back(w); list_keys(mut w) } }
+    true
+}

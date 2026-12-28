@@ -1,0 +1,32 @@
+
+  ‹ Back  Usage
+
+                  Context   12.4k of 128k   10%                         Context per turn   latest +3.5k                   ▌
+                                                                                                                          ▌
+                  ████▏█████████████████████████████████████████         12.4k                                █████       ▌
+                  ■ Cached                       6,400                                                  ▂▂▂▂▂ █████       ▌
+                  ■ New                          3,900                                            █████ █████ █████       ▌
+                  ■ Output                       2,112                    6.2k        ▁▁▁▁▁ █████ █████ █████ █████       ▌
+                  ■ Free                       115,588                                █████ █████ █████ █████ █████
+                                                                             0  █████ █████ █████ █████ █████ █████
+
+
+                  Tokens in this thread   14,726                        Subagents   71,600, not counted above
+
+                  Input                         12,520                  Atlas   ████████████████▌               18,200
+                  Output                         2,206                  Nova    ████████████████████▎           22,400
+                  Cached input                   8,192                  Vega    ████████████████████████████    31,000
+                  Reasoning                        930
+                  Cache writes                       —
+
+                  Cached is in input, reasoning in output.
+
+
+                  Estimated by OpenAI   3.42 credits   $0.14
+
+                  gpt-5.4  High       ██████████████████████████████      2.90    12.1k tokens
+                  gpt-5.4  Low  Fast  █████▍                              0.52     2.6k tokens
+
+  r Refresh   d 30 days   g By model   a Daily                                                                                 ← → Sections
+  Code   ▷ Replay   OpenAI gpt-5.4 high   10% context   14.7k tokens
+

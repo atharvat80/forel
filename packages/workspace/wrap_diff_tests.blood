@@ -1,0 +1,206 @@
+namespace desk
+
+// Diffs whose long lines go on below.
+priv const OLD: str = "\tlet first = 日本語(\"some text that is long enough to need several rows\", 👩‍🚀, e\u{301}nd)  "
+priv fn new_line() -> str { "\tlet second = 日本語(\"${paint.repeat("words and ",30)}\", ${paint.repeat("x",150)}, 👩‍🚀)" }
+priv fn long_patch() -> str { TWO_FILES.replace("old line",OLD).replace("new line",new_line()) }
+// The rows of one side of a line, put together.
+priv fn side_text(b: Bench,head: u64,left: bool) -> str {
+    let out = ""
+    let i = head
+    while i < b.w.view.doc.lines.len() && b.w.view.doc.lines[i].head == head {
+        if review.side(b.w.view.doc,i,left) is .Some(side) { out.push(side.text) }
+        i += 1
+    }
+    out
+}
+priv fn line_at(b: Bench,old: u64,now: u64) -> u64 {
+    for i in 0..b.w.view.doc.lines.len() {
+        let line = b.w.view.doc.lines[i]
+        if (old == 0 || line.old == old) && (now == 0 || line.new_line == now) { return i }
+    }
+    assert old == 1000
+    0
+}
+
+test "a wrapped diff shows every character at any width" {
+    for layout in ["Unified","Split"] {
+        for cols in [36u64,60,100,170] {
+            let b = diff_bench(cols,layout,long_patch())
+            let split = b.w.view.doc.split
+            let at = line_at(b,9,0)
+            let now = if split { at } else { line_at(b,0,9) }
+            assert side_text(b,at,true) == OLD && side_text(b,now,false) == new_line()
+            assert b.w.view.doc.long && b.w.view.doc.max_pan == 0
+            for r in b.w.view.doc.rows {
+                assert paint.width(paint.row_text(r)) <= paint.max(b.w.view.doc.width,20) || !r.wrapped
+                if r.wrapped { assert !paint.row_text(r).contains("…") }
+            }
+            let row = paint.row_text(b.w.view.doc.rows[now+1])
+            // The number stands once, the sign on every row.
+            assert !row.contains("9 +") && row.contains("+")
+        }
+    }
+}
+
+test "a long word starts beside its indent and not below it" {
+    let long = "        ${paint.repeat("x",300)}"
+    let b = diff_bench(100,"Unified",TWO_FILES.replace("new line",long))
+    let at = line_at(b,0,9)
+    assert paint.row_text(b.w.view.doc.rows[at]).contains("        xxx") && side_text(b,at,false) == long
+}
+
+test "changed words stay marked where a line wraps" {
+    let start = paint.repeat("same ",40)
+    let b = diff_bench(60,"Unified",TWO_FILES.replace("old line","${start}before tail").replace("new line","${start}after tail"))
+    let at = line_at(b,0,9)
+    let marked = ""
+    for i in at+1..b.w.view.doc.rows.len() {
+        if b.w.view.doc.lines[i].head != at { break }
+        for p in b.w.view.doc.rows[i].parts { if p.on == .AddedWord { marked.push(p.text) } }
+    }
+    assert marked == "after"
+}
+
+test "copying a wrapped line adds no breaks" {
+    for layout in ["Unified","Split"] {
+        let b = diff_bench(100,layout,long_patch())
+        let first = line_at(b,8,8)
+        let last = line_at(b,10,10)
+        b.w.doc_select.start_row = first
+        b.w.doc_select.end_row = last
+        b.w.doc_select.start_col = 0
+        b.w.doc_select.end_col = 99
+        b.w.doc_select.selected = true
+        b.w.view.left = false
+        copy(mut b.w)
+        assert b.w.copying() == (if layout == "Split" { "keep\n${new_line()}\ntail" } else { "keep\n$OLD\n${new_line()}\ntail" })
+        if layout == "Split" {
+            // The old side is shorter. Its blank rows add nothing.
+            b.w.doc_select.selected = true
+            b.w.view.left = true
+            copy(mut b.w)
+            assert b.w.copying() == "keep\n$OLD\ntail"
+        }
+    }
+}
+
+test "dragging inside a wrapped row copies what is under the pointer" {
+    let b = diff_bench(60,"Unified",TWO_FILES.replace("new line","${paint.repeat("a",47)}bcdefg"))
+    let at = line_at(b,0,9)+1
+    let s = b.draw()
+    let y = at-b.w.view.top+2
+    let side = review.side(b.w.view.doc,at,false) ?? review.Side {}
+    let x = b.w.doc_left+4+side.x
+    let want = side.text[1..3].clone()
+    mouse(mut b.w,s,terminal.MOUSE_PRESS,0,x+1,y)
+    mouse(mut b.w,s,terminal.MOUSE_DRAG,0,x+2,y)
+    mouse(mut b.w,s,terminal.MOUSE_RELEASE,0,x+2,y)
+    copy(mut b.w)
+    let (shown,_) = selected(b.w,at,true)
+    assert b.w.copying() == want && shown == want
+}
+
+test "a comment on a wrapped line shows once, below all of it, and stays current" {
+    for layout in ["Unified","Split"] {
+        let b = diff_bench(100,layout,long_patch())
+        let at = line_at(b,0,9)
+        b.note(at+1,"Shorter please")
+        assert b.w.a.book.comments[0].quote == "+${new_line()}" && b.w.a.book.comments[0].position == 9
+        let shown = 0u64
+        for i in 0..b.w.view.doc.rows.len() {
+            if thread(b.w,i).is_empty() { continue }
+            shown += 1
+            assert b.w.view.doc.lines[i].head == at && b.w.view.doc.lines[i+1].head != at
+        }
+        assert shown == 1
+        revalidate(mut b.w)
+        assert !b.w.a.book.comments[0].outdated && b.w.a.book.comments[0].checked
+        // Also when checked against the wrapped page itself.
+        let c = b.w.a.book.comments[0].clone()
+        review.reconcile(mut c,b.w.view.doc)
+        assert !c.outdated
+    }
+}
+
+test "w switches between wrapping and moving sideways and keeps the line" {
+    let b = diff_bench(100,"Unified",long_patch())
+    let last = line_at(b,10,10)
+    b.w.view.cursor = last
+    let s = b.draw()
+    assert reads(s,"w Scroll sideways") && !reads(s,"Pan")
+    let before = b.w.view.doc.rows.len()
+    b.tap('w')
+    let t = b.draw()
+    assert b.w.prefs.value(.DiffLines) == "Scroll" && b.w.prefs.dirty && b.w.view.doc.rows.len() < before
+    assert reads(t,"← → Pan 0   w Wrap") && b.w.view.doc.lines[b.w.view.cursor].new_line == 10
+    b.tap(terminal.KEY_RIGHT)
+    let _ = b.draw()
+    assert b.w.view.pan == 5
+    b.tap('w')
+    let _ = b.draw()
+    assert b.w.view.pan == 0 && b.w.view.doc.rows.len() == before && b.w.view.cursor == last
+    // Nothing is too long here, so there is nothing to switch.
+    let c = diff_bench(100,"Unified")
+    assert !reads(c.draw(),"w Scroll")
+}
+
+test "sideways scrolling moves a cut diff and leaves a wrapped one alone" {
+    let b = diff_bench(100,"Unified",long_patch(),"Scroll")
+    let s = b.draw()
+    mouse(mut b.w,s,terminal.MOUSE_SCROLL_RIGHT,0,20,5)
+    mouse(mut b.w,s,terminal.MOUSE_SCROLL_RIGHT,0,20,5)
+    assert b.w.view.pan == 6
+    mouse(mut b.w,s,terminal.MOUSE_SCROLL_LEFT,0,20,5)
+    assert b.w.view.pan == 3
+    for _ in 0..500 { mouse(mut b.w,s,terminal.MOUSE_SCROLL_RIGHT,0,20,5) }
+    assert b.w.view.pan == b.w.view.doc.max_pan
+    let c = diff_bench(100,"Unified",long_patch())
+    let t = c.draw()
+    mouse(mut c.w,t,terminal.MOUSE_SCROLL_RIGHT,0,20,5)
+    assert c.w.view.pan == 0
+    // Beside the chat, only over the diff.
+    let d = diff_bench(170,"Unified",long_patch(),"Scroll")
+    let u = d.draw()
+    assert d.w.divider > 0
+    mouse(mut d.w,u,terminal.MOUSE_SCROLL_RIGHT,0,5,5)
+    assert d.w.view.pan == 0
+    mouse(mut d.w,u,terminal.MOUSE_SCROLL_RIGHT,0,d.w.divider+10,5)
+    assert d.w.view.pan == 3
+}
+
+test "a new width keeps the cursor on its line and reads the patch once" {
+    let b = diff_bench(100,"Unified",long_patch())
+    b.w.view.cursor = line_at(b,10,10)
+    let _ = b.draw()
+    for cols in [60u64,36,140] {
+        let parses = b.w.view.doc.parses
+        b.cols = cols
+        let _ = b.draw()
+        let _ = b.draw()
+        assert b.w.view.doc.lines[b.w.view.cursor].new_line == 10 && b.w.view.doc.parses == parses+1
+        assert b.w.view.cursor >= b.w.view.top && b.w.view.cursor < b.w.view.top+b.w.view.height
+    }
+}
+
+test "a line taller than the window can be read to its end" {
+    let b = diff_bench(60,"Unified",TWO_FILES.replace("new line","${paint.repeat("word ",2000)}finish"))
+    let at = line_at(b,0,9)
+    let _ = b.draw()
+    assert line_at(b,10,10)-at > b.w.view.height
+    let found = false
+    for _ in 0..400 {
+        b.tap(terminal.KEY_DOWN)
+        if reads(b.draw(),"finish") { found = true; break }
+    }
+    assert found && b.w.view.doc.lines[b.w.view.cursor].new_line == 9
+}
+
+test "a wrapped line keeps its text once however many rows it takes" {
+    let b = diff_bench(60,"Unified",TWO_FILES.replace("new line",paint.repeat("abcdefgh",12000)))
+    let at = line_at(b,0,9)
+    assert side_text(b,at,false).len() == 96000
+    let held = 0u64
+    for line in b.w.view.doc.lines { held += line.left.len()+line.right.len() }
+    assert held < 97000
+}

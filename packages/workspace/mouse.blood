@@ -1,0 +1,321 @@
+namespace desk
+
+// The answers to a request, and what can be reached while it waits.
+priv fn request_click(mut w: Workspace,hit: paint.Hit) -> bool {
+    let action = hit.action
+    if action == .CopyAnswer && engine.asking(w.a) { copy_answers(mut w); return true }
+    let shared = action == .Fold || action == .Summary || action == .Pin || action == .Stop
+    let harmless = shared || action == .More || action == .MoreOffers || action == .ApprovalRaw
+    if !ready(w) && !harmless { return true }
+    if docked(w) && action is .Team(_) { team_click(mut w,hit); return true }
+    if engine.asking(w.a) && question_click(mut w,action,hit.index) { return true }
+    let reading = shared || action == .ShowAgents || action == .ShowAgent || action is .Team(_)
+    if docked(w) && reading { return false }
+    decide(mut w,action.name())
+    true
+}
+priv fn question_click(mut w: Workspace,action: paint.Action,i: u64) -> bool {
+    if action == .Answer { pick_answer(mut w,i); return true }
+    if action == .AnswerOwn { if typed_over(mut w) { w.a.answer = "" }; return true }
+    if action != .AnswerNote { return false }
+    if engine.takes_note(w.a,w.answer.text()) { note_answer(mut w) }
+    true
+}
+priv fn picture_click(mut w: Workspace,action: paint.Action,i: u64) -> bool {
+    if action == .ImageOpen { open_original(mut w,i); return true }
+    if w.diagrams.images.expanded > 0 && !priority_menu(w) { if action == .Dismiss { w.diagrams.images.expanded = 0 }; return true }
+    if action == .Image { open_image(mut w,i); return true }
+    if action == .SourceView { toggle_chart(mut w,i); return true }
+    if action == .Expand { expand(mut w,i); return true }
+    if w.diagrams.expanded > 0 && !priority_menu(w) { if action == .Dismiss { w.diagrams.expanded = 0 }; return true }
+    false
+}
+priv fn menu_click(mut w: Workspace,action: paint.Action,i: u64) {
+    if action == .Dismiss { leave_picker(mut w) }
+    else if w.menu == VIEW_SOURCE_MENU && copies(action) { source_action(mut w,action) }
+    else if action == .AskText && asks_text(w.menu) { choose(mut w,false) }
+    else if action == .UseName { use_suggestion(mut w) }
+    else if action == .Search { w.picker.editing = true }
+    else if action == .Back { back(mut w) }
+    else if action == .Retry { retry(mut w) }
+    else if action == .Category { category(mut w,i) }
+    else if w.menu == QUEUE_MENU && (action == .QueueRemove || action == .QueueSend) { queue_item(mut w,i,action) }
+    else if action == .Choose && i < w.order.len() { w.picker.editing = false; w.selected = i; choose(mut w,false) }
+}
+priv fn writing_click(mut w: Workspace,action: paint.Action) {
+    if action == .NoteSave { save_note(mut w) }
+    else if action == .NoteDelete { w.feedback.selected = w.feedback.index; annotation(mut w,"delete") }
+    else if action == .NoteCancel { key(mut w,tui.KeyEvent { code: terminal.KEY_ESCAPE }) }
+    else { w.a.hint = "Save or cancel your comment first" }
+}
+priv fn feedback_click(mut w: Workspace,action: paint.Action,i: u64) {
+    if action == .BackDoc { w.feedback.open = false }
+    else if action == .Feedback(.Plan) || action == .Feedback(.Diff) { open_review_target(mut w,action == .Feedback(.Plan)) }
+    else if action == .KeepGroup { keep_group(mut w) }
+    else if action == .Feedback(.Item) || action == .Feedback(.Toggle) {
+        if w.feedback.selected != i { w.feedback.scroll = 0 }
+        w.feedback.selected = i
+        if action == .Feedback(.Toggle) { annotation(mut w,"check") }
+    }
+    else if action == .Fix || action == .Discuss { preview_feedback(mut w,action == .Fix) }
+    else { annotation(mut w,action.name()) }
+}
+priv fn editing_click(mut w: Workspace,action: paint.Action) {
+    if action == .Save { save(mut w) }
+    else if action == .Preview || action == .BackDoc && w.view.preview { toggle_preview(mut w) }
+    else if action == .Cancel || action == .BackDoc { cancel_edit(mut w) }
+}
+priv fn chat_click(mut w: Workspace,hit: paint.Hit,x: u64) -> bool {
+    let action = hit.action
+    let i = hit.index
+    if action == .AnswerQuestion && i < w.a.entries.len() {
+        let id = w.a.entries[i].question_key.clone()
+        show_question(mut w,id)
+    } else if action == .Complete { w.selected = i; complete(mut w,false) }
+    else if action == .Focus || action == .Cursor {
+        w.a.focus = .Chat
+        if action == .Cursor { let _ = editor_pointer(mut w,hit,terminal.MOUSE_PRESS,x,hit.y) }
+    } else if action == .FindNext || action == .FindPrevious { find_step(mut w,action == .FindPrevious) }
+    else if action == .FindClose { w.find.open = false }
+    else if action == .Summary { fold_summary(mut w,i) }
+    else if action == .Fold { fold(mut w,i) }
+    else if action == .Pin { w.jump_entry = i+1 }
+    else if action == .ShowAgents { w.pane_action = "agents" }
+    else if action == .ShowAgent || action is .Team(_) { team_click(mut w,hit) }
+    else if action == .Follow { w.a.following = true }
+    else { return false }
+    true
+}
+priv fn draft_click(mut w: Workspace,action: paint.Action,i: u64) -> bool {
+    if action == .Mode { toggle_mode(mut w) }
+    else if action == .Send { primary_action(mut w) }
+    else if action == .Enqueue && w.a.busy { submit(mut w,true) }
+    else if action == .QueueEdit || action == .QueueSend || action == .QueueRemove { queue_action(mut w,i,action) }
+    else if action == .Files { attachments(mut w) }
+    else if action == .RemoveImage { remove_image(mut w,i) }
+    else { return false }
+    true
+}
+priv fn plan_click(mut w: Workspace,action: paint.Action,i: u64) -> bool {
+    if action == .Edit { edit(mut w) }
+    else if action == .Versions { versions(mut w) }
+    else if action == .Apply { implement(mut w) }
+    else if action == .OpenPlan || action == .ReadPlan || action == .EditEntry || action == .ApplyEntry || action == .NoteEntry {
+        open_plan(mut w,i)
+        if action == .EditEntry { edit(mut w) }
+        if action == .ApplyEntry { implement(mut w) }
+        if action == .NoteEntry { start_comment(mut w) }
+    } else if action == .ImplementReady { implement_ready(mut w) }
+    else if action == .KeepPlanning { if !w.a.planning { mode(mut w,true) }; focus_doc(mut w,false) }
+    else if action == .Adopt { adopt(mut w,i) }
+    else if action == .NewerPlan { let at = session.latest(w.a,.Plan); open_plan(mut w,at) }
+    else { return false }
+    true
+}
+priv fn comment_click(mut w: Workspace,action: paint.Action,i: u64) -> bool {
+    if action == .SendNotes { send_notes(mut w) }
+    else if action == .SendReady { open_plan(mut w,i); send_notes(mut w) }
+    else if action == .EditNote { edit_note(mut w,i) }
+    else if action == .Comment { start_comment(mut w) }
+    else if action == .AddNote { w.view.cursor = i; w.view.missing = false; start_comment(mut w) }
+    else { return false }
+    true
+}
+priv fn diff_click(mut w: Workspace,action: paint.Action,i: u64) -> bool {
+    if action == .ChangedFile { open_file_diff(mut w,i/4096,i%4096) }
+    else if action == .FoldFile { fold_file(mut w,i) }
+    else if action == .Changes || action == .NoteDiff {
+        open_diff(mut w,i)
+        if action == .NoteDiff { start_comment(mut w) }
+    } else if action == .FilesList { diff_files(mut w) }
+    else if action == .DiffLayout { simple(mut w,DIFF_LAYOUT_MENU,"Auto|Unified|Split"); show_current(mut w) }
+    else if action == .RefreshTree { w.load.diff = true }
+    else if action == .TreeDiff || action == .TurnDiff {
+        let at = w.view.entry
+        open_diff(mut w,at,action == .TreeDiff)
+    } else if action == .Prev || action == .Next { jump(mut w,false,action == .Prev) }
+    else if action == .Worktree { execute(mut w,"diff") }
+    else { return false }
+    true
+}
+priv fn click(mut w: Workspace, hit: paint.Hit, x: u64) {
+    let action = hit.action
+    let i = hit.index
+    if action == .None || action == .Inside || action == .Suggestions { return }
+    // The microphone can be turned off whatever else is open.
+    if action == .VoiceMute { switch_mute(mut w); return }
+    if action == .VoiceStop { voice_command(mut w,"stop"); return }
+    if action == .Reach { focus_doc(mut w,false); return }
+    if !priority_menu(w) && (!w.a.requests.is_empty() && reachable(w) || w.a.focus == .Confirm) && request_click(mut w,hit) { return }
+    if action is .Side(what) { w.side_action = what.name(); return }
+    if picture_click(mut w,action,i) { return }
+    if !w.menu.is_empty() { menu_click(mut w,action,i); return }
+    if action == .Spelling { suggest(mut w,i); return }
+    if action == .Stop { stop(mut w); return }
+    if !w.feedback.writing.is_empty() { writing_click(mut w,action); return }
+    if w.feedback.open { feedback_click(mut w,action,i); return }
+    if w.a.focus == .Editing { editing_click(mut w,action); return }
+    page_click(mut w,hit,x)
+}
+// Nothing is open over the page. What no part of it knows is a command.
+priv fn page_click(mut w: Workspace,hit: paint.Hit,x: u64) {
+    let action = hit.action
+    let i = hit.index
+    if chat_click(mut w,hit,x) || draft_click(mut w,action,i) { return }
+    if plan_click(mut w,action,i) || comment_click(mut w,action,i) || diff_click(mut w,action,i) { return }
+    if action == .BackDoc { close_doc(mut w) }
+    else if action is .UsagePage(what) { usage_click(mut w,what) }
+    else if action == .EditFile { edit_file(mut w) }
+    else if action == .ExpandView { focus_doc(mut w,true); expand_view(mut w) }
+    else if action == .Play { w.replay.playing = !w.replay.playing }
+    else if action == .Palette { palette(mut w) }
+    else if action == .ThreadActions { thread_actions(mut w) }
+    else { if action == .Pets { w.pet.greet = true }; execute(mut w,action.name()) }
+}
+
+// A press also moves the keyboard, before anything is clicked.
+priv fn press_focus(mut w: Workspace,s: paint.Scene,hit: paint.Hit,button: u8,x: u64) {
+    w.tool_target = 0
+    // Pressing elsewhere gives the keyboard back to the draft.
+    if w.team.open && !s.modal && hit.action != .ShowAgent && !(hit.action is .Team(_)) && !(w.team.writing && hit.action == .Inside) { close_team(mut w) }
+    if button != 0 { return }
+    if w.divider > 0 && !s.modal && x != w.divider && w.feedback.writing.is_empty() { focus_doc(mut w,x > w.divider) }
+    if hit.action == .Cursor || hit.action == .Focus { w.find.open = false }
+}
+priv fn spelling_pointer(mut w: Workspace,hit: paint.Hit,kind: u8,pressed: bool) -> bool {
+    if !(hit.action is .Spell(_)) {
+        if pressed && w.spell.open { close_fixes(mut w) }
+        return false
+    }
+    if pressed { fix_click(mut w,hit); return true }
+    if !fixing(w) || kind != terminal.MOUSE_SCROLL_UP && kind != terminal.MOUSE_SCROLL_DOWN { return false }
+    step_fix(mut w,kind == terminal.MOUSE_SCROLL_UP)
+    true
+}
+// Starts a selection, or a click on something whose text can be selected.
+priv fn press_text(mut w: Workspace,hit: paint.Hit,x: u64,y: u64,over_doc: bool) -> bool {
+    if !w.feedback.writing.is_empty() { return false }
+    if hit.action == .DocSelect || hit.action == .Select {
+        reader_press(mut w,hit.action == .DocSelect,x,y)
+        return true
+    }
+    if hit.action != .Fold && hit.action != .Summary || !w.menu.is_empty() || viewing(w) || over_doc { return false }
+    // Folds on release, unless the pointer selects text first.
+    reader_press(mut w,false,x,y)
+    w.gesture.clicks = 1
+    w.select.selection = false
+    w.pressed = hit.clone()
+    true
+}
+priv fn release_text(mut w: Workspace,s: paint.Scene,x: u64,y: u64) {
+    let pressed = w.pressed.clone()
+    w.pressed = paint.Hit {}
+    let marked = if w.select.selecting_doc { w.doc_select.selected } else { w.select.selection }
+    if marked && w.prefs.on(.Select) { copy(mut w) }
+    // A press and release in one place follows the link under it.
+    else if !marked && w.gesture.down && w.gesture.clicks == 1 && w.gesture.x == x && w.gesture.y == y {
+        if pressed.action != .None {
+            w.select.selecting = false
+            w.gesture = composer.Gesture {}
+            w.a.hint = ""
+            click(mut w,pressed,x)
+            return
+        }
+        w.ask(.Open { link:s.link_at(x,y),editor:false })
+    }
+    w.select.selecting = false
+    w.gesture.down = false
+    w.gesture.due = 0
+}
+priv fn wheel_menu(mut w: Workspace,up: bool,speed: u64) {
+    if browsing(w) && w.browser.detail && (w.items.is_empty() || w.browser.tool) {
+        w.browser.scroll = if up { paint.sub(w.browser.scroll,speed) } else { paint.min(w.browser.end,w.browser.scroll+speed) }
+    } else if w.picker.description_end > 0 {
+        w.picker.description_top = if up { paint.sub(w.picker.description_top,speed) }
+            else { paint.min(w.picker.description_end,w.picker.description_top+speed) }
+    } else { wheel(mut w,up) }
+}
+priv fn wheel_page(mut w: Workspace,hit: paint.Hit,up: bool,speed: u64) {
+    if hit.action == .Complete || hit.action == .Suggestions { navigate(mut w,up,speed) }
+    else if hit.action == .Cursor && w.prompt.drawn_rows > w.prompt.height {
+        let last = w.prompt.drawn_rows-w.prompt.height
+        let top = if up { paint.sub(w.prompt.top,speed) } else { paint.min(last,w.prompt.top+speed) }
+        w.prompt.look(top)
+    }
+    else if w.feedback.open { feedback_key(mut w,tui.KeyEvent { code: if up { terminal.KEY_UP } else { terminal.KEY_DOWN } }) }
+    else if w.a.focus == .Chat || w.divider > 0 { scroll(mut w,up,speed) }
+    else { scroll_doc(mut w,up,speed) }
+}
+// The wheel moves whatever is on top under the pointer.
+priv fn wheel_over(mut w: Workspace,hit: paint.Hit,up: bool,y: u64,over_doc: bool) {
+    let speed = std.num.parse_u64(w.prefs.value(.Speed)) ?? 3
+    if priority_menu(w) { wheel(mut w,up) }
+    else if over_doc { scroll_doc(mut w,up,speed) }
+    else if docked(w) && y < w.dock_top { scroll(mut w,up,speed) }
+    else if !w.a.requests.is_empty() || w.a.focus == .Confirm {
+        w.a.request_scroll = if up { paint.sub(w.a.request_scroll,speed) } else { paint.min(w.a.request_end,w.a.request_scroll+speed) }
+    } else if w.diagrams.images.expanded > 0 { return }
+    else if w.diagrams.expanded > 0 {
+        w.diagrams.scroll = if up { paint.sub(w.diagrams.scroll,speed) } else { w.diagrams.scroll+speed }
+    } else if !w.feedback.writing.is_empty() && w.menu.is_empty() { if writing_here(w) { scroll_doc(mut w,up,speed) } }
+    else if !w.menu.is_empty() { wheel_menu(mut w,up,speed) }
+    else { wheel_page(mut w,hit,up,speed) }
+}
+priv fn wheel_sideways(mut w: Workspace,left: bool,over_doc: bool) {
+    // Only a diff can be wider than its page.
+    let shown = if w.divider > 0 { over_doc } else { w.a.focus == .Changes && w.a.requests.is_empty() }
+    if shown && w.view.kind == .Changes && w.menu.is_empty() && !viewing(w) && !w.feedback.open {
+        pan_doc(mut w,left,std.num.parse_u64(w.prefs.value(.Speed)) ?? 3)
+    }
+}
+priv fn press_button(mut w: Workspace,hit: paint.Hit,button: u8,x: u64) {
+    if button == 2 && w.prefs.on(.Right) { w.ask(.Paste); return }
+    if button != 0 { return }
+    w.a.hint = ""
+    click(mut w,hit,x)
+}
+pub fn mouse(mut w: Workspace, s: paint.Scene, kind: u8, button: u8, x: u64, y: u64) {
+    let hit = s.at(x,y)
+    let pressed = kind == terminal.MOUSE_PRESS && button == 0
+    if kind == terminal.MOUSE_PRESS { press_focus(mut w,s,hit,button,x) }
+    let over_doc = w.divider > 0 && !s.modal && x > w.divider
+    w.hover = hit.clone()
+    w.hover.row = y
+    w.hover_link = if hit.action == .Select || hit.action == .DocSelect { s.link_at(x,y) } else { "" }
+    if scroll_pointer(mut w,s,hit,kind,button,y) { return }
+    if spelling_pointer(mut w,hit,kind,pressed) || kind == terminal.MOUSE_MOVE { return }
+    if pressed && press_text(mut w,hit,x,y,over_doc) { return }
+    if w.select.selecting && w.gesture.field == "reader" {
+        if kind == terminal.MOUSE_DRAG { reader_drag(mut w,x,y); return }
+        if kind == terminal.MOUSE_RELEASE { release_text(mut w,s,x,y); return }
+    }
+    if (pressed || kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_RELEASE) && editor_pointer(mut w,hit,kind,x,y) { return }
+    if kind == terminal.MOUSE_LEAVE { w.gesture = composer.Gesture {}; w.hover = paint.Hit {}; w.hover_link = ""; w.select.selecting = false }
+    else if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN { wheel_over(mut w,hit,kind == terminal.MOUSE_SCROLL_UP,y,over_doc) }
+    else if kind == terminal.MOUSE_SCROLL_LEFT || kind == terminal.MOUSE_SCROLL_RIGHT { wheel_sideways(mut w,kind == terminal.MOUSE_SCROLL_LEFT,over_doc) }
+    else if kind == terminal.MOUSE_PRESS { press_button(mut w,hit,button,x) }
+}
+
+priv fn scroll_doc(mut w: Workspace,up: bool,speed: u64) {
+    if w.a.focus == .Editing && !w.view.preview {
+        for _ in 0..speed { w.draft.key(tui.KeyEvent { code: if up { terminal.KEY_UP } else { terminal.KEY_DOWN } }) }
+        return
+    }
+    let to = if up { paint.sub(w.view.top,speed) } else { w.view.top+speed }
+    show_doc(mut w,to)
+}
+
+pub fn event(mut w: Workspace, scene: paint.Scene, ev: terminal.Event, rx: std.bytes.Bytes) {
+    match ev {
+        .Key { code, mods, kind, .. } => key(mut w,tui.KeyEvent { code,mods,kind })
+        .Mouse { kind,button,col,row,.. } => mouse(mut w,scene,kind,button,col.to_u64(),row.to_u64())
+        .Paste { span } => {
+            let at = span.off.to_u64()
+            if at+span.len.to_u64() <= rx.len() {
+                paste(mut w,rx.to_str_range(at,at+span.len.to_u64()) ?? "")
+            }
+        }
+        .Focus { gained } => { w.focused = gained; if !gained { w.gesture = composer.Gesture {}; w.drag_track = ""; w.hover = paint.Hit {}; w.hover_link = "" } }
+        _ => ()
+    }
+}

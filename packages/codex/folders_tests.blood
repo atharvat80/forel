@@ -1,0 +1,158 @@
+namespace engine
+
+priv fn starting(browsing: bool = false) -> session.App {
+    let a = session.App { began:"/work/app",start_params:"{\"model\":\"m\"}" }
+    enter_first(mut a,browsing)
+    initialize(mut a)
+    a
+}
+priv fn started_up(mut a: session.App) { receive(mut a,"{\"id\":1,\"result\":{}}") }
+// The host looks folders up. This one is in a repository.
+priv fn looked(mut a: session.App) { folder_found(mut a,"/work/app",["/work","/work/app"],true) }
+priv fn trust_read(mut a: session.App,projects: str) {
+    let sent = seek_sent(a)
+    assert sent.contains("config/read") && sent.contains("\"cwd\":\"${a.gate.cwd}\"")
+    seek_answer(mut a,"\"result\":{\"config\":{\"projects\":{$projects}}}")
+}
+priv fn marked(folder: str,level: str) -> str { "\"$folder\":{\"trust_level\":\"$level\"}" }
+priv fn was_sent(a: session.App,method: str) -> bool { for line in a.outbox { if line.contains("\"method\":\"$method\"") { return true } }; false }
+
+test "the first conversation waits for a decision about its folder" {
+    for early in [true,false] {
+        // Looked up while Codex starts, or a little after.
+        let a = starting()
+        if early { looked(mut a) }
+        assert !was_sent(a,"config/read")
+        started_up(mut a)
+        if !early { looked(mut a) }
+        trust_read(mut a,"")
+        assert a.gate.stage == .Ask && !a.gate.restricted && !was_sent(a,"thread/start") && !was_sent(a,"config/value/write")
+        trust_folder(mut a,true)
+        assert seek_sent(a).contains("config/value/write") && seek_sent(a).contains("/work") && !was_sent(a,"thread/start")
+        seek_answer(mut a,"\"result\":{}")
+        // The folder is not named, as before.
+        assert was_sent(a,"thread/start") && seek_sent(a).contains("\"params\":{\"model\":\"m\"}") && a.launched == "/work/app"
+    }
+}
+
+test "a folder that was decided about is not asked for again" {
+    let a = starting()
+    looked(mut a)
+    started_up(mut a)
+    trust_read(mut a,marked("/work","trusted"))
+    assert seek_sent(a).contains("thread/start") && !was_sent(a,"config/value/write") && a.gate.stage == .Closed
+    // Codex keeps the settings of an untrusted one off. It is opened knowingly, and stays as it is.
+    let b = starting()
+    looked(mut b)
+    started_up(mut b)
+    trust_read(mut b,"${marked("/work","trusted")},${marked("/work/app","untrusted")}")
+    assert b.gate.stage == .Ask && b.gate.restricted && !was_sent(b,"thread/start")
+    trust_folder(mut b,true)
+    assert seek_sent(b).contains("thread/start") && !was_sent(b,"config/value/write")
+}
+
+test "without trust Codex starts nothing and stays usable" {
+    let a = starting()
+    looked(mut a)
+    started_up(mut a)
+    trust_read(mut a,"")
+    trust_folder(mut a,false)
+    assert a.ready && !a.offline && a.vacant && a.thread_id.is_empty() && a.launched.is_empty() && a.project == "/work/app"
+    assert !was_sent(a,"thread/start") && !was_sent(a,"config/value/write") && a.hint.contains("not opened")
+    // Starting one there asks again.
+    replace_thread(mut a)
+    assert a.gate.stage == .Find && a.gate.cwd == "/work/app" && !was_sent(a,"thread/start")
+    looked(mut a)
+    trust_read(mut a,"")
+    trust_folder(mut a,true)
+    seek_answer(mut a,"\"result\":{}")
+    assert was_sent(a,"thread/start") && !seek_sent(a).contains("cwd")
+    // The same when the folder cannot be looked up, or its settings cannot be read.
+    let b = starting()
+    folder_found(mut b,"",[])
+    assert !b.ready
+    started_up(mut b)
+    assert b.ready && !b.offline && b.vacant && b.hint.contains("no folder") && !was_sent(b,"thread/start")
+    let c = starting()
+    looked(mut c)
+    started_up(mut c)
+    seek_answer(mut c,"\"error\":{\"message\":\"bad config\"}")
+    assert c.ready && !c.offline && c.vacant && c.hint.contains("bad config") && !was_sent(c,"thread/start")
+}
+
+test "the list of sessions opens before anything is asked" {
+    let a = starting(true)
+    looked(mut a)
+    started_up(mut a)
+    trust_read(mut a,"")
+    assert a.ready && a.vacant && a.gate.stage == .Closed && a.hint.is_empty() && a.entries.is_empty() && !was_sent(a,"thread/start")
+    let b = starting(true)
+    looked(mut b)
+    started_up(mut b)
+    trust_read(mut b,marked("/work/app","trusted"))
+    assert seek_sent(b).contains("thread/start")
+}
+
+test "a saved session waits for a decision about its folder" {
+    for method in ["thread/resume","thread/fork"] {
+        let a = seeking(method,ONE)
+        a.began = "/work/app"
+        read_back(mut a,ONE,"{\"id\":\"$ONE\",\"cwd\":\"/far\"}")
+        assert a.gate.stage == .Find && a.gate.cwd == "/far" && !was_sent(a,method)
+        folder_found(mut a,"/far",["/far"])
+        trust_read(mut a,"")
+        assert a.gate.stage == .Ask && !was_sent(a,method)
+        trust_folder(mut a,false)
+        // There is a conversation to go back to.
+        assert a.ready && !a.vacant && !a.offline && !was_sent(a,method) && a.hint.contains("not opened")
+        // The first one has none, and yet nothing is over.
+        let b = seeking(method,ONE)
+        b.client = 0
+        b.began = "/work/app"
+        read_back(mut b,ONE,"{\"id\":\"$ONE\",\"cwd\":\"/far\"}")
+        folder_found(mut b,"/far",["/far"])
+        trust_read(mut b,"")
+        trust_folder(mut b,false)
+        assert b.ready && b.vacant && !b.offline && b.project == "/work/app" && !was_sent(b,method)
+        // In the folder you are in, that one counts.
+        let c = seeking(method,ONE)
+        c.seek.folder = "Current"
+        read_back(mut c,ONE,"{\"id\":\"$ONE\",\"cwd\":\"/far\"}")
+        folders_compared(mut c,false)
+        assert c.gate.cwd == "/work"
+        folder_found(mut c,"/work",["/work"])
+        trust_read(mut c,marked("/work","trusted"))
+        assert seek_sent(c).contains(method) && seek_sent(c).contains("\"cwd\":\"/work\"")
+        // A folder that is gone has no settings to trust.
+        let d = seeking(method,ONE)
+        read_back(mut d,ONE,"{\"id\":\"$ONE\",\"cwd\":\"/far\"}")
+        folder_gone(mut d)
+        assert seek_sent(d).contains(method) && !seek_sent(d).contains("cwd")
+        let e = seeking(method,ONE)
+        read_back(mut e,ONE,"{\"id\":\"$ONE\"}")
+        assert !was_sent(e,method) && e.ready
+    }
+    // Without an earlier session a new one starts, by the same rule.
+    let f = seeking("thread/resume","")
+    f.began = "/work"
+    listed_page(mut f,"")
+    assert f.gate.stage == .Find && f.gate.cwd == "/work" && !was_sent(f,"thread/start")
+}
+
+test "a folder without a decision is not where Forel goes back to" {
+    // The conversation on screen was archived, and its folder cannot be used.
+    let a = session.App { ready:true,vacant:true,project:"/far",began:"/work/app" }
+    replace_thread(mut a)
+    folder_found(mut a,"",[])
+    assert a.gate.stage == .Find && a.gate.cwd == "/work/app" && !was_sent(a,"thread/start")
+    looked(mut a)
+    trust_read(mut a,"")
+    trust_folder(mut a,false)
+    assert a.ready && a.vacant && a.gate.stage == .Closed && !was_sent(a,"thread/start")
+    // It may be gone as well.
+    let b = session.App { ready:true,vacant:true,project:"/far",began:"/work/app" }
+    replace_thread(mut b)
+    folder_found(mut b,"",[])
+    folder_found(mut b,"",[])
+    assert b.ready && b.gate.stage == .Closed && !was_sent(b,"thread/start")
+}

@@ -1,0 +1,283 @@
+namespace forel
+
+// Replays one kind of work without a terminal, Codex or a real clock, and
+// prints what it cost as JSON for tests/bench.py. Events that change the view are painted
+// before the next one. The counts are the same on every computer.
+@derive(std.Json)
+priv struct Traced {
+    work: str
+    size: u64
+    events: u64 = 0
+    paints: u64 = 0
+    // Bytes the terminal would have to read.
+    painted_bytes: u64 = 0
+    // How often the rows of the conversation were rebuilt, and how many there are.
+    layouts: u64 = 0
+    rows: u64 = 0
+    // How often a diff was read.
+    first_text: u64 = 0
+    prepared: u64 = 0
+    recuts: u64 = 0
+    parses: u64 = 0
+    // A reply that grows: how often only it was laid out again, the rows that
+    // made and the bytes of Markdown read for them.
+    resumes: u64 = 0
+    resumed_rows: u64 = 0
+    resumed_bytes: u64 = 0
+    // Requests sent to Codex, and how often the program woke up to look for work.
+    requests: u64 = 0
+    wakeups: u64 = 0
+    // Bytes of text kept in messages, rows and the open document.
+    retained_bytes: u64 = 0
+    // Nanoseconds for each event.
+    warmup: Vec<u64> = []
+    times: Vec<u64> = []
+}
+priv const WARMUP: u64 = 5
+priv struct Trace {
+    w: desk.Workspace
+    sides: desk.Sides
+    rt: tui.Runtime<u32>
+    scene: paint.Scene
+    out: Traced
+    now: u64 = 1_000_000_000
+}
+
+priv fn trace_start(work: str,size: u64) -> Trace {
+    let w = desk.create(prefs.defaults(),false)
+    w.a.ready = true
+    let sides = desk.Sides {}
+    let rt = tui.Runtime.new<u32>(108,26,ui.tokens.Theme.Dark,terminal.caps_for_env("xterm-256color","truecolor",.None,.None,false),tui.RunConfig {})
+    let scene = desk.screen(mut w,mut sides,108,26)
+    paint.render(mut rt,scene,0)
+    Trace { w:move w,sides:move sides,rt:move rt,scene:move scene,out:Traced { work:work.clone(),size } }
+}
+priv fn Trace.paint(mut t: Trace) {
+    desk.sync(mut t.w)
+    desk.sync_sides(mut t.w,mut t.sides)
+    t.scene = desk.screen(mut t.w,mut t.sides,108,26,t.now)
+    paint.render(mut t.rt,t.scene,t.now)
+    t.out.paints += 1
+    t.out.painted_bytes += t.rt.last_len()
+}
+priv fn Trace.timed(mut t: Trace,began: u64) {
+    let took = std.perf.now_ns()-began
+    t.out.events += 1
+    if t.out.events <= WARMUP { t.out.warmup.push(took) } else { t.out.times.push(took) }
+}
+priv fn Trace.send(mut t: Trace,keys: str) {
+    t.now += 16_000_000
+    let events: Vec<terminal.Event> = []
+    t.rt.step_bytes(keys,t.now,mut events)
+    for ev in events { desk.dispatch(mut t.w,mut t.sides,t.scene,ev,t.rt.rx,t.now) }
+}
+priv fn Trace.press(mut t: Trace,keys: str) {
+    let began = std.perf.now_ns()
+    t.send(keys)
+    t.paint()
+    t.timed(began)
+}
+
+// A key typed below a conversation of `size` messages.
+priv fn trace_typing(mut t: Trace) {
+    for i in 0..t.out.size {
+        t.w.a.entries.push(session.Entry { role:if i%2 == 0 { .User } else { .Assistant },text:"Message $i with **some** words and `code` in it.\n\n- One point\n- Another point" })
+    }
+    t.w.a.version += 1
+    t.paint()
+    for i in 0..100 { t.press(if i%6 == 5 { " " } else { "a" }) }
+}
+
+// Moving sideways over a diff of `size` changed lines, which are long enough
+// for every key to move them.
+priv fn trace_panning(mut t: Trace) {
+    let patch = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,${t.out.size} +1,${t.out.size} @@\n"
+    for i in 0..t.out.size { patch.push("${if i%2 == 0 { "-" } else { "+" }}let value_$i = \"${paint.repeat("words ",100)}\"\n") }
+    t.w.a.entries.push(session.Entry { role:.Changes,key:"diff/t",text:move patch,turn:"t",status:.Completed })
+    t.w.a.version += 1
+    t.paint()
+    // Wrapped lines have nothing to move.
+    t.w.prefs.set(.DiffLines,"Scroll")
+    // Ctrl-X d opens the changes.
+    t.send("\u{18}d")
+    t.paint()
+    for i in 0..100 { t.press(if i < 60 { "\u{1b}[C" } else { "\u{1b}[D" }) }
+}
+
+// What Codex answers when a conversation of `size` turns is read in pages.
+priv fn trace_turn(i: u64) -> str {
+    "{\"id\":\"u$i\",\"status\":\"completed\",\"itemsView\":\"full\",\"items\":[{\"type\":\"agentMessage\",\"id\":\"i$i\",\"text\":\"Reply $i with some words.\"}]}"
+}
+priv fn trace_reply(ask: str,size: u64,mode: str) -> str {
+    let v = std.json.Value.parse(ask) ?? .Null
+    let id = (v.get("id") ?? .Null).encode()
+    let method = (v.get("method") ?? .Null).as_str() ?? ""
+    let params = v.get("params") ?? .Null
+    let from = std.num.parse_u64((params.get("cursor") ?? .Null).as_str() ?? "0") ?? 0
+    let end = paint.min(size,from+((params.get("limit") ?? .Null).as_u64() ?? 100))
+    let next = if end < size { "\"$end\"" } else { "null" }
+    let data = ""
+    if method == "thread/start" { return "{\"id\":$id,\"error\":{\"code\":-32099,\"message\":\"Too large\",\"data\":{\"thread\":\"t\"}}}" }
+    let full = mode == "restore-full"
+    if method == "thread/resume" && (full || mode == "restore-preview") {
+        let storage = if full { "legacy" } else { "paginated" }
+        for j in 0..paint.min(size,10) {
+            if j > 0 { data.push(",") }
+            data.push(trace_turn(size-1-j))
+        }
+        return "{\"id\":$id,\"result\":{\"cwd\":\"/w\",\"model\":\"m\",\"modelProvider\":\"p\",\"thread\":{\"id\":\"t\",\"historyMode\":\"$storage\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"initialTurnsPage\":{\"data\":[$data]}}}"
+    }
+    if method == "thread/resume" { return "{\"id\":$id,\"result\":{\"cwd\":\"/w\",\"model\":\"m\",\"modelProvider\":\"p\",\"thread\":{\"id\":\"t\",\"turns\":[]}}}" }
+    if method != "thread/items/list" && method != "thread/turns/list" { return "{\"id\":$id,\"result\":{\"data\":[]}}" }
+    for i in from..end {
+        if i > from { data.push(",") }
+        if full && method == "thread/turns/list" { data.push(trace_turn(i)); continue }
+        data.push(if method == "thread/turns/list" { "{\"id\":\"u$i\",\"status\":\"completed\",\"items\":[]}" }
+            else { "{\"turnId\":\"u$i\",\"item\":{\"type\":\"agentMessage\",\"id\":\"i$i\",\"text\":\"Reply $i with some words.\"}}" })
+    }
+    "{\"id\":$id,\"result\":{\"data\":[$data],\"nextCursor\":$next}}"
+}
+// Takes what the program asked for since the last time and answers it.
+priv fn Trace.answers(mut t: Trace) -> Vec<str> {
+    let replies: Vec<str> = []
+    desk.collect(mut t.w,mut t.sides)
+    for ask in std.mem.take(mut t.w.a.outbox) {
+        // Codex answers only what carries an ID.
+        let sent = std.json.Value.parse(ask) ?? .Null
+        if (sent.get("id") ?? .Null) is .Null { continue }
+        t.out.requests += 1
+        replies.push(trace_reply(ask,t.out.size,t.out.work))
+    }
+    replies
+}
+// The first reply is too large, so the conversation arrives in pages.
+priv fn trace_restore(mut t: Trace) {
+    t.w.a.ready = false
+    engine.initialize(mut t.w.a)
+    let replies: Vec<str> = []
+    let next = 0u64
+    while t.out.events < 100_000 {
+        for reply in t.answers() { replies.push(reply.clone()) }
+        if next >= replies.len() { break }
+        let line = std.mem.take(mut replies[next])
+        next += 1
+        let began = std.perf.now_ns()
+        t.now += 16_000_000
+        if desk.route(mut t.w,mut t.sides,line) { t.paint() }
+        desk.prepare_recovery(mut t.w)
+        t.out.prepared = paint.max(t.out.prepared,t.w.preparing.cache.stable_rows)
+        if t.out.first_text == 0 && (!t.w.a.pages.preview.is_empty() || t.w.a.ready && !t.w.a.entries.is_empty()) { t.out.first_text = t.out.events+1 }
+        t.timed(began)
+    }
+}
+
+// What a long answer is made of: headings, paragraphs, lists and code in
+// languages that get their colors. Exactly `lines` lines.
+priv fn trace_answer(lines: u64) -> str {
+    let out = ""
+    let n = 0u64
+    let part = 0u64
+    while n < lines {
+        let block = match part%6 {
+            0 => "## Step $part: read the request\n\nThe handler takes the **request** and looks up its `owner` before anything else, so a stale reply never reaches the wrong thread.\nIt keeps the [order](https://example.com/order/$part) in which the replies arrived.\n\n"
+            1 => "- Read the cursor, then the page it names\n- Keep what is on screen\n  - rows above the fold stay as they are\n  - rows below it are cut again\n- Drop the rest\n\n"
+            2 => "```rust\nfn page_$part(rows: &[Row], from: usize) -> Vec<Row> {\n    let mut out = Vec::new();\n    for row in rows.iter().skip(from) {\n        if row.hidden { continue; }\n        // Wrapped lines count once.\n        out.push(row.clone());\n    }\n    out\n}\n```\n\n"
+            3 => "That is all the first pass does. The second one compares what it found with the rows from before and moves only the ones that differ, which is *most* of the saving.\n\n"
+            4 => "1. Measure it first\n2. Change one thing\n3. Measure it again\n\n"
+            _ => "```python\ndef median_$part(times):\n    ordered = sorted(times)\n    middle = len(ordered) // 2\n    return ordered[middle] if ordered else 0.0\n\nprint(median_$part([3, 1, 2]))\n```\n\n"
+        }
+        for line in block.split("\n") {
+            if n == lines { break }
+            // The last piece of a block that ends in a newline is empty.
+            if line.is_empty() && n > 0 && out.ends_with("\n\n") { continue }
+            out.push(line)
+            out.push("\n")
+            n += 1
+        }
+        part += 1
+    }
+    out
+}
+// A reply below a short conversation grows to `size` lines, a few words at a
+// time, the way Codex sends it.
+priv fn trace_streaming(mut t: Trace) {
+    for i in 0..20 {
+        t.w.a.entries.push(session.Entry { role:if i%2 == 0 { .User } else { .Assistant },text:"Message $i with **some** words and `code` in it.\n\n- One point\n- Another point" })
+    }
+    t.w.a.entries.push(session.Entry { role:.User,turn:"u",text:"Explain it at length." })
+    t.w.a.entries.push(session.Entry { role:.Assistant,turn:"u",id:"m",text:"" })
+    t.w.a.thread_id = "t"
+    t.w.a.turn_id = "u"
+    t.w.a.busy = true
+    t.w.a.version += 1
+    t.paint()
+    let answer = trace_answer(t.out.size)
+    let at = 0u64
+    let step = 0u64
+    while at < answer.len() {
+        // Pieces of 9 to 30 bytes end anywhere, also inside a fence or a mark.
+        let end = paint.min(answer.len(),at+9+step*7%22)
+        let line = "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"m\",\"delta\":${std.json.encode(answer[at..end].clone())}}}"
+        at = end
+        step += 1
+        let began = std.perf.now_ns()
+        t.now += 16_000_000
+        if desk.route(mut t.w,mut t.sides,line) { t.paint() }
+        t.timed(began)
+    }
+}
+
+// One minute in which nothing happens, below `size` messages.
+priv fn trace_idle(mut t: Trace) {
+    for i in 0..t.out.size { t.w.a.entries.push(session.Entry { role:.Assistant,text:"Message $i" }) }
+    t.w.a.version += 1
+    t.paint()
+    t.out.paints = 0
+    t.out.painted_bytes = 0
+    let until = t.now+60_000_000_000
+    loop {
+        let wake = wake_at(t.w,t.sides,t.now)
+        if wake == 0 || wake >= until { break }
+        t.now = wake
+        t.out.wakeups += 1
+        let began = std.perf.now_ns()
+        let dirty = desk.tick_editor(mut t.w,t.now)
+        if desk.tick_panes(mut t.w,mut t.sides,t.now) { dirty = true }
+        if engine.check_recap(mut t.w.a,t.now) { dirty = true }
+        if engine.check_naming(mut t.w.a,t.now,t.w.prefs.on(.Names)) { dirty = true }
+        if engine.check_inventory(mut t.w.a,t.now) { dirty = true }
+        if engine.check_picker(mut t.w.a,t.now) { dirty = true }
+        for reply in t.answers() { if desk.route(mut t.w,mut t.sides,reply) { dirty = true } }
+        if dirty { t.paint() }
+        t.timed(began)
+    }
+}
+
+priv fn trace(args: Vec<str>) -> u8 needs { std.os.Libc } {
+    let work = if args.len() > 1 { args[1].clone() } else { "" }
+    let size = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 0u64 }
+    if size == 0 || size > 100_000 { return 2 }
+    let t = trace_start(work,size)
+    let layout = t.w.history.layout
+    match work {
+        "typing" => trace_typing(mut t)
+        "panning" => trace_panning(mut t)
+        "restore" | "restore-full" | "restore-preview" => trace_restore(mut t)
+        "idle" => trace_idle(mut t)
+        "streaming" => trace_streaming(mut t)
+        _ => return 2
+    }
+    t.out.layouts = t.w.history.layout-layout
+    t.out.rows = t.w.history.rows.len()
+    t.out.resumes = t.w.history.resumes
+    t.out.resumed_rows = t.w.history.resumed_rows
+    t.out.resumed_bytes = t.w.history.resumed_bytes
+    t.out.recuts = t.w.view.doc.recuts
+    t.out.parses = t.w.view.doc.parses
+    t.out.retained_bytes = t.w.view.doc.text.len()
+    for e in t.w.a.entries { t.out.retained_bytes += e.text.len() }
+    for r in t.w.history.rows { for p in r.parts { t.out.retained_bytes += p.text.len() } }
+    for r in t.w.view.doc.rows { for p in r.parts { t.out.retained_bytes += p.text.len() } }
+    std.os.print("${std.json.encode(t.out)}\n") ?? { return 1 }
+    0
+}

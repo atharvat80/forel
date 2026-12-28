@@ -1,0 +1,159 @@
+namespace engine
+
+// Codex reviewed an action for the user and refused it. The newest ten can be
+// allowed once by hand, as in stock Codex.
+priv fn on_denial(mut a: session.App,method: str,line: str) -> bool {
+    if method != "item/autoApprovalReview/completed" { return false }
+    let p = (std.json.Value.parse(line) ?? .Null).get("params") ?? .Null
+    let thread = field(p,"threadId")
+    let review = p.get("review") ?? .Null
+    let action = p.get("action") ?? .Null
+    let id = field(p,"reviewId")
+    if thread != a.thread_id && !owns(a,thread) || field(review,"status") != "denied" || id.is_empty() { return true }
+    let event = denied_event(id,p,review,action)
+    if event.is_empty() { return true }
+    for i in 0..a.denials.len() { if a.denials[i].id == id { let _ = a.denials.remove(i) ?? { break }; break } }
+    let at = session.agent_index(a,thread)
+    let agent = if thread == a.thread_id || at >= a.info.agents.len() { "" } else { session.agent_label(a.info.agents[at]) }
+    a.denials.insert(0,session.Denial { id,thread,agent:move agent,label:denied_label(action),details:denied_details(action),why:field(review,"rationale"),event }) ?? { return true }
+    a.denials.truncate(10)
+    true
+}
+
+priv fn words_of(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() { out.push((list.at(i) ?? .Null).as_str() ?? "") }
+    out
+}
+priv fn joined(list: Vec<str>,between: str) -> str {
+    let out = ""
+    for i in 0..list.len() { if i > 0 { out.push(between) }; out.push(list[i]) }
+    out
+}
+priv fn denied_label(action: std.json.Value) -> str {
+    match field(action,"type") {
+        "command" => field(action,"command")
+        "execve" => {
+            let words = words_of(action.get("argv") ?? .Null)
+            if words.is_empty() { field(action,"program") } else { joined(words," ") }
+        }
+        "writeStdin" => "Send input to terminal ${field(action,"processId")}"
+        "applyPatch" => {
+            let files = words_of(action.get("files") ?? .Null)
+            if files.len() == 1 { "Edit ${files[0]}" } else { "Edit ${files.len()} files" }
+        }
+        "networkAccess" => "Network access to ${field(action,"target")}"
+        "mcpToolCall" => {
+            let place = field(action,"connectorName")
+            "Use ${field(action,"toolName")} from ${if place.is_empty() { field(action,"server") } else { place.clone() }}"
+        }
+        _ => {
+            let why = field(action,"reason")
+            if why.is_empty() { "Extra access" } else { "Extra access: $why" }
+        }
+    }
+}
+// Everything a label leaves out, so nothing is allowed unseen.
+priv fn denied_details(action: std.json.Value) -> str {
+    match field(action,"type") {
+        "writeStdin" => (action.get("stdin") ?? .Null).encode()
+        "applyPatch" => joined(words_of(action.get("files") ?? .Null),"\n")
+        "requestPermissions" => std.json.format_pretty((action.get("permissions") ?? .Null).encode()) ?? ""
+        _ => ""
+    }
+}
+
+// Codex reports a review with the names of its public protocol and takes it
+// back with those of its internal one.
+priv fn denied_event(id: str,p: std.json.Value,review: std.json.Value,action: std.json.Value) -> str {
+    let taken = denied_action(action)
+    if taken.is_empty() { return "" }
+    let out = "{\"id\":${std.json.encode(id)}"
+    for (to,from) in [("target_item_id","targetItemId"),("turn_id","turnId"),("started_at_ms","startedAtMs"),("completed_at_ms","completedAtMs"),("decision_source","decisionSource")] {
+        let v = p.get(from) ?? .Null
+        if !v.is_null() { out.push(",\"$to\":${v.encode()}") }
+    }
+    for (to,from) in [("risk_level","riskLevel"),("user_authorization","userAuthorization"),("rationale","rationale")] {
+        let v = review.get(from) ?? .Null
+        if !v.is_null() { out.push(",\"$to\":${v.encode()}") }
+    }
+    out.push(",\"status\":\"denied\",\"action\":$taken}")
+    out
+}
+priv fn denied_action(action: std.json.Value) -> str {
+    let kind = field(action,"type")
+    let known = [("command","command"),("execve","execve"),("writeStdin","write_stdin"),("applyPatch","apply_patch"),
+        ("networkAccess","network_access"),("mcpToolCall","mcp_tool_call"),("requestPermissions","request_permissions")]
+    let name = for (from,to) in known { if from == kind { break to.clone() } } else { "" }
+    if name.is_empty() { return "" }
+    let out = "{\"type\":\"$name\""
+    let keys = [("source","source"),("command","command"),("cwd","cwd"),("program","program"),("argv","argv"),("approvalId","approval_id"),
+        ("processId","process_id"),("stdin","stdin"),("files","files"),("target","target"),("host","host"),("protocol","protocol"),("port","port"),
+        ("server","server"),("toolName","tool_name"),("connectorId","connector_id"),("connectorName","connector_name"),("toolTitle","tool_title"),
+        ("reason","reason"),("permissions","permissions")]
+    for (from,to) in keys {
+        let v = action.get(from) ?? .Null
+        if v.is_null() { continue }
+        let value = v.encode()
+        if from == "source" && field(action,from) == "unifiedExec" { value = "\"unified_exec\"" }
+        else if from == "protocol" { value = value.replace("socks5T","socks5_t").replace("socks5U","socks5_u") }
+        else if from == "cwd" && kind == "writeStdin" { value = std.json.encode(folder_url(field(action,from))) }
+        else if from == "permissions" { value = denied_access(v) }
+        out.push(",\"$to\":$value")
+    }
+    out.push("}")
+    out
+}
+priv fn denied_access(v: std.json.Value) -> str {
+    let network = v.get("network") ?? .Null
+    let files = v.get("fileSystem") ?? .Null
+    let out = "{\"network\":${network.encode()},\"file_system\":"
+    if files.is_null() { out.push("null}"); return out }
+    let entries = files.get("entries") ?? .Null
+    if entries.is_null() {
+        out.push("{\"read\":${(files.get("read") ?? .Null).encode()},\"write\":${(files.get("write") ?? .Null).encode()}}}")
+        return out
+    }
+    out.push("{\"entries\":${entries.encode()}")
+    let depth = files.get("globScanMaxDepth") ?? .Null
+    if !depth.is_null() { out.push(",\"glob_scan_max_depth\":${depth.encode()}") }
+    out.push("}}")
+    out
+}
+priv fn folder_url(path: str) -> str {
+    if !path.starts_with("/") { return path.clone() }
+    let hex = "0123456789ABCDEF"
+    let out = "file://"
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '/' || c == '-' || c == '_' || c == '.' || c == '~'
+        let n = c.to_u64()
+        if plain { out.push(path[i..i+1]) } else { out.push("%${hex[n/16..n/16+1]}${hex[n%16..n%16+1]}") }
+    }
+    out
+}
+
+pub fn approve_denial(mut a: session.App,id: str) {
+    for i in 0..a.denials.len() {
+        if a.denials[i].id != id || a.denials[i].sent { continue }
+        let params = "{\"threadId\":${std.json.encode(a.denials[i].thread)},\"event\":${a.denials[i].event}}"
+        a.denials[i].sent = true
+        request(mut a,"thread/approveGuardianDeniedAction",params,id)
+        return
+    }
+    a.hint = "This refusal is no longer available"
+}
+priv fn denial_approved(mut a: session.App,id: str,problem: str) {
+    for i in 0..a.denials.len() {
+        if a.denials[i].id != id { continue }
+        if !problem.is_empty() {
+            a.denials[i].sent = false
+            session.notice(mut a,"Could not approve the retry. $problem")
+            return
+        }
+        let row = a.denials.remove(i) ?? { return }
+        let next = if a.busy { "Codex sees this with its next step" } else { "Ask Codex to try again" }
+        session.notice(mut a,"You approved one retry of: ${row.label}\n$next. The retry is reviewed too.")
+        return
+    }
+}

@@ -1,0 +1,446 @@
+namespace engine
+
+// What the backend's reports say, in one shape. The rules are those of stock
+// Codex: a value it cannot trust makes the whole report fail, and nothing that
+// was not reported turns into a zero.
+
+priv fn read_report(mut r: session.Report,v: std.json.Value,family: str) -> bool {
+    if !v.is_object() { return false }
+    if r.kind == "insights" { return read_insights(mut r,v) }
+    if r.kind == "plan" { return read_periods(mut r,v) }
+    let data = v.get("data") ?? .Null
+    if !data.is_array() { return false }
+    r.fresh = session.parse_moment(field(v,"data_freshness_ts")) ?? 0
+    let first = less(r.end+1,day_span(r.span))
+    let kept: Vec<std.json.Value> = []
+    for i in 0..data.len() {
+        let one = data.at(i) ?? .Null
+        let day = session.parse_day(field(one,"date")) ?? { return false }
+        if day >= first && day <= r.end { r.touch(day); kept.push(one) }
+    }
+    let good = match r.kind {
+        "tokens" => read_tokens(mut r,kept)
+        "credits" => if family == "team" { read_team_credits(mut r,kept) } else { read_credits(mut r,kept,v.get("series") ?? .Null) }
+        "usage" => read_share(mut r,kept,field(v,"units"))
+        "messages" => read_messages(mut r,kept)
+        "plugins" => read_tools(mut r,kept,"plugin_usage_overviews")
+        "skills" => read_tools(mut r,kept,"skill_usage_overviews")
+        _ => false
+    }
+    if good && r.kind == "credits" { for day in first..r.end+1 { r.touch(day) } }
+    good
+}
+priv fn day_in(one: std.json.Value) -> u64 { session.parse_day(field(one,"date")) ?? 0 }
+priv fn amount_in(v: std.json.Value,key: str) -> Option<f64> {
+    let n = fraction(v,key) ?? { return .None }
+    if n < 0.0 { .None } else { .Some(n) }
+}
+
+priv fn read_tokens(mut r: session.Report,data: Vec<std.json.Value>) -> bool {
+    r.unit = "tokens"
+    for one in data {
+        let day = day_in(one)
+        let groups = one.get("groups") ?? .Null
+        let grouped = groups.is_array()
+        let list = if grouped { groups } else { one.get("models") ?? .Null }
+        if !list.is_array() { return false }
+        for i in 0..list.len() {
+            let g = list.at(i) ?? .Null
+            let name = if grouped { field(g.get("dimensions") ?? .Null,"model") } else { field(g,"model") }
+            if !tally_tokens(mut r,day,name,g) { return false }
+        }
+    }
+    true
+}
+priv fn tally_tokens(mut r: session.Report,day: u64,model: str,g: std.json.Value) -> bool {
+    let name = if (g.get("is_other") ?? .Null).as_bool() ?? false { "Other" } else if model.is_empty() { "Unknown" } else { model.clone() }
+    let total = amount_in(g,"text_total_tokens")
+    let parts = [("Input",amount_in(g,"uncached_text_input_tokens")),("Cached input",amount_in(g,"cached_text_input_tokens")),("Output",amount_in(g,"text_output_tokens"))]
+    let known = 0u64
+    let sum = 0.0
+    for (label,n) in parts {
+        let count = n ?? { continue }
+        known += 1
+        sum += count
+        if r.by == "type" { r.tally(day,label,count) }
+    }
+    if r.by == "type" { return known > 0 }
+    if total is .Some(n) && (n > 0.0 || known == 0) { r.tally(day,name,n); return true }
+    if known > 0 { r.tally(day,name,sum) }
+    known > 0
+}
+
+priv fn read_credits(mut r: session.Report,data: Vec<std.json.Value>,series: std.json.Value) -> bool {
+    r.unit = "credits"
+    for one in data {
+        let values = one.get("values") ?? .Null
+        let .Object { keys,.. } = values else { return false }
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            // A refund counts against the rest.
+            let n = fraction(values,key) ?? { return false }
+            r.tally(day_in(one),series_label(series,key),n)
+        }
+    }
+    true
+}
+priv fn series_label(series: std.json.Value,key: str) -> str {
+    for i in 0..series.len() {
+        let one = series.at(i) ?? .Null
+        if field(one,"key") == key && !field(one,"label").is_empty() { return field(one,"label") }
+    }
+    report_label(key)
+}
+priv fn read_team_credits(mut r: session.Report,data: Vec<std.json.Value>) -> bool {
+    r.unit = "credits"
+    for one in data {
+        let day = day_in(one)
+        if r.by == "surface" {
+            let paid = one.get("premium_usage_values") ?? .Null
+            let values = paid.get("credit_usage_credits") ?? .Null
+            let .Object { keys,.. } = values else { return false }
+            for i in 0..keys.len() { let key = keys[i].clone(); r.tally(day,report_label(key),fraction(values,key) ?? { return false }) }
+            continue
+        }
+        let list = one.get("models") ?? .Null
+        if !list.is_array() { return false }
+        for i in 0..list.len() {
+            let m = list.at(i) ?? .Null
+            let name = field(m,if r.by == "speed" { "speed" } else { "model" })
+            r.tally(day,report_label(if name.is_empty() { "unknown" } else { name }),fraction(m,"on_demand_credits") ?? 0.0)
+        }
+    }
+    true
+}
+
+// A personal plan reports shares of its allowance, not tokens.
+priv fn read_share(mut r: session.Report,data: Vec<std.json.Value>,units: str) -> bool {
+    let detailed = true
+    for one in data { if !(one.get("attribution") ?? .Null).is_array() { detailed = false } }
+    r.ways = if detailed { ["surface","feature","model","start"] } else { ["surface","model"] }
+    r.unit = if !detailed && units == "credits" { "credits" } else { "share" }
+    for one in data {
+        let good = if detailed { share_by_cause(mut r,one) } else if r.by == "model" { share_by_model(mut r,one) } else { share_by_surface(mut r,one) }
+        if !good { return false }
+    }
+    true
+}
+priv fn share_by_cause(mut r: session.Report,one: std.json.Value) -> bool {
+    let list = one.get("attribution") ?? .Null
+    for i in 0..list.len() {
+        let e = list.at(i) ?? .Null
+        let key = field(e,match r.by { "feature" => "thread_source", "model" => "model", "start" => "turn_trigger", _ => "surface" })
+        if key.is_empty() { key = "unknown" }
+        r.tally(day_in(one),report_label(if r.by == "start" { "start-$key" } else { key }),amount_in(e,"value") ?? { return false })
+    }
+    true
+}
+priv fn share_by_model(mut r: session.Report,one: std.json.Value) -> bool {
+    let list = one.get("models") ?? .Null
+    if !list.is_array() { return false }
+    for i in 0..list.len() { let m = list.at(i) ?? .Null; r.tally(day_in(one),report_label(field(m,"model")),amount_in(m,"credits") ?? { return false }) }
+    true
+}
+priv fn share_by_surface(mut r: session.Report,one: std.json.Value) -> bool {
+    let values = one.get("product_surface_usage_values") ?? .Null
+    let .Object { keys,.. } = values else { return false }
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        r.tally(day_in(one),if key.starts_with("work_") { "Work" } else { "Codex" },amount_in(values,key) ?? { return false })
+    }
+    true
+}
+
+priv fn read_messages(mut r: session.Report,data: Vec<std.json.Value>) -> bool {
+    for one in data {
+        let day = day_in(one)
+        let all = amount_in(one.get("totals") ?? .Null,"turns") ?? { return false }
+        let list = one.get(if r.by == "model" { "models" } else { "clients" }) ?? .Null
+        let known = 0.0
+        for i in 0..list.len() {
+            let e = list.at(i) ?? .Null
+            let n = amount_in(e,"turns") ?? { return false }
+            known += n
+            r.tally(day,if r.by == "model" { let m = field(e,"model"); if m == "codex-auto-review" { "Other" } else { report_label(m) } } else { client_label(field(e,"client_id")) },n)
+        }
+        // The total is what counts. The parts can leave some out.
+        if all > known { r.tally(day,"Other",all-known) }
+    }
+    true
+}
+
+priv fn read_tools(mut r: session.Report,data: Vec<std.json.Value>,key: str) -> bool {
+    for one in data {
+        let list = one.get(key) ?? .Null
+        if !list.is_array() { return false }
+        for i in 0..list.len() {
+            let e = list.at(i) ?? .Null
+            r.tally(day_in(one),tool_label(field(e,"display_name")),amount_in(e,"invocation_counts") ?? { return false })
+        }
+    }
+    true
+}
+// "github:github" says the same thing twice.
+priv fn tool_label(name: str) -> str {
+    let at = name.find(":") ?? { return name.trim() }
+    let own = name[at+1..].trim()
+    if std.text.lower(name[0..at].trim()) == std.text.lower(own) { own } else { name.trim() }
+}
+
+priv fn read_insights(mut r: session.Report,v: std.json.Value) -> bool {
+    let stats = v.get("stats") ?? .Null
+    if !stats.is_object() { return false }
+    if number(stats,"total_threads") is .Some(n) { r.facts.push(("Chats",session.exact(n))) }
+    if fraction(stats,"fast_mode_usage_percentage") is .Some(n) { r.facts.push(("Fast mode",percent_text(n))) }
+    let effort = field(stats,"most_used_reasoning_effort")
+    if !effort.is_empty() {
+        let share = fraction(stats,"most_used_reasoning_effort_percentage")
+        r.facts.push(("Usual reasoning",if share is .Some(n) { "$effort  ${percent_text(n)}" } else { effort.clone() }))
+    }
+    if number(stats,"unique_skills_used") is .Some(n) { r.facts.push(("Skills tried",session.exact(n))) }
+    if number(stats,"total_skills_used") is .Some(n) { r.facts.push(("Skill runs",session.exact(n))) }
+    let top = stats.get("top_invocations") ?? .Null
+    for i in 0..least(top.len(),5) {
+        let one = top.at(i) ?? .Null
+        let kind = field(one,"type")
+        let name = tool_label(field(one,if kind == "plugin" { "plugin_name" } else { "skill_name" }))
+        if name.is_empty() || kind != "plugin" && kind != "skill" { continue }
+        r.facts.push((name,if number(one,"usage_count") is .Some(n) { "${session.exact(n)} ${if n == 1 { "use" } else { "uses" }}" } else { "—" }))
+    }
+    true
+}
+priv fn least(a: u64,b: u64) -> u64 { if a < b { a } else { b } }
+priv fn percent_text(n: f64) -> str { "${session.rounded(n)}%" }
+
+priv fn read_periods(mut r: session.Report,v: std.json.Value) -> bool {
+    let as_of = field(v,"data_as_of")
+    if as_of.is_empty() { return true }
+    r.fresh = session.parse_moment(as_of) ?? { return false }
+    let list = v.get("periods") ?? .Null
+    if !list.is_array() || list.len() > 1000 { return false }
+    for i in 0..list.len() {
+        let one = list.at(i) ?? .Null
+        let mins = number(one,"window_minutes") ?? 0
+        if mins != 300 && mins != 10080 { return false }
+        let start = session.parse_moment(field(one,"starts_at")) ?? { return false }
+        let end = session.parse_moment(field(one,"ends_at")) ?? { return false }
+        if start >= end { return false }
+        let p = session.Period { hours:mins/60,start,end,complete:(one.get("accounting_complete") ?? .Null).as_bool() ?? false }
+        if fraction(one,"used_basis_points") is .Some(n) { p.used = .Some(n/100.0) }
+        if !read_parts(mut p,one.get("breakdowns") ?? .Null) { return false }
+        let at = 0u64
+        while at < r.periods.len() && r.periods[at].start >= p.start { at += 1 }
+        r.periods.insert(at,move p) ?? { return false }
+    }
+    true
+}
+priv fn read_parts(mut p: session.Period,splits: std.json.Value) -> bool {
+    for j in 0..splits.len() {
+        let split = splits.at(j) ?? .Null
+        let by = field(split,"dimension")
+        if by != "thread_source" && by != "turn_trigger" && by != "model" && by != "surface" { continue }
+        let rows = split.get("rows") ?? .Null
+        for k in 0..rows.len() {
+            let row = rows.at(k) ?? .Null
+            let key = field(row,"key")
+            p.parts.push(session.PeriodPart { by:by.clone(),name:report_label(if by == "turn_trigger" { "start-$key" } else { key }),
+                share:(fraction(row,"basis_points") ?? { return false })/100.0 })
+        }
+    }
+    true
+}
+
+priv fn client_label(id: str) -> str {
+    match id {
+        "CODEX_CLI" => "CLI"
+        "CODEX_IDE_VSCODE" => "VS Code"
+        "CODEX_WEB" => "Web"
+        "CODEX_DESKTOP_APP" | "CODEX_WORK_DESKTOP" => "Desktop app"
+        "CODEX_WORK_WEB" => "Work web"
+        "CODEX_WORK_MOBILE" => "Mobile"
+        "CODEX_GITHUB" => "Code review"
+        _ => "Other"
+    }
+}
+priv fn report_label(key: str) -> str {
+    match std.text.lower(key) {
+        "user" => "Tasks"
+        "subagent" => "Subagents"
+        "image_generation" => "Image generation"
+        "automation" => "Automations"
+        "guardian_review" | "automated_review" => "Auto review"
+        "guardian_classifier" => "Auto review classifier"
+        "thread_title" => "Thread title"
+        "system" => "System"
+        "agent_identity" => "Workspace agents"
+        "memory_consolidation" => "Memory consolidation"
+        "cli" => "CLI"
+        "desktop_app" => "Desktop app"
+        "vscode" => "VS Code"
+        "web" => "Web"
+        "work_web" => "Work web"
+        "work_desktop" => "Work desktop"
+        "work_mobile" => "Work mobile"
+        "mobile" => "Mobile"
+        "slack" => "Slack"
+        "linear" => "Linear"
+        "jetbrains" => "JetBrains"
+        "sdk" => "SDK"
+        "exec" => "Exec"
+        "github" => "GitHub"
+        "codex" => "Codex"
+        "work" => "Work"
+        "code_review" | "github_code_review" => "Code review"
+        "start-user" | "start-composer" => "User messages"
+        "start-goal" => "Goals"
+        "start-composer_queue" => "Queued messages"
+        "start-composer_queue_run_now" => "Queued messages run now"
+        "start-automation_cron_scheduled" => "Scheduled automations"
+        "start-automation_cron_run_now" => "Automations run now"
+        "start-automation_heartbeat_scheduled" => "Scheduled follow-ups"
+        "start-automation_heartbeat_run_now" => "Follow-ups run now"
+        "start-app_tool_create_thread" => "Agent-created tasks"
+        "start-app_tool_send_message" => "Agent follow-ups"
+        "unknown" | "start-unknown" | "" => "Unknown"
+        "fast" => "Fast"
+        "standard" => "Standard"
+        "other" | "start-other" => "Other"
+        _ => key.clone()
+    }
+}
+
+// Recent chats come from Codex, and what they used from the backend.
+priv const CHAT_DAYS: u64 = 30
+priv const BATCH: u64 = 100
+// A personal plan is asked for a chat together with its subagents, which takes
+// two more requests to Codex for each one.
+priv const FAMILIES: u64 = 50
+
+priv fn list_chats(mut a: session.App,cursor: str,files: bool = false) {
+    let next = if cursor.is_empty() { "null" } else { std.json.encode(cursor) }
+    call(mut a,session.Call { id:"",method:"thread/list",context:"usage/chats",text:if files { "files" } else { "" } },
+        "{\"limit\":100,\"sortKey\":\"updated_at\",\"sortDirection\":\"desc\",\"modelProviders\":[],\"archived\":false,\"currentAccountOnly\":true,\"useStateDbOnly\":${!files},\"cursor\":$next}")
+}
+priv fn chats_at(a: session.App) -> Option<u64> {
+    for i in 0..a.ledger.reports.len() { if a.ledger.reports[i].kind == "chats" && a.ledger.reports[i].state == .Loading { return .Some(i) } }
+    .None
+}
+priv fn chats_failed(mut a: session.App,at: u64) { a.ledger.reports[at].state = .Failed; a.ledger.reports[at].issue = "Could not list your chats" }
+
+priv fn chats_page(mut a: session.App,source: str,result: std.json.Value,good: bool) {
+    let at = chats_at(a) ?? { return }
+    let data = result.get("data") ?? .Null
+    if !good || !data.is_array() {
+        // The index can be missing or damaged. Then Codex reads the files.
+        if source.is_empty() { a.ledger.reports[at].chats.clear(); list_chats(mut a,"",true) } else { chats_failed(mut a,at) }
+        return
+    }
+    let oldest = less(a.now_ms/1000,CHAT_DAYS*86400)
+    let personal = session.account_family(a.ledger.plan) == "personal"
+    let most = if personal { FAMILIES } else { 10*BATCH }
+    let past = false
+    for i in 0..data.len() {
+        let one = data.at(i) ?? .Null
+        if (number(one,"updatedAt") ?? 0) < oldest { past = true; continue }
+        add_chat(mut a.ledger.reports[at],one,most)
+    }
+    let next = field(result,"nextCursor")
+    let n = a.ledger.reports[at].chats.len()
+    if !past && !next.is_empty() && data.len() > 0 && n < most { list_chats(mut a,next,!source.is_empty()); return }
+    if n == 0 { report_read(mut a,at); return }
+    if !personal { ask_use(mut a,at); return }
+    a.ledger.reports[at].waits = 2*n
+    for i in 0..n { for archived in [false,true] { ask_kin(mut a,at,i,archived,"") } }
+}
+priv fn add_chat(mut r: session.Report,one: std.json.Value,most: u64) {
+    let id = field(one,"id")
+    let passing = (one.get("ephemeral") ?? .Null).as_bool() ?? false
+    if passing || !plain_token(id) || !field(one,"parentThreadId").is_empty() { return }
+    let known = for c in r.chats { if c.id == id { break true } } else { false }
+    if known || r.chats.len() >= most { return }
+    let title = field(one,"name").trim()
+    if title.is_empty() { title = session.plain_text(field(one,"preview")).replace("\n"," ").trim() }
+    r.chats.push(session.ChatUse { id,title:if title.is_empty() { "Untitled chat" } else { title },created:number(one,"createdAt") ?? 0,updated:number(one,"updatedAt") ?? 0 })
+}
+// What the chats of a team used, for as many of them at once as the backend takes.
+priv fn ask_use(mut a: session.App,at: u64) {
+    let n = a.ledger.reports[at].chats.len()
+    let from = 0u64
+    while from < n {
+        let ids: Vec<str> = []
+        for i in from..least(n,from+BATCH) { ids.push(a.ledger.reports[at].chats[i].id.clone()) }
+        a.ledger.reports[at].waits += 1
+        let by = a.ledger.reports[at].by.clone()
+        send_errand(mut a,session.Errand { kind:"chats",by,path:"usage/thread_usage/query",body:"{\"thread_ids\":${std.json.encode(ids)}}" })
+        from += BATCH
+    }
+}
+priv fn less(a: u64,b: u64) -> u64 { if a > b { a-b } else { 0 } }
+
+priv fn ask_kin(mut a: session.App,at: u64,i: u64,archived: bool,cursor: str) {
+    let root = std.json.encode(a.ledger.reports[at].chats[i].id)
+    let next = if cursor.is_empty() { "null" } else { std.json.encode(cursor) }
+    call(mut a,session.Call { id:"",method:"thread/list",context:"usage/kin/$i",text:if archived { "archived" } else { "" } },
+        "{\"limit\":100,\"sortKey\":\"updated_at\",\"sortDirection\":\"desc\",\"modelProviders\":[],\"archived\":$archived,\"currentAccountOnly\":false,\"ancestorThreadId\":$root,\"cursor\":$next}")
+}
+// A chat is only asked for with all of its subagents. A part of them would
+// look like all there is.
+priv fn kin_page(mut a: session.App,place: str,archived: str,result: std.json.Value,good: bool) {
+    let at = chats_at(a) ?? { return }
+    let i = std.num.parse_u64(place) ?? { return }
+    if i >= a.ledger.reports[at].chats.len() { return }
+    let data = result.get("data") ?? .Null
+    let whole = good && data.is_array()
+    for j in 0..data.len() {
+        let one = data.at(j) ?? .Null
+        let id = field(one,"id")
+        // An older server can ignore the question and list everything.
+        if !plain_token(id) || field(one,"parentThreadId").is_empty() || id == a.ledger.reports[at].chats[i].id { whole = false; break }
+        if !a.ledger.reports[at].chats[i].kin.contains(id) { a.ledger.reports[at].chats[i].kin.push(id) }
+    }
+    let next = field(result,"nextCursor")
+    if whole && !next.is_empty() && data.len() > 0 && a.ledger.reports[at].chats[i].kin.len() < 500 { ask_kin(mut a,at,i,!archived.is_empty(),next); return }
+    if !whole || !next.is_empty() { a.ledger.reports[at].chats[i].kin = ["?"] }
+    a.ledger.reports[at].waits = less(a.ledger.reports[at].waits,1)
+    if a.ledger.reports[at].waits > 0 { return }
+    let body = ""
+    let count = 0u64
+    for c in a.ledger.reports[at].chats {
+        if c.kin.contains("?") || count+1+c.kin.len() > 1000 { continue }
+        count += 1+c.kin.len()
+        if !body.is_empty() { body.push(",") }
+        body.push("{\"thread_id\":${std.json.encode(c.id)},\"created_at\":\"${moment(c.created)}\",\"descendant_thread_ids\":${std.json.encode(c.kin)}}")
+    }
+    if body.is_empty() { report_read(mut a,at); return }
+    a.ledger.reports[at].waits = 1
+    let by = a.ledger.reports[at].by.clone()
+    send_errand(mut a,session.Errand { kind:"chats",by,path:"usage/thread_usage/query_v2",body:"{\"threads\":[$body]}" })
+}
+priv fn moment(seconds: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns:least(seconds,9_000_000_000).to_i64()*1_000_000_000 }) }
+priv fn chats_settled(mut a: session.App,at: u64) {
+    a.ledger.reports[at].waits = less(a.ledger.reports[at].waits,1)
+    if a.ledger.reports[at].waits == 0 { report_read(mut a,at) }
+}
+priv fn read_chats(mut r: session.Report,v: std.json.Value) -> bool {
+    let list = v.get("threads") ?? .Null
+    if !list.is_array() { return false }
+    if session.parse_moment(field(v,"data_as_of")) is .Some(ms) { r.fresh = ms }
+    for i in 0..list.len() {
+        let one = list.at(i) ?? .Null
+        let id = field(one,"thread_id")
+        let status = field(one,"data_status")
+        for c in mut r.chats {
+            if c.id != id { continue }
+            c.credits = micros(one,"estimated_usage_credits_micros")
+            if c.credits is .None { c.credits = decimal(one.get("balance_usage_credits") ?? .Null) }
+            c.weekly = fraction(one,"weekly_limit_percent")
+            c.five = fraction(one,"five_hour_limit_percent")
+            c.known = if status.is_empty() { c.credits is .Some(_) } else { status != "unavailable" }
+        }
+    }
+    true
+}
+priv fn decimal(v: std.json.Value) -> Option<f64> {
+    let n = std.num.parse_f64(v.as_str() ?? { return .None }) ?? { return .None }
+    if n != n || n > 1.0e18 || n < -1.0e18 { .None } else { .Some(n) }
+}

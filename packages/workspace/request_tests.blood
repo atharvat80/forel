@@ -1,0 +1,176 @@
+namespace desk
+
+priv fn asked(header: bool,deferred: bool = false) -> Workspace {
+    let w = live_composer()
+    w.prefs.set(.Pet,"Off")
+    w.a.busy = true
+    w.a.turn_id = "u"
+    w.a.entries.push(session.Entry { role:.User,text:"Set it up",turn:"u" })
+    w.a.entries.push(session.Entry { role:.Assistant,text:"I read the layout first",turn:"u" })
+    let side: Vec<session.Choice> = []
+    for name in ["Left","Right","Hidden by default"] { side.push(session.Choice { label:name.clone(),description:"About $name" }) }
+    let first = session.Question { id:"a",question:"Where would you put the sidebar?",isSecret:.None,options:.Some(move side) }
+    if header { first.header = .Some("Sidebar") }
+    let second = session.Question { id:"b",question:"When should it save?",isSecret:.None,options:.None }
+    let pending = session.Pending { id:"9",title:"",details:"",questions:[move first,move second],deferred }
+    session.record_questions(mut w.a,mut pending,"u")
+    if deferred { w.a.inbox.push(move pending) } else { w.a.requests.push(move pending) }
+    sync(mut w)
+    w
+}
+priv fn count_of(s: paint.Scene,text: str) -> u64 {
+    let n = 0u64
+    for r in s.runs { if r.text.contains(text) { n += 1 } }
+    n
+}
+
+test "a question docks above the composer and shows once" {
+    let w = asked(true)
+    let s = frame(mut w,110,32)
+    assert docked(w) && !s.modal && has(s,"I read the layout first")
+    assert count_of(s,"Where would you put the sidebar?") == 1 && has(s,"Something else…") && has(s,"Answer above")
+    assert has(s,"◉") && has(s,paint.PENDING) && hit_of(s,.Answer).y < hit_of(s,.Focus).y
+}
+
+test "answers leave one line per question and the options go" {
+    let w = asked(true)
+    press(mut w,'3')
+    press(mut w,terminal.KEY_ENTER)
+    assert has(frame(mut w,110,32),"Back")
+    paste(mut w,"After a pause")
+    press(mut w,terminal.KEY_ENTER)
+    sync(mut w)
+    let s = frame(mut w,110,32)
+    assert reads(s,"Sidebar") && has(s,"Hidden by default") && has(s,"After a pause") && !has(s,"About Left") && !has(s,"Right")
+    let i = w.a.entries.len()-1
+    fold(mut w,i)
+    assert has(frame(mut w,110,32),"Where would you put the sidebar?")
+}
+
+test "typing over an option starts an answer of your own" {
+    let w = asked(false)
+    press(mut w,'1')
+    assert w.answer.text() == "Left"
+    press(mut w,'T')
+    press(mut w,'o')
+    assert w.answer.text() == "To" && w.a.answers.is_empty()
+    w.answer.clear()
+    press(mut w,'2')
+    press(mut w,terminal.KEY_BACKSPACE)
+    assert w.answer.is_empty()
+    press(mut w,terminal.KEY_DOWN)
+    assert w.answer.text() == "Left"
+    press(mut w,terminal.KEY_UP)
+    assert w.answer.is_empty()
+    press(mut w,terminal.KEY_UP)
+    assert w.answer.text() == "Hidden by default"
+    press(mut w,terminal.KEY_DOWN)
+    assert w.answer.is_empty()
+    // One of several questions can be left blank, which sends nothing yet.
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.answers == [""] && w.a.outbox.is_empty()
+}
+
+test "a chosen option keeps its label and takes a note" {
+    for note in ["","  near the 2 files "] {
+        let w = asked(true)
+        press(mut w,'1')
+        assert has(frame(mut w,110,32),"Add note")
+        press(mut w,terminal.KEY_TAB)
+        assert w.answer.text() == "Left — note: "
+        assert has(frame(mut w,110,32),"Drop note")
+        paste(mut w,note)
+        // A digit or an arrow is part of the note, not another choice.
+        if !note.is_empty() { press(mut w,'2'); press(mut w,terminal.KEY_UP); assert w.answer.text().starts_with("Left — note: ") && w.answer.text().contains("2") }
+        press(mut w,terminal.KEY_ENTER)
+        press(mut w,terminal.KEY_ESCAPE)
+        press(mut w,terminal.KEY_ENTER)
+        press(mut w,'b',terminal.MOD_CTRL)
+        assert w.answer.text().starts_with("Left") && w.answer.text().contains("near") == !note.is_empty()
+        press(mut w,terminal.KEY_ENTER)
+        paste(mut w,"Now")
+        press(mut w,terminal.KEY_ENTER)
+        let sent = w.a.outbox[0].clone()
+        if note.is_empty() { assert sent.contains("\"a\":{\"answers\":[\"Left\"]}") }
+        else { assert sent.contains("\"a\":{\"answers\":[\"Left\",\"user_note: near the 2 files 2\"]}") }
+        assert sent.contains("\"b\":{\"answers\":[\"Now\"]}")
+    }
+    let w = asked(true)
+    press(mut w,'1')
+    click(mut w,hit_of(frame(mut w,110,32),.AnswerNote),0)
+    paste(mut w,"gone")
+    press(mut w,terminal.KEY_TAB)
+    assert w.answer.text() == "Left"
+}
+
+test "blank answers are sent only after a second Enter" {
+    let w = asked(true)
+    press(mut w,terminal.KEY_ENTER)
+    sync(mut w)
+    paste(mut w,"Now")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.is_empty() && has(frame(mut w,110,32),"Send with 1 left blank?") && w.answer.text() == "Now"
+    // Going back and answering leaves nothing to confirm.
+    press(mut w,'b',terminal.MOD_CTRL)
+    press(mut w,'2')
+    press(mut w,terminal.KEY_ENTER)
+    assert !has(frame(mut w,110,32),"left blank")
+    press(mut w,'b',terminal.MOD_CTRL)
+    press(mut w,terminal.KEY_BACKSPACE)
+    press(mut w,terminal.KEY_ENTER)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.is_empty()
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("\"a\":{\"answers\":[]},\"b\":{\"answers\":[\"Now\"]}")
+    assert w.a.entries[w.a.entries.len()-1].dialogue.answers[0] == "Left blank"
+}
+
+test "a waiting question keeps its place with one way to answer" {
+    let w = asked(true,true)
+    let s = frame(mut w,110,32)
+    assert has(s,"Where would you put the sidebar?") && !has(s,"About Left") && !docked(w)
+    click(mut w,hit_of(s,.AnswerQuestion),0)
+    sync(mut w)
+    let open = frame(mut w,110,32)
+    assert docked(w) && count_of(open,"Where would you put the sidebar?") == 1 && has(open,"About Left")
+    press(mut w,terminal.KEY_ESCAPE)
+    sync(mut w)
+    assert w.a.inbox.len() == 1 && has(frame(mut w,110,32),"Where would you put the sidebar?")
+}
+
+test "the expand key gives a long request the whole window and back" {
+    let w = asked(true)
+    for _ in 0..2 {
+        press(mut w,'x',terminal.MOD_CTRL)
+        press(mut w,'z')
+        let s = frame(mut w,110,32)
+        assert s.modal == w.request_full && docked(w) != w.request_full && has(s,"About Left")
+    }
+    assert !w.request_full && w.answer.is_empty()
+    w.request_full = true
+    press(mut w,'1')
+    press(mut w,terminal.KEY_ENTER)
+    paste(mut w,"Now")
+    press(mut w,terminal.KEY_ENTER)
+    sync(mut w)
+    assert !w.request_full && !frame(mut w,110,32).modal
+}
+
+test "requests fit every size with their keys in view" {
+    for n in 0..60 {
+        let w = asked(n%2 == 0)
+        let s = frame(mut w,36+3*n,13+n)
+        assert hit_of(s,.Respond).w > 0 && hit_of(s,.Decline).w > 0
+        for r in s.runs { assert r.x+r.w <= s.cols && r.y+r.h <= s.rows }
+    }
+}
+
+test "a long folder or command is never shortened" {
+    let w = live_composer()
+    let folder = "/tmp/${paint.repeat("nested/",12)}end"
+    w.a.requests.push(session.Pending { id:"1",title:"Run command?",details:"make all",fields:[session.ApprovalField { label:"Directory",value:folder.clone() }] })
+    sync(mut w)
+    let s = frame(mut w,70,30)
+    assert has(s,"Directory") && has(s,"end") && !has(s,"in /tmp")
+    assert has(frame(mut w,130,30),"in $folder")
+}

@@ -1,0 +1,312 @@
+namespace session
+
+// These snapshots belong to the subscription, never to the visible pane.
+pub struct Usage {
+    context: Option<u64> = .None
+    // The last sample describes the current window. The remaining counters are cumulative.
+    last_input: Option<u64> = .None
+    last_cached: Option<u64> = .None
+    last_output: Option<u64> = .None
+    capacity: Option<u64> = .None
+    total: Option<u64> = .None
+    input: Option<u64> = .None
+    cached: Option<u64> = .None
+    writes: Option<u64> = .None
+    output: Option<u64> = .None
+    reasoning: Option<u64> = .None
+}
+
+// What the latest request was made of. New is the input that was not cached.
+@derive(Copy)
+pub struct Breakdown { cached: u64, fresh: u64, output: u64 }
+// Nothing unless every part is known and they add up to the whole. A count
+// that is missing or contradicts the others is not zero.
+pub fn breakdown(u: Usage,used: u64) -> Option<Breakdown> {
+    let input = u.last_input ?? { return .None }
+    let cached = u.last_cached ?? { return .None }
+    let output = u.last_output ?? { return .None }
+    if cached > input || input > used || output != used-input { return .None }
+    .Some(Breakdown { cached,fresh:input-cached,output })
+}
+
+// How much of a plan's allowance is used, and when it returns.
+pub struct Limit { name: str, used: u64, resets: u64 = 0 }
+// A window that has since reset says nothing about now.
+pub fn limit_used(one: Limit,now_ms: u64) -> u64 { if one.resets > 0 && now_ms >= one.resets { 0 } else { one.used } }
+
+// Where an agent stands, in Codex's words for it. Unknown and waiting are
+// worked out here. `Other` keeps a word from a newer Codex.
+@derive(std.Eq)
+pub enum AgentState { Unknown, PendingInit, Running, Waiting, Completed, Shutdown, Interrupted, Errored, NotFound, Other(str) }
+
+pub struct Agent {
+    id: str
+    parent: str = ""
+    name: str = ""
+    path: str = ""
+    role: str = ""
+    model: str = ""
+    assignment: str = ""
+    activity: str = ""
+    result: str = ""
+    state: AgentState = .Unknown
+    tokens: Option<u64> = .None
+    source: u64 = 0
+    revision: u64 = 0
+    // Live state from this agent's own events. Times are Unix milliseconds.
+    turn: str = ""
+    started: u64 = 0
+    ended: u64 = 0
+    action: str = ""
+    action_id: str = ""
+    recent: Vec<str> = []
+    steps: Vec<ProgressStep> = []
+    files: Vec<str> = []
+    calls: u64 = 0
+    patches: Vec<Patch> = []
+    live: bool = false
+    // Newer subagents accept input from their parent only.
+    direct: bool = false
+    // Who reviews this agent's running turn, once Codex confirmed a change,
+    // and the choice it refused.
+    reviewer: str = ""
+    refused: str = ""
+    // What the Inspector shows while this agent's transcript is open. Codex
+    // sends the usage while the agent works and never repeats it later.
+    usage: Usage = Usage {}
+    growth: Vec<u64> = []
+    changes: Vec<FileChange> = []
+    guard: Guard = Guard {}
+    effort: str = ""
+    folder: str = ""
+}
+
+// A proposed edit, kept until its item completes so an approval can show it.
+// Item IDs can repeat in later turns.
+pub struct Patch { turn: str, id: str, text: str }
+
+pub struct Read {
+    id: str
+    kind: str
+    target: str
+    started: u64 = 0
+    revision: u64 = 0
+}
+
+// An item of the selected agent that its own events changed. It is newer here
+// than in a page that was asked for earlier, or as long as it is unfinished.
+pub struct LiveItem { key: str, turn: str, open: bool }
+
+pub struct Insights {
+    agents: Vec<Agent> = []
+    reads: Vec<Read> = []
+    candidates: Vec<str> = []
+    // Agents seen in live events whose name and role are not known yet.
+    unnamed: Vec<str> = []
+    // Agents Codex reports as idle before they were seen to finish.
+    unsettled: Vec<str> = []
+    // Changes when a visible agent field does, never on streamed output.
+    agents_version: u64 = 0
+    agent_error: str = ""
+    selected: str = ""
+    refresh_at: u64 = 0
+    // Selected agent only, oldest item first. Independent of the root chat cache.
+    transcript: Vec<Entry> = []
+    transcript_version: u64 = 0
+    deltas: TailDeltas = TailDeltas {}
+    fresh: Vec<LiveItem> = []
+    label_version: u64 = 0
+    cursor: str = ""
+    history_error: str = ""
+    recent: Vec<Choice> = []
+    recent_cursor: str = ""
+    recent_query: str = ""
+    recent_scope: str = ""
+    recent_error: str = ""
+    recent_loaded: bool = false
+    // A list arrived before, so an empty one is known to be empty.
+    recent_known: bool = false
+    goal: str = ""
+    goal_state: str = ""
+    completed: bool = false
+    failed: bool = false
+    interrupted: bool = false
+}
+
+pub fn agent_index(a: App,id: str) -> u64 {
+    for i in 0..a.info.agents.len() { if a.info.agents[i].id == id { return i } }
+    a.info.agents.len()
+}
+
+// Metadata can arrive out of order. Only a proven chain back to this
+// conversation is visible, including after reconnecting to a busy server.
+pub fn agent_depth(a: App,i: u64) -> u64 {
+    let at = i
+    for depth in 0..a.info.agents.len() {
+        if at >= a.info.agents.len() { break }
+        let parent = a.info.agents[at].parent
+        if parent.is_empty() { break }
+        if parent == a.thread_id { return depth+1 }
+        at = agent_index(a,parent)
+    }
+    0
+}
+
+// Every agent turn that runs now, one "thread<Tab>turn" on a line of its own.
+// Those in `taken` belong to an earlier task.
+pub fn running_agents(a: App,taken: str = "") -> str {
+    let out = ""
+    let skip = taken.split("\n")
+    for i in 0..a.info.agents.len() {
+        let row = a.info.agents[i]
+        let line = "${row.id}\t${row.turn}"
+        if row.live && !row.turn.is_empty() && agent_depth(a,i) > 0 && !agent_finished(row) && !skip.contains(line) { out.push("\n$line") }
+    }
+    out
+}
+
+pub fn agent_label(row: Agent) -> str {
+    if !row.name.is_empty() { return row.name.clone() }
+    if !row.path.is_empty() {
+        let i = row.path.rfind("/") ?? { return row.path.clone() }
+        if i+1 < row.path.len() { return row.path[i+1..].clone() }
+    }
+    if !row.role.is_empty() { return row.role.clone() }
+    "Agent"
+}
+
+// What the agent was asked to do. Codex encrypts the instructions it gives to
+// newer agents, so only the name of their task is known.
+pub fn agent_task(row: Agent) -> str {
+    if !row.assignment.is_empty() { return row.assignment.clone() }
+    path_name(row.path)
+}
+priv fn path_name(path: str) -> str {
+    let i = path.rfind("/") ?? { return "" }
+    let name = path[i+1..].clone()
+    name.replace("_"," ")
+}
+// A short word on what sets this agent apart: its role, or its task's name.
+pub fn agent_about(row: Agent) -> str {
+    if row.role.is_empty() { path_name(row.path) } else { row.role.clone() }
+}
+pub fn agent_sealed(row: Agent) -> bool { row.assignment.is_empty() && !row.path.is_empty() }
+
+pub fn agent_finished(row: Agent) -> bool {
+    row.state == .Completed || row.state == .Shutdown || row.state == .Interrupted || row.state == .Errored || row.state == .NotFound
+}
+
+// The request that is blocking this agent, if any.
+pub fn agent_request(a: App,id: str) -> Option<u64> {
+    for i in 0..a.requests.len() { if a.requests[i].thread == id { return .Some(i) } }
+    .None
+}
+
+pub fn agent_waiting(a: App,row: Agent) -> bool {
+    if row.state == .Waiting || agent_request(a,row.id) is .Some(_) { return true }
+    for q in a.inbox { if q.thread == row.id { return true } }
+    false
+}
+
+@derive(Copy)
+pub struct AgentCount { waiting: u64 = 0, working: u64 = 0, done: u64 = 0, failed: u64 = 0 }
+
+pub fn count_agents(a: App) -> AgentCount {
+    let n = AgentCount {}
+    for i in 0..a.info.agents.len() {
+        if agent_depth(a,i) == 0 { continue }
+        let row = a.info.agents[i]
+        if agent_waiting(a,row) { n.waiting += 1 }
+        else if row.state == .Errored || row.state == .NotFound { n.failed += 1 }
+        else if agent_finished(row) { n.done += 1 }
+        else { n.working += 1 }
+    }
+    n
+}
+
+pub fn waiting(a: App) -> bool { !a.requests.is_empty() || !a.inbox.is_empty() }
+
+
+// Most urgent first, so a blocked agent is never below finished ones.
+pub fn agent_rank(a: App,row: Agent) -> u64 {
+    if agent_waiting(a,row) { 0 } else if !agent_finished(row) { 1 }
+    else if row.state == .Errored || row.state == .NotFound { 2 } else { 3 }
+}
+
+priv fn plain_line(text: str) -> str {
+    for line in text.split("\n") {
+        let t = line.replace("**","").replace("`","").trim()
+        while t.starts_with("#") { t = t[1..].trim() }
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+// One line that answers "what is this agent doing?" in every view.
+pub fn agent_line(a: App,row: Agent) -> str {
+    if agent_request(a,row.id) is .Some(i) {
+        let ask = a.requests[i]
+        if !ask.questions.is_empty() { return "Has a question" }
+        if ask.patch { return "Wants to edit files" }
+        if ask.title == "Run command?" { return "Wants to run ${plain_line(ask.details)}" }
+        return ask.title.clone()
+    }
+    if agent_waiting(a,row) { return "Has a question" }
+    if agent_finished(row) {
+        let text = plain_line(row.result)
+        if !text.is_empty() { return text }
+        return match row.state { .Interrupted | .Shutdown => "Stopped", .Errored => "Failed", .NotFound => "No longer available", _ => "Done" }
+    }
+    if !row.action.is_empty() { return row.action.clone() }
+    if row.state == .Unknown { return "Last known activity unavailable" }
+    let text = plain_line(row.activity)
+    if text.is_empty() { if row.state == .PendingInit { "Starting" } else { "Working" } } else { text }
+}
+
+pub fn agent_time(a: App,row: Agent) -> str {
+    if row.started == 0 { return "" }
+    let end = if row.ended > 0 { row.ended } else if agent_finished(row) { return "" } else { a.now_ms }
+    if end > row.started { elapsed(end-row.started) } else { "" }
+}
+
+pub fn agent_mark(a: App,row: Agent) -> str {
+    match agent_rank(a,row) { 0 => "!", 1 => "●", 2 => "✗", _ => if row.state == .Completed { "✓" } else { "■" } }
+}
+
+// Counts in words, such as "1 needs you, 2 working, 1 done".
+pub fn agent_counts(n: AgentCount) -> str {
+    let out = ""
+    for (count,label) in [(n.waiting,if n.waiting == 1 { "needs you" } else { "need you" }),(n.working,"working"),(n.failed,"failed"),(n.done,"done")] {
+        if count == 0 { continue }
+        if !out.is_empty() { out.push(", ") }
+        out.push("$count $label")
+    }
+    out
+}
+
+// Bring an agent's request to the front, unless the user is mid-answer.
+pub fn raise_request(mut a: App,thread: str) {
+    let i = agent_request(a,thread) ?? { return }
+    if i == 0 || !a.requests[0].questions.is_empty() || !a.requests[i].questions.is_empty() { return }
+    let row = a.requests.remove(i) ?? { return }
+    a.requests.insert(0,move row) ?? { return }
+    clear_request_choice(mut a)
+}
+
+// Conversations show the same list, so it can move along between them.
+pub fn share_recent(from: Insights,mut to: Insights) {
+    to.recent = from.recent.clone()
+    to.recent_cursor = from.recent_cursor.clone()
+    to.recent_query = from.recent_query.clone()
+    to.recent_scope = from.recent_scope.clone()
+    to.recent_known = from.recent_known
+}
+
+// Prepending history, changing a disclosure or updating an earlier tool breaks
+// the run. The next live delta starts a new interval at the current version.
+pub fn agent_text_changed(mut info: Insights,index: u64) {
+    if index+1 == info.transcript.len() {
+        info.deltas.extend(info.transcript_version)
+    }
+    info.transcript_version += 1
+}

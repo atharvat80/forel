@@ -1,0 +1,13 @@
+  ‹ Back  Proposal 1        1 / 22
+
+›   Resume interrupted streams   ▌
+                                 ▌
+    1. Keep the last acknowledged
+       event ID on each
+       connection.
+    2. Send Last-Event-ID on
+       retry and ignore
+
+  c Comment   f Comments
+  e Edit   Versions    a Implement
+  Code   ▷ Replay   gpt-5.4    10%

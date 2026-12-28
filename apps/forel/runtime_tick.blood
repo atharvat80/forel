@@ -1,0 +1,195 @@
+namespace forel
+
+// How often the loop looks for news, in nanoseconds. Codex's pipe cannot be
+// waited on, so while anything is pending the loop looks once a frame.
+const FRAME: u64 = 16_000_000
+const IDLE_LOOK: u64 = 200_000_000
+// A running spelling job is asked more often, so fixes follow the typing.
+const JOB_LOOK: u64 = 4_000_000
+// The spinner's pace and the replay's.
+const SPIN: u64 = 150_000_000
+const REPLAY_STEP: u64 = 85_000_000
+// A stop is asked for again after the first, and called overdue after the second.
+const RETRY_STOP: u64 = 350_000_000
+const OVERDUE: u64 = 5_000_000_000
+
+// The programs that work beside the screen, and what each of them is busy
+// with. One value lasts from the first screen to the last.
+priv linear struct Background {
+    // These stop when the screen closes, and start over on the next one.
+    speller: Option<std.sys.IoChild> = .None
+    query: Query = Query {}
+    kept: Kept = Kept {}
+    updater: Job = Job {}
+    update: WordUpdate = WordUpdate {}
+    reader: Job = Job {}
+    reading: ReadJob = ReadJob {}
+    scout: Job = Job {}
+    lookup: Lookup = Lookup {}
+    runner: Job = Job {}
+    courier: Courier = Courier {}
+    painter: Job = Job {}
+    // These go on while an editor has the terminal. The album keeps its
+    // pictures, the call ends in leave_call, and Git is never interrupted.
+    album: Album = Album {}
+    helper: Option<std.sys.IoChild> = .None
+    call: Call = Call {}
+    gardener: Option<std.sys.IoChild> = .None
+    plot: Plot = Plot {}
+}
+// The screen closed. Nothing it started is left running or half done.
+priv fn stop_background(mut b: Background) needs { std.sys.Process } {
+    b.painter.stop()
+    if b.album.started != 0 { stop_picture(mut b.album) }
+    b.reader.stop()
+    b.reading = ReadJob {}
+    b.scout.stop()
+    b.lookup = Lookup {}
+    b.runner.stop()
+    b.courier = Courier {}
+    close_child(mut b.speller)
+    b.query = Query {}
+    b.kept = Kept {}
+    b.updater.stop()
+    b.update = WordUpdate {}
+}
+// Forel is leaving. A worktree that Git is still writing is left to it.
+priv fn end_background(move b: Background) needs { std.sys.Process } {
+    let Background { speller,updater,reader,scout,runner,painter,helper,gardener,.. } = move b
+    Job.end(move painter)
+    Job.end(move reader)
+    Job.end(move scout)
+    Job.end(move runner)
+    Job.end(move updater)
+    match speller { .Some(c) => engine.close(move c), .None => () }
+    match helper { .Some(c) => std.sys.IoChild.abort(move c), .None => () }
+    leave_trees(move gardener)
+}
+// A helper that the loop has to look at again soon, though no key was pressed.
+priv fn Background.busy(b: Background) -> bool {
+    b.reader.running() || b.scout.running() || b.painter.running() || b.runner.running() || !b.plot.job.is_empty()
+}
+
+priv fn tick_helpers(mut w: desk.Workspace,mut sides: desk.Sides,mut b: Background,now: u64) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let dirty = if sides.focused { desk.tick_editor(mut sides.chats[sides.current],now) } else { desk.tick_editor(mut w,now) }
+    if desk.tick_panes(mut w,mut sides,now) { dirty = true }
+    if voice(mut w,mut sides,mut b.helper,mut b.call,now) { dirty = true }
+    if trees(mut w,mut sides,mut b.gardener,mut b.plot) { dirty = true }
+    if folders(mut w,mut sides,mut b.scout,mut b.lookup,now) { dirty = true }
+    if reports(mut w,mut sides,mut b.runner,mut b.courier,now) { dirty = true }
+    dirty
+}
+// What Codex asked for and what is due to be asked. True when it shows.
+// The checks do not all cover the same conversations, so each names its own:
+// a page opens for all of them, but a main one in the background does not ask
+// for a frame. Recaps and a stop are timed for the one in front, names for
+// the main ones, lists and inventories for the one in front and the side chats.
+priv fn answer_engine(mut w: desk.Workspace,mut sides: desk.Sides,now: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let dirty = visit(mut w.a)
+    if w.a.seek.compare {
+        let same = platform.same_folder(w.a.seek.cwd,w.a.seek.here)
+        engine.folders_compared(mut w.a,same)
+        dirty = true
+    }
+    for other in mut sides.mains { let _ = visit(mut other.a) }
+    for chat in mut sides.chats { if visit(mut chat.a) { dirty = true } }
+    if engine.check_recap(mut w.a,now,!w.focused && w.prefs.on(.AutoRecap)) { dirty = true }
+    let names = w.prefs.on(.Names)
+    if engine.check_naming(mut w.a,now,names) { dirty = true }
+    for other in mut sides.mains { if engine.check_naming(mut other.a,now,names) { dirty = true } }
+    if engine.check_inventory(mut w.a,now) { dirty = true }
+    if engine.check_picker(mut w.a,now) { dirty = true }
+    for chat in mut sides.chats { if tick_side(mut chat,now) { dirty = true } }
+    if tick_stop(mut w,now) { dirty = true }
+    dirty
+}
+priv fn tick_side(mut chat: desk.Workspace,now: u64) -> bool {
+    let dirty = engine.check_picker(mut chat.a,now)
+    if engine.check_inventory(mut chat.a,now) { dirty = true }
+    if engine.check_side(mut chat.a,now) { dirty = true }
+    if !chat.a.stopping { chat.stop_overdue = false }
+    else if chat.a.interrupt.stop_at == 0 { chat.a.interrupt.stop_at = now }
+    else if now >= chat.a.interrupt.stop_at+OVERDUE && !chat.stop_overdue { chat.stop_overdue = true; dirty = true }
+    dirty
+}
+// Asks a second time when Codex may have missed the first, and then says so.
+priv fn tick_stop(mut w: desk.Workspace,now: u64) -> bool {
+    if !w.a.stopping { w.stop_overdue = false; return false }
+    if w.a.interrupt.stop_at == 0 { w.a.interrupt.stop_at = now }
+    if w.a.interrupt.retry && !w.a.interrupt.retried && now >= w.a.interrupt.stop_at+RETRY_STOP && !w.stop_overdue {
+        engine.send_interrupt(mut w.a)
+        w.a.interrupt.retry = false
+        w.a.interrupt.retried = true
+    }
+    if now < w.a.interrupt.stop_at+OVERDUE || w.stop_overdue { return false }
+    w.stop_overdue = true
+    true
+}
+// Deadlines, animations and the replay of the demo.
+priv fn tick_clocks(mut win: Window,mut w: desk.Workspace,mut sides: desk.Sides,clips: u64,now: u64) {
+    let answerable = desk.requests_deadline(w,sides)
+    if answerable != 0 && now >= answerable { win.dirty = true }
+    if desk.pet_deadline(w) != 0 && now >= desk.pet_deadline(w) { win.dirty = true }
+    // The next frame of a GIF on screen.
+    if clips != 0 && now >= clips { win.dirty = true }
+    if now >= win.next_tick && (w.a.busy || desk.pending_sides(sides) || w.a.recap.running || w.replay.playing) && desk.animated(w) {
+        desk.front_and_sides(mut w,mut sides) { one => one.animation += 1 }
+        win.next_tick = now+SPIN
+        win.dirty = true
+    }
+    if w.replay.playing && now >= w.replay.at {
+        desk.step(mut w)
+        w.replay.at = now+REPLAY_STEP
+        win.dirty = true
+    }
+}
+
+// Reads files and checks spelling for the conversation that has the keyboard.
+priv fn attend(mut w: desk.Workspace,mut sides: desk.Sides,mut b: Background,now: u64) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    if !sides.focused { let owner = w.a.client; return attend_to(mut w,mut b,owner,now) }
+    let owner = sides.chats[sides.current].a.side.serial
+    attend_to(mut sides.chats[sides.current],mut b,owner,now)
+}
+priv fn attend_to(mut front: desk.Workspace,mut b: Background,owner: u64,now: u64) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    let dirty = poll_read(mut front,mut b.reader,mut b.reading,owner,now)
+    if b.query.started != 0 && b.query.owner != owner {
+        stop_child(mut b.speller)
+        b.query = Query {}
+    }
+    b.query.owner = owner
+    if spelling(mut front,mut b.speller,mut b.query,mut b.kept,now) { dirty = true }
+    dirty
+}
+// The next check starts a worker that reads the new lists.
+priv fn refresh_words(w: desk.Workspace,mut b: Background,now: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    update_words(w,mut b.updater,mut b.update,now)
+    if !b.update.changed || b.query.started != 0 { return }
+    b.update.changed = false
+    stop_child(mut b.speller)
+}
+
+// When to look for news from Codex again. 0 waits for input alone.
+priv fn wake_at(w: desk.Workspace,sides: desk.Sides,now: u64) -> u64 {
+    if w.replay.playing { w.replay.at }
+    else if w.a.demo || w.a.offline { 0 }
+    else if !w.a.outbox.is_empty() { 1 }
+    else if !w.a.away.is_empty() && w.a.rpc.is_empty() && !desk.pending_sides(sides) { now+IDLE_LOOK }
+    else if desk.pending_sides(sides) || w.a.recap.running || w.a.busy || w.a.info.goal_state.starts_with("active") || !w.a.ready || !w.a.rpc.is_empty() || !w.a.info.reads.is_empty() || !w.a.inventory.id.is_empty() { now+FRAME }
+    else { now+IDLE_LOOK }
+}
+// The first of two times. Zero stands for none.
+priv fn sooner(at: u64,other: u64) -> u64 { if other != 0 && (at == 0 || other < at) { other } else { at } }
+priv fn next_look(w: desk.Workspace,sides: desk.Sides,b: Background,wire: engine.Wire,now: u64) -> u64 {
+    let at = wake_at(w,sides,now)
+    if !w.a.offline { at = sooner(at,engine.due(wire,now)) }
+    let checking = if sides.focused { desk.spelling_deadline(sides.chats[sides.current]) } else { desk.spelling_deadline(w) }
+    at = sooner(at,if b.query.started != 0 { now+JOB_LOOK } else if b.busy() { now+FRAME } else { checking })
+    at = sooner(at,if sides.focused { sides.chats[sides.current].gesture.due } else { w.gesture.due })
+    at = sooner(at,call_due(b.call,now))
+    at = sooner(at,desk.requests_deadline(w,sides))
+    at = sooner(at,desk.pet_deadline(w))
+    sooner(at,b.album.due)
+}

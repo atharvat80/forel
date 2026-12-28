@@ -1,0 +1,159 @@
+namespace engine
+
+// A picker owns at most one request. Closing it drops its ID, so old results
+// cannot replace a new popup or leak across threads.
+priv fn page(mut a: session.App) {
+    let id = next_id(mut a)
+    a.inventory.id = id.clone()
+    if a.inventory.plugins {
+        let params = if a.project.starts_with("/") { "{\"cwds\":[${std.json.encode(a.project)}]}" } else { "{}" }
+        // The installed ones come from this computer, so they are here at once.
+        send_rpc(mut a,id,if a.inventory.catalog { "plugin/list" } else { "plugin/installed" },params)
+    } else {
+        let thread = std.json.encode(a.thread_id)
+        let next = if a.inventory.cursor.is_empty() { "null" } else { std.json.encode(a.inventory.cursor) }
+        send_rpc(mut a,id,"mcpServerStatus/list","{\"threadId\":$thread,\"detail\":\"toolsAndAuthOnly\",\"limit\":50,\"cursor\":$next}")
+    }
+}
+@derive(Copy,std.Eq)
+pub enum InventoryKind { Plugins, Servers, Reload }
+pub fn inventory(mut a: session.App,kind: InventoryKind) {
+    let plugins = kind == .Plugins
+    a.inventory = session.Inventory { plugins, thread: a.thread_id.clone() }
+    if kind == .Reload {
+        let id = next_id(mut a)
+        a.inventory.id = id.clone()
+        send_rpc(mut a,id,"config/mcpServer/reload","{}")
+        a.inventory.cursor = "reload"
+    } else { page(mut a) }
+}
+priv fn fail_inventory(mut a: session.App,problem: str) {
+    a.inventory.id = ""
+    a.inventory.error = problem.clone()
+    a.inventory.updated = true
+}
+pub fn check_inventory(mut a: session.App,now: u64) -> bool {
+    if a.inventory.id.is_empty() { return false }
+    if a.inventory.started == 0 { a.inventory.started = now }
+    if a.offline { fail_inventory(mut a,"Codex disconnected"); return true }
+    // The catalog can be on a server, which takes longer.
+    if now >= a.inventory.started+(if a.inventory.catalog { 60_000_000_000 } else { 12_000_000_000 }) { fail_inventory(mut a,"Request timed out"); return true }
+    false
+}
+
+@derive(std.Json)
+struct PluginInfo { shortDescription: Option<str>, displayName: Option<str> }
+@derive(std.Json)
+struct PluginShare { remotePluginId: Option<str> }
+@derive(std.Json)
+struct Plugin {
+    name: str
+    installed: bool
+    enabled: bool
+    version: Option<str>
+    localVersion: Option<str>
+    interface: Option<PluginInfo>
+    disabledReason: Option<str>
+    id: Option<str>
+    remotePluginId: Option<str>
+    shareContext: Option<PluginShare>
+    source: Option<std.json.Value>
+    installPolicy: Option<str>
+    availability: Option<str>
+}
+@derive(std.Json)
+struct Marketplace { name: str, path: Option<str>, plugins: Vec<Plugin> }
+@derive(std.Json)
+struct PluginResult { marketplaces: Vec<Marketplace>, marketplaceLoadErrors: Option<Vec<Problem>> }
+@derive(std.Json)
+struct PluginReply { result: PluginResult }
+
+priv fn plugins(mut a: session.App,line: str) {
+    let decoded = try std.json.decode<PluginReply>(line)
+    let .Ok(reply) = decoded else { fail_inventory(mut a,"Invalid plugin inventory"); return }
+    for market in reply.result.marketplaces {
+        for plugin in market.plugins {
+            if plugin.installed == a.inventory.catalog || a.inventory.catalog && market.name == "openai-bundled" { continue }
+            a.inventory.rows.push(plugin_row(market,plugin))
+        }
+    }
+    if reply.result.marketplaceLoadErrors is .Some(problems) {
+        if !problems.is_empty() { a.inventory.error = "Marketplace error   ${problems[0].message}" }
+    }
+    if a.inventory.catalog { return }
+    a.inventory.catalog = true
+    a.inventory.started = 0
+    page(mut a)
+}
+priv fn plugin_row(market: Marketplace,plugin: Plugin) -> session.Registration {
+    let version = value_or_empty(plugin.localVersion)
+    if version.is_empty() { version = value_or_empty(plugin.version) }
+    let summary = ""
+    if plugin.interface is .Some(info) { summary = value_or_empty(info.shortDescription) }
+    let blocked = plugin_block(plugin)
+    let place = if plugin.source is .Some(from) { field(from,"type") } else { "" }
+    let remote = if place != "remote" { "" }
+        else if plugin.shareContext is .Some(share) { value_or_empty(share.remotePluginId) } else { value_or_empty(plugin.remotePluginId) }
+    let status = if !plugin.installed { if blocked.is_empty() { "Available" } else { "Blocked" } } else if plugin.enabled { "Enabled" } else { "Disabled" }
+    session.Registration {
+        id: value_or_empty(plugin.id), path: value_or_empty(market.path), remote, installed: plugin.installed, blocked,
+        name: plugin.name.clone(), status,
+        version: move version, marketplace: market.name.clone(), summary: move summary,
+        error: value_or_empty(plugin.disabledReason)
+    }
+}
+// Why it cannot be installed or removed here, if so.
+priv fn plugin_block(plugin: Plugin) -> str {
+    let policy = value_or_empty(plugin.installPolicy)
+    if value_or_empty(plugin.availability) == "DISABLED_BY_ADMIN" { "Your workspace admin has disabled this plugin" }
+    else if plugin.installed && policy == "INSTALLED_BY_DEFAULT" { "Your workspace admin installed this plugin" }
+    else if !plugin.installed && policy == "NOT_AVAILABLE" { "This marketplace does not offer it for installing" }
+    else { "" }
+}
+priv fn auth_label(auth: str) -> str {
+    if auth == "oAuth" { "OAuth" }
+    else if auth == "bearerToken" { "Bearer token" }
+    else if auth == "notLoggedIn" { "Signed out" }
+    else if auth == "unsupported" { "Unsupported" }
+    else { "Unknown" }
+}
+priv fn servers(mut a: session.App,line: str) {
+    let reply = std.json.Value.parse(line) ?? .Null
+    let .Some(result) = reply.get_view("result") else { fail_inventory(mut a,"Invalid MCP reply"); return }
+    let .Some(data) = result.get_view("data") else { fail_inventory(mut a,"Missing MCP data"); return }
+    if !data.is_array() { fail_inventory(mut a,"Invalid MCP data"); return }
+    for i in 0..data.len() {
+        let .Some(item) = data.at_view(i) else { continue }
+        let name = field(item,"name")
+        if name.is_empty() { a.inventory.error = "Ignored invalid server"; continue }
+        let server = session.Registration { name: move name, status: auth_label(field(item,"authStatus")),
+            error: field(item,"toolsError"), summary: field(item,"runtimeStatus") }
+        if item.get_view("tools") is .Some(tools) {
+            if tools is .Object { keys,values } {
+                for j in 0..keys.len() {
+                    server.tools.push(session.Choice { label: keys[j].clone(), description: field(values[j],"description") })
+                }
+            }
+        }
+        a.inventory.rows.push(move server)
+    }
+    let cursor = field(result,"nextCursor")
+    if !cursor.is_empty() {
+        if cursor == a.inventory.cursor { fail_inventory(mut a,"Repeated MCP cursor"); return }
+        a.inventory.cursor = move cursor
+        page(mut a)
+    }
+}
+
+priv fn inventory_reply(mut a: session.App,line: str) {
+    a.inventory.id = ""
+    if a.inventory.thread != a.thread_id { return }
+    a.inventory.updated = true
+    let err = try std.json.decode<ErrorReply>(line)
+    if err is .Ok(v) { fail_inventory(mut a,v.error.message); return }
+    if a.inventory.plugins { plugins(mut a,line) }
+    else if a.inventory.cursor == "reload" {
+        a.inventory.cursor = ""
+        page(mut a)
+    } else { servers(mut a,line) }
+}

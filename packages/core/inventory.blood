@@ -1,0 +1,52 @@
+namespace session
+
+pub struct Registration {
+    name: str
+    status: str
+    marketplace: str = ""
+    version: str = ""
+    summary: str = ""
+    error: str = ""
+    tools: Vec<Choice> = []
+    // For plugins: how Codex finds it, why it cannot be changed, and what is in it.
+    id: str = ""
+    path: str = ""
+    remote: str = ""
+    installed: bool = false
+    blocked: str = ""
+    about: str = ""
+}
+
+pub struct Hook {
+    key: str = ""
+    event: str = ""
+    matcher: str = ""
+    runs: str = ""
+    source: str = ""
+    hash: str = ""
+    trust: str = ""
+    enabled: bool = false
+}
+pub fn needs_review(hook: Hook) -> bool { hook.trust != "trusted" && hook.trust != "managed" }
+pub fn hook_state(hook: Hook) -> str {
+    if hook.trust == "modified" { "Changed, needs review" } else if needs_review(hook) { "New, needs review" }
+    else if hook.trust == "managed" { "Managed" } else if hook.enabled { "On" } else { "Off" }
+}
+
+pub fn plugin_on(row: Registration) -> bool { row.status == "Enabled" }
+
+pub struct Inventory {
+    plugins: bool = false
+    // The installed ones are here. Now come those that can be installed.
+    catalog: bool = false
+    id: str = ""
+    thread: str = ""
+    cursor: str = ""
+    started: u64 = 0
+    updated: bool = false
+    error: str = ""
+    rows: Vec<Registration> = []
+}
+
+// One entry of [tui.keymap]. An action that is there without keys is off.
+pub struct Remap { id: str = "", keys: Vec<str> = [] }

@@ -1,0 +1,101 @@
+namespace engine
+
+// Codex starts turns of its own: to continue a goal, or to compact. They need
+// the same working line, Stop and approvals as a turn the user sent.
+priv fn adopt_turn(mut a: session.App,id: str) {
+    if a.recap.running { cancel_recap(mut a) }
+    server_turn(mut a)
+    on_turn_id(mut a,id)
+}
+
+// A turn without a message of the user's to time or attach it to.
+priv fn server_turn(mut a: session.App) {
+    a.busy = true
+    a.restored = ""
+    a.kind = .Code
+    a.turn_start = a.entries.len()
+    a.turn_ms = a.now_ms
+    a.info.completed = false
+    a.info.failed = false
+    a.info.interrupted = false
+    a.version += 1
+}
+
+// A resumed thread can still be running. Its start is not announced again.
+priv fn resume_turn(mut a: session.App,thread: std.json.Value) {
+    if field(thread.get("status") ?? .Null,"type") != "active" { return }
+    let turns = thread.get("turns") ?? .Null
+    let turn = if a.pages.complete { a.pages.staged.last.clone() }
+        else if turns.len() > 0 { turns.at(turns.len()-1) ?? .Null } else { return }
+    if field(turn,"status") != "inProgress" || field(turn,"id").is_empty() { return }
+    // The restored items already belong to this turn.
+    let start = a.turn_start
+    server_turn(mut a)
+    a.turn_start = start
+    let at = turn.get("startedAt") ?? .Null
+    let seconds = at.as_u64() ?? 0
+    if seconds > 0 && seconds < 9223372036 { a.turn_ms = seconds*1000 }
+    a.turn_id = field(turn,"id")
+    a.restored = a.turn_id.clone()
+}
+
+pub fn compact(mut a: session.App) {
+    if a.busy { a.hint = "Wait for the current turn to finish"; return }
+    if a.demo || !a.ready { a.hint = "Requires a live Codex connection"; return }
+    hold(mut a,session.Held { method:COMPACT })
+}
+priv const COMPACT: str = "thread/compact/start"
+priv fn start_compacting(mut a: session.App) {
+    if a.busy { a.hint = "Wait for the current turn to finish"; return }
+    request(mut a,COMPACT,"{\"threadId\":${std.json.encode(a.thread_id)}}")
+    server_turn(mut a)
+    a.compacting = true
+    a.following = true
+}
+
+priv fn on_compaction(mut a: session.App,id: str,done: bool,at: u64) {
+    a.usage.context = .None
+    if !done {
+        a.compaction = id.clone()
+        a.compaction_ms = if at > 0 { at } else { a.now_ms }
+        return
+    }
+    let i = session.entry_index(mut a,id,.Notice)
+    if a.entries[i].text.is_empty() {
+        let time = if a.compaction == id && a.now_ms > a.compaction_ms { session.elapsed(a.now_ms-a.compaction_ms) } else { "" }
+        a.entries[i].kind = .ContextCompaction
+        a.entries[i].text = if time.is_empty() { "Context compacted" } else { "Context compacted in $time" }
+    }
+    a.compaction = ""
+}
+
+// Interrupting a goal turn alone would only make Codex start the next one.
+priv fn pause_goal(mut a: session.App) {
+    if !a.info.goal_state.starts_with("active") { return }
+    request(mut a,"thread/goal/set","{\"threadId\":${std.json.encode(a.thread_id)},\"origin\":\"user\",\"status\":\"paused\"}","interrupt")
+}
+
+// What Codex says about this conversation as a whole. False for anything else.
+priv fn thread_event(mut a: session.App,method: str,line: str) -> bool {
+    match method {
+        "thread/status/changed" => {
+            // Idle does not say which turn ended. One that was seen to start
+            // also reports its end.
+            if !a.busy || a.restored.is_empty() || a.restored != a.turn_id { return true }
+            if field(event_params(line).get("status") ?? .Null,"type") != "idle" { return true }
+            session.finish_turn(mut a)
+        }
+        "thread/name/updated" => { a.tag = field(event_params(line),"threadName"); a.info.recent_loaded = false; return true }
+        "thread/closed" => {
+            if !a.doomed.id.is_empty() { return true }
+            // Codex let go of it, although it is still open here.
+            if a.recap.running { cancel_recap(mut a) }
+            session.finish_turn(mut a)
+            reload(mut a,"closed")
+        }
+        "thread/reverted" => reverted_elsewhere(mut a)
+        _ => return false
+    }
+    a.version += 1
+    true
+}

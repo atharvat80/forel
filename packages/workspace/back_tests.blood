@@ -1,0 +1,131 @@
+namespace desk
+
+priv fn at(mut w: Workspace,menu: str,label: str) -> bool {
+    w.menu == menu && w.selected < w.order.len() && w.items[w.order[w.selected]].label == label
+}
+
+test "Esc goes back one menu at a time and keeps the place in each" {
+    let w = connected_dialog()
+    list_keys(mut w)
+    paste(mut w,"reason")
+    press(mut w,terminal.KEY_DOWN)
+    let name = w.items[w.order[w.selected]].label.clone()
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == KEY && reads(frame(mut w,100,30),"Esc Back")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == NEW_KEY
+    // A key that cannot be used asks again, which is not another level.
+    press(mut w,'x')
+    assert w.menu == NEW_KEY && w.trail.len() == 2
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu == KEY
+    press(mut w,terminal.KEY_ESCAPE)
+    assert at(mut w,KEYS,name) && w.query.text() == "reason" && reads(frame(mut w,100,30),"Esc Close")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu.is_empty() && w.trail.is_empty()
+}
+
+test "a menu opened by itself or from the command palette has no way back" {
+    let w = connected_dialog()
+    execute(mut w,"theme")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu.is_empty()
+    palette(mut w)
+    paste(mut w,"feedback")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == DIAGNOSTICS && reads(frame(mut w,80,24),"Esc Cancel")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu.is_empty()
+    // One that opens over a chain of others does not lead into it.
+    execute(mut w,"review")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == BRANCHES && w.trail.len() == 1
+    execute(mut w,"theme")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu.is_empty()
+}
+
+test "a setting changed in between shows when its menu comes back" {
+    let w = connected_dialog()
+    execute(mut w,"settings")
+    paste(mut w,"language")
+    press(mut w,terminal.KEY_ENTER)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == LANGUAGES
+    w.prefs.set(.Language,"German (de)")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu == SETTINGS_MENU && w.query.text() == "language" && has(frame(mut w,100,30),"German")
+}
+
+test "a plugin question leads back to the page of that plugin" {
+    let w = connected_dialog()
+    execute(mut w,"plugins")
+    w.a.inventory.rows.push(session.Registration { id:"one",name:"first",marketplace:"shop",status:"Installed",installed:true })
+    w.a.inventory.rows.push(session.Registration { id:"two",name:"second",marketplace:"shop",status:"Installed",installed:true })
+    w.a.inventory.id = ""
+    inventory_ready(mut w)
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_ENTER)
+    for key in [terminal.KEY_ESCAPE,terminal.KEY_ENTER] {
+        press(mut w,terminal.KEY_ENTER)
+        assert w.menu == PLUGIN && w.plugin.id == "two"
+        press(mut w,key)
+        assert w.menu == PLUGINS_MENU && w.browser.detail && w.a.inventory.rows.len() == 2 && has(frame(mut w,100,30),"second")
+    }
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu == PLUGINS_MENU && !w.browser.detail && w.items.len() == 2
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu.is_empty() && w.a.inventory.rows.is_empty()
+}
+
+test "the queue edits, removes and undoes without another menu" {
+    let w = connected_dialog()
+    for text in ["one","two","three"] { w.a.queued.push(session.Queued { text:text.clone(),kind:.Code }) }
+    session.pause_queue(mut w.a,"A long reason that has to stay readable to the end")
+    execute(mut w,"queue")
+    for (cols,rows) in [(36u64,13u64),(80,24),(120,40)] { assert has(frame(mut w,cols,rows),"Paused") && has(frame(mut w,cols,rows),"Remove") }
+    assert has(frame(mut w,80,24),"to the end")
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,'r',terminal.MOD_CTRL)
+    assert w.menu == QUEUE_MENU && w.a.queued.len() == 2 && w.a.queued[1].text == "three" && w.selected == 1
+    for i in 0..w.order.len() { if w.items[w.order[i]].value == "undo" { w.selected = i } }
+    // The rows below the messages have nothing to remove.
+    press(mut w,'r',terminal.MOD_CTRL)
+    assert w.a.queued.len() == 2
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.queued.len() == 3 && w.a.queued[1].text == "two"
+    execute(mut w,"queue")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu.is_empty() && w.prompt.text() == "one" && w.a.queued.len() == 2
+}
+
+test "worktrees are listed below what makes one, also when making one cuts in" {
+    let w = connected_dialog()
+    execute(mut w,"worktree")
+    assert w.menu == TREES && w.order.len() == 2 && has(frame(mut w,80,24),"Loading worktrees")
+    let ask = "{\"id\":3,\"result\":{\"config\":{}}}"
+    engine.receive(mut w.a,ask)
+    assert w.a.trees.job == "list"
+    tree_done(mut w,true,"list",TreeAnswer { list:[session.Tree { root:"/pool/1/app",cwd:"/pool/1/app" }] })
+    sync(mut w)
+    assert w.order.len() == 3 && !has(frame(mut w,80,24),"Loading")
+    paste(mut w,"pool")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == TREE
+    press(mut w,terminal.KEY_ESCAPE)
+    sync(mut w)
+    assert w.menu == TREES && w.query.text() == "pool" && w.order.len() == 1
+    dismiss(mut w)
+    // Chosen before the list is there. Neither answer may drop the other job.
+    execute(mut w,"worktree")
+    engine.receive(mut w.a,"{\"id\":4,\"result\":{\"config\":{}}}")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.trees.want == "create"
+    engine.receive(mut w.a,"{\"id\":5,\"result\":{\"config\":{}}}")
+    tree_done(mut w,true,"list",TreeAnswer {})
+    assert w.a.trees.job == "create"
+    execute(mut w,"worktree")
+    assert w.a.trees.job == "create" && w.a.trees.want.is_empty()
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.hint.contains("still in progress")
+}

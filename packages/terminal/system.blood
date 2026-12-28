@@ -1,0 +1,252 @@
+namespace platform
+
+pub fn capture(program: str, args: Vec<str>, cwd: str = "", limit: u64 = 2_000_000_000) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = limit
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if result is .Some(out) { return out.stdout.clone() }
+    ""
+}
+
+// What the system's accessibility settings say. No answer means no preference.
+pub fn less_motion() -> bool needs { std.sys.Process } {
+    if std.os.macos() { return capture("defaults",["read","com.apple.Accessibility","ReduceMotionEnabled"]).trim() == "1" }
+    // A desktop without this service must not hold up the start.
+    capture("timeout",["0.25","gdbus","call","--session","--dest","org.freedesktop.portal.Desktop","--object-path","/org/freedesktop/portal/desktop",
+        "--method","org.freedesktop.portal.Settings.ReadOne","org.freedesktop.appearance","reduced-motion"]).contains("uint32 1")
+}
+
+pub fn interactive(program: str, args: Vec<str>) -> u8 needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let result = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit,stdout: .Inherit,
+        stderr: .Inherit,own_group: false,reset_sigpipe: true })
+    match result {
+        .Ok(child) => {
+            let status = std.sys.IoChild.wait(move child) ?? .Unknown
+            if status is .Code { code } { return code }
+            1
+        }
+        .Err(_) => 127
+    }
+}
+
+// Where the user sits, as far as the clipboard goes. On another machine the
+// programs here would reach the wrong clipboard.
+@derive(Copy)
+pub struct Seat { mac: bool = false, wayland: bool = false, x11: bool = false, remote: bool = false }
+pub fn seat() -> Seat needs { std.sys.Env } {
+    Seat { mac:std.os.macos(),wayland:!(std.os.env("WAYLAND_DISPLAY") ?? "").is_empty(),x11:!(std.os.env("DISPLAY") ?? "").is_empty(),
+        remote:!(std.os.env("SSH_CONNECTION") ?? "").is_empty() || !(std.os.env("SSH_TTY") ?? "").is_empty() }
+}
+// The programs to try in turn, each with its arguments. With no display named,
+// wl-copy and wl-paste get their chance as they always did.
+pub fn clip_tools(s: Seat,paste: bool) -> Vec<Vec<str>> {
+    if s.remote { return [] }
+    if s.mac { return [[if paste { "pbpaste" } else { "pbcopy" }]] }
+    let tools: Vec<Vec<str>> = []
+    if s.wayland || !s.x11 { tools.push([if paste { "wl-paste" } else { "wl-copy" }]) }
+    if s.x11 {
+        tools.push(if paste { ["xclip","-selection","clipboard","-o"] } else { ["xclip","-selection","clipboard"] })
+        tools.push(["xsel","--clipboard",if paste { "--output" } else { "--input" }])
+    }
+    tools
+}
+// A helper that hangs must not hold the screen for long.
+pub const CLIP_WAIT: u64 = 400_000_000
+
+@derive(Copy,std.Eq)
+pub enum Copied { Done, Missing, Failed }
+priv fn hand_over(mut c: std.sys.IoChild,text: str,until: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let bytes: [u8] = text
+    let sent = 0u64
+    while sent < bytes.len() {
+        let end = if bytes.len()-sent > 65536 { sent+65536 } else { bytes.len() }
+        let n: u64 = try { c.write_some(bytes[sent..end])? } catch {
+            e => { if !(e.kind is std.sys.IoKind.WouldBlock) { return false }; 0u64 }
+        }
+        sent += n
+        if n > 0 { continue }
+        if std.sys.Clock.now() >= until { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns:1_000_000 })
+    }
+    c.close_stdin()
+    let now = std.sys.Clock.now()
+    let exit: Option<std.sys.Exit> = c.wait_within(if until > now { until-now } else { 1u64 }) ?? .None
+    if exit is .Some(status) && status is .Code { code } { return code == 0 }
+    false
+}
+priv fn copy_with(tool: Vec<str>,text: str) -> Copied needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(tool[0])
+    cmd.args = tool[1..].to_vec()
+    let result = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe,stdout: .Null,
+        stderr: .Null,own_group: true,reset_sigpipe: true })
+    match result {
+        .Ok(child) => {
+            let fine = hand_over(mut child,text,std.sys.Clock.now()+CLIP_WAIT)
+            std.sys.IoChild.abort(move child)
+            if fine { .Done } else { .Failed }
+        }
+        .Err(_) => .Missing
+    }
+}
+// Missing when no program for it could be started at all.
+pub fn clipboard(text: str,s: Seat) -> Copied needs { std.sys.Process, std.sys.Clock } {
+    let all = Copied.Missing
+    for tool in clip_tools(s,false) {
+        let one = copy_with(tool,text)
+        if one == .Done { return .Done }
+        if one == .Failed { all = .Failed }
+    }
+    all
+}
+// What a clipboard program gave. None when there is no such program to ask.
+pub fn pasted(s: Seat) -> Option<str> needs { std.sys.Process } {
+    for tool in clip_tools(s,true) {
+        let cmd = std.sys.command(tool[0])
+        cmd.args = tool[1..].to_vec()
+        cmd.timeout_ns = CLIP_WAIT
+        let out: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+        if out is .Some(o) { return .Some(if o.status is .Code { code } && code == 0 { o.stdout.clone() } else { "" }) }
+    }
+    .None
+}
+
+// Where Forel keeps what it saves. `plans` is the start of a file name, which
+// the ID of a conversation completes. Empty for what has no place.
+pub struct Places { config: str = "", dictionary: str = "", plans: str = "", words: str = "" }
+// A folder from the environment counts only as an absolute path.
+priv fn base_folder(named: str,home: str,usual: str) -> str {
+    if named.starts_with("/") { return "${bare(named)}/forel" }
+    if home.starts_with("/") { "${bare(home)}/$usual/forel" } else { "" }
+}
+priv fn bare(folder: str) -> str {
+    let end = folder.len()
+    while end > 0 && folder.byte(end-1) == '/' { end -= 1 }
+    folder[..end].clone()
+}
+// What the environment says about where files go: FOREL_CONFIG, HOME and the
+// three XDG folders.
+pub struct Surroundings { named: str = "", home: str = "", config: str = "", state: str = "", cache: str = "" }
+// A settings file that was named keeps everything beside it, so that one
+// folder holds all of it. Otherwise each kind goes where XDG puts it.
+pub fn places_for(env: Surroundings) -> Places {
+    let named = env.named.clone()
+    if !named.is_empty() { return Places { config:named.clone(),dictionary:"$named.dictionary",plans:"$named.plan-",words:"$named.words" } }
+    let p = Places {}
+    let settings = base_folder(env.config,env.home,".config")
+    if !settings.is_empty() { p.config = "$settings/config.json"; p.dictionary = "$settings/dictionary.json" }
+    let kept = base_folder(env.state,env.home,".local/state")
+    if !kept.is_empty() { p.plans = "$kept/plans/" }
+    let spare = base_folder(env.cache,env.home,".cache")
+    if !spare.is_empty() { p.words = "$spare/words" }
+    p
+}
+pub fn places() -> Places needs { std.sys.Env } {
+    places_for(Surroundings { named:std.os.env("FOREL_CONFIG") ?? "",home:std.os.env("HOME") ?? "",config:std.os.env("XDG_CONFIG_HOME") ?? "",
+        state:std.os.env("XDG_STATE_HOME") ?? "",cache:std.os.env("XDG_CACHE_HOME") ?? "" })
+}
+pub fn config_path() -> str needs { std.sys.Env } { places().config }
+// The folders above a file that is about to be saved, for the user alone. They
+// are made only now, so that looking leaves nothing behind.
+pub fn make_room(path: str) needs { std.sys.Fs } {
+    let missing: Vec<str> = []
+    let dir = path[..path.rfind("/") ?? 0].clone()
+    while !dir.is_empty() && !(std.sys.Fs.exists(dir) ?? true) {
+        missing.push(dir.clone())
+        dir = dir[..dir.rfind("/") ?? 0].clone()
+    }
+    for i in 0..missing.len() { std.sys.Fs.create_dir_mode(missing[missing.len()-1-i],448) ?? () }
+}
+
+pub fn read(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+// For a file that is written again later. One that is there but can't be read
+// must never pass for one that is missing.
+pub enum Found { Missing, Text { text: str }, Failed }
+pub fn load(path: str) -> Found needs { std.sys.Fs } {
+    if path.is_empty() { return .Missing }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    if text is .Some(t) { return .Text { text:t.clone() } }
+    // Also true for a link whose target is out of reach.
+    if std.sys.Fs.exists(path) ?? true { .Failed } else { .Missing }
+}
+// Windows take turns to look at a file and replace it. The empty lock file goes
+// away again, so whoever waited for it checks that it is still the one in place.
+priv fn hold(path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } {
+    let name = "$path.lock"
+    let until = std.sys.Clock.now()+500_000_000
+    loop {
+        let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name),.ReadWriteCreateNoFollow,384)
+        match opened {
+            .Err(_) => { return .None }
+            .Ok(fd) => {
+                let locked = try std.sys.Fs.lock(fd,.ExclusiveNonBlocking)
+                let ours = try std.sys.Fs.stat_fd(fd)
+                let there = try std.sys.Fs.lstat(name)
+                if locked is .Ok(_) && ours is .Ok(a) && there is .Ok(b) && a.inode == b.inode && a.dev == b.dev { return .Some(move fd) }
+                std.sys.Fs.close(move fd) ?? ()
+                if locked is .Err(e) && e.kind != .WouldBlock { return .None }
+            }
+        }
+        if std.sys.Clock.now() >= until { return .None }
+        std.sys.Clock.sleep(std.time.Duration { ns:10_000_000 })
+    }
+}
+priv fn release(path: str,move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = erase("$path.lock")
+    std.sys.Fs.close(move fd) ?? ()
+}
+
+@derive(Copy)
+pub enum Swap { Done, Changed, Failed }
+// Replaces a file only if it still has the text that was last seen there. One
+// that is gone has nothing to lose.
+pub fn replace(path: str,data: str,seen: str) -> Swap needs { std.sys.Fs, std.sys.Clock } {
+    if path.is_empty() { return .Failed }
+    make_room(path)
+    let held = hold(path) ?? { return .Failed }
+    let result = match load(path) {
+        .Failed => Swap.Failed
+        .Text { text } => if text != seen && text != data && !text.trim().is_empty() { Swap.Changed } else if save(path,data) { Swap.Done } else { Swap.Failed }
+        .Missing => if save(path,data) { Swap.Done } else { Swap.Failed }
+    }
+    release(path,move held)
+    result
+}
+
+pub fn save(path: str, data: str) -> bool needs { std.sys.Fs } {
+    let result = try std.sys.Fs.write_atomic(path,data)
+    result is .Ok(_)
+}
+
+priv fn paths(program: str,args: Vec<str>,cwd: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = 4_000_000_000
+    let out = std.sys.Process.run_status(cmd) ?? { return .None }
+    if out.status is .Code { code } && code == 0 { return .Some(out.stdout.clone()) }
+    .None
+}
+
+pub struct FileList { paths: str, git: bool = false }
+// Git's answer counts even when it is empty. Walking the folder instead could
+// offer files that Git leaves out on purpose. See docs/decisions/performance.md.
+pub fn files(mode: str, cwd: str) -> Option<FileList> needs { std.sys.Process, std.os.Libc } {
+    if mode != "Blood" && mode != "Tracked" {
+        let tracked = paths("git",["ls-files","--cached","--others","--exclude-standard","-z"],cwd)
+        if tracked is .Some(names) { return .Some(FileList { paths:names.clone(),git:true }) }
+        if mode == "Git" { return .None }
+    }
+    let executable = std.os.self_path() ?? ""
+    let slash = executable.rfind("/") ?? 0
+    if slash == 0 { return .None }
+    let finder = "${executable[0..slash]}/forel-finder"
+    let args: Vec<str> = if mode == "Tracked" { ["--tracked","--hidden","--print0","--strip-cwd-prefix=always"] }
+        else { ["--type","f","--no-require-git","--max-results","40001","--print0","--color","never","--strip-cwd-prefix=always"] }
+    .Some(FileList { paths:paths(finder,args,cwd) ?? { return .None } })
+}

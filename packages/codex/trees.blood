@@ -1,0 +1,71 @@
+namespace engine
+
+// Managed worktrees. Codex keeps the folder they live in as a setting, and it
+// knows the conversations that own them. The host does the Git part.
+
+pub fn want_tree(mut a: session.App,job: str,root: str = "") {
+    a.trees.job = ""
+    a.trees.want = job.clone()
+    a.trees.root = root.clone()
+    ask(mut a,"config/read","{\"includeLayers\":false}","trees")
+}
+priv fn trees_reply(mut a: session.App,method: str,context: str,result: std.json.Value,err: std.json.Value) {
+    if method == "thread/read" {
+        let id = context[5..].clone()
+        let thread = result.get("thread") ?? .Null
+        for tree in mut a.trees.list {
+            if tree.owner != id { continue }
+            tree.asked = false
+            if !err.is_null() || field(thread,"id").is_empty() { continue }
+            tree.title = field(thread,"name").trim().clone()
+            if tree.title.is_empty() { tree.title = session.headline(field(thread,"preview")) }
+            if tree.title.is_empty() { tree.title = "Untitled conversation" }
+            tree.archived = field(thread,"path").contains("/archived_sessions/")
+            let at = thread.get("updatedAt") ?? .Null
+            tree.updated = at.as_u64() ?? 0
+        }
+        a.trees.changed = true
+        return
+    }
+    let want = std.mem.take(mut a.trees.want)
+    // An earlier question whose job was dropped for the one already taken.
+    if want.is_empty() { return }
+    let config = result.get("config") ?? .Null
+    if !err.is_null() || config.is_null() { a.trees.issue = "Codex did not read its settings"; a.trees.changed = true; a.hint = a.trees.issue.clone(); return }
+    let desktop = config.get("desktop") ?? .Null
+    let pool = field(desktop,"git-worktree-root").trim().clone()
+    if !pool.is_empty() && !pool.starts_with("/") {
+        a.trees.issue = "The setting desktop.git-worktree-root must be a full path"
+        a.trees.changed = true
+        a.hint = a.trees.issue.clone()
+        return
+    }
+    a.trees.pool = move pool
+    a.trees.projects = (config.get("projects") ?? .Null).encode()
+    a.trees.job = move want
+}
+// Whether the user said not to trust this folder. `keys` has the widest place
+// first, and the decision nearest to the folder counts, as in Codex.
+pub fn untrusted(decisions: str,keys: Vec<str>) -> bool {
+    let projects = std.json.Value.parse(decisions) ?? .Null
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        let level = field(projects.get(keys[i]) ?? .Null,"trust_level")
+        if !level.is_empty() { return level == "untrusted" }
+    }
+    false
+}
+// Ask Codex what the owning conversations are called.
+pub fn trees_found(mut a: session.App,move list: Vec<session.Tree>) {
+    a.trees.list = move list
+    a.trees.issue = ""
+    a.trees.changed = true
+    let owners: Vec<str> = []
+    for tree in mut a.trees.list {
+        if tree.owner.is_empty() || !is_uuid(tree.owner) { continue }
+        tree.asked = true
+        if !owners.contains(tree.owner) { owners.push(tree.owner.clone()) }
+    }
+    for id in owners { ask(mut a,"thread/read","{\"threadId\":${std.json.encode(id)},\"includeTurns\":false}","tree/$id") }
+}

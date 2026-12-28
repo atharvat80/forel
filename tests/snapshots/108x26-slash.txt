@@ -1,0 +1,26 @@
+
+  relay                    Fix reconnect handling
+  fix/reconnect            › The activity list sometimes duplicates a command when I wake my Mac. Can yo…
+
+  Open               1         ts
+  ◐ Fix reconnect              if (event.id <= cursor) continue
+    handling                   cursor = event.id
+  + New thread                 publish(event)
+
+  ⌕ Search sessions          Scenario          Before         After
+
+  Recent                   › /settings         /config  Search settings and preferences
+    Offline replay           /sessions         /threads  Browse open and recent conversations
+                             /spell            Check spelling and grammar
+                             /side             /btw  Open a side conversation
+                             /close            Close this conversation locally
+                             /statusline       Configure the status line
+                             /inspector        Toggle the thread inspector
+                             /usage            Show token usage, limits and account activity
+                             ↑↓ Choose    Tab Complete    Esc Close                                   1/9
+
+
+                           › /se
+
+  Settings   Shortcuts     Code   ▷ Replay   OpenAI gpt-5.4 high   10% context                       ↵ Run
+

@@ -1,0 +1,14 @@
+namespace critters
+
+test "Codex sheets keep their native aspect ratio across cell sizes and previews" {
+    for (cw,ch,width) in [(8u64,16u64,59u64),(10,20,74),(12,24,89),(14,30,111)] {
+        let (w,h) = extent(8*cw,4*ch,192,208)
+        assert w == width && h == 4*ch
+    }
+    let (w,h) = extent(200,160,192,208)
+    assert w == 148 && h == 160
+    let (narrow,high) = extent(64,96,192,208)
+    assert narrow == 64 && high == 69
+    let (none,flat) = extent(0,96,192,208)
+    assert none == 0 && flat == 0
+}

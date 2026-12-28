@@ -1,0 +1,39 @@
+namespace desk
+
+priv fn talked() -> Workspace {
+    let w = live_composer()
+    w.a.entries.push(session.Entry { role:.User,text:"Hello",turn:"u" })
+    w.a.entries.push(session.Entry { role:.Assistant,text:"Hi",turn:"u" })
+    w.a.version += 1
+    w
+}
+priv fn answers(name: str) -> str {
+    let w = talked()
+    execute(mut w,name)
+    w.a.hint.clone()
+}
+
+test "every command in the catalog has a handler" {
+    for item in commands.catalog() {
+        // A command that is refused first would prove nothing.
+        assert commands.blocked_reason(talked().a,item.label,"") == ""
+        assert !answers(item.label).starts_with("Unknown command")
+    }
+    assert answers("no-such-command") == "Unknown command /no-such-command"
+}
+
+test "names and aliases in the catalog are unique" {
+    let seen: Set<str> = []
+    for item in commands.catalog() { assert seen.insert(item.label.clone()) }
+    for item in commands.catalog() {
+        let other = commands.alias(item.label)
+        if !other.is_empty() { assert seen.insert(other.clone()) }
+    }
+    for name in commands.STOCK_ONLY.split(" ") { assert !seen.contains(name) }
+}
+
+test "the palette stays open only for commands that exist" {
+    let quick = "activity vim plan code copy interrupt detach reload pwd status goal last compact".split(" ")
+    for name in quick { assert commands.lookup(commands.catalog(),name) is .Some(_) }
+    for item in commands.catalog() { assert quick_action(item.label) == quick.contains(item.label) }
+}

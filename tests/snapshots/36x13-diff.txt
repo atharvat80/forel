@@ -1,0 +1,13 @@
+  ‹ Back  Turn diff         1 / 23
+
+› ▾ src/client.ts  +4  −2        ▌
+    @@ -42,3 +42,5 @@            ▌
+      42 -   const stream =
+         - open(url)
+      42 +   const stream =
+         + open(url, cursor)
+      43     for await (const
+  ↵ Fold file   w Scroll sideways
+  c Comment   f Comments  p ‹  n ›
+  Turn   Tree   g Files   l Layout
+  Code   ▷ Replay   gpt-5.4    10%

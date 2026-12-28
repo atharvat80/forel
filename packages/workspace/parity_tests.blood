@@ -1,0 +1,393 @@
+namespace desk
+
+priv fn talk() -> Workspace {
+    let w = create(prefs.defaults(),false)
+    w.a.ready = true
+    w.a.thread_id = "t"
+    w.a.project = "/tmp/relay"
+    w.a.last_turn = "three"
+    w.a.now_ms = 1000000
+    for (turn,text) in [("one","First question"),("two","Second question"),("three","Third question")] {
+        w.a.entries.push(session.Entry { role:.User,turn:turn.clone(),text:text.clone() })
+        w.a.entries.push(session.Entry { role:.Assistant,turn:turn.clone(),text:"An answer about cursors, part $turn" })
+    }
+    sync(mut w)
+    w.a.hint = ""
+    w
+}
+
+test "arrows walk earlier messages and leave edited text alone" {
+    let w = talk()
+    w.a.entries.push(session.Entry { role:.Tool,kind:.CommandExecution,shell:true,title:"/bin/zsh -lc 'git log'" })
+    // Quoting inside a wrapped command cannot be undone reliably.
+    w.a.entries.push(session.Entry { role:.Tool,kind:.CommandExecution,shell:true,title:"/bin/zsh -lc \"echo 'x'\"" })
+    press(mut w,terminal.KEY_UP)
+    assert w.prompt.text() == "!git log"
+    press(mut w,terminal.KEY_UP)
+    assert w.prompt.text() == "Third question"
+    press(mut w,terminal.KEY_UP)
+    press(mut w,terminal.KEY_UP)
+    press(mut w,terminal.KEY_UP)
+    assert w.prompt.text() == "First question" && w.a.hint == "This is the first message"
+    press(mut w,terminal.KEY_DOWN)
+    assert w.prompt.text() == "Second question"
+    press(mut w,'!')
+    press(mut w,terminal.KEY_UP)
+    assert w.prompt.text() == "Second question!"
+    w.prompt.clear()
+    press(mut w,terminal.KEY_UP)
+    press(mut w,terminal.KEY_DOWN)
+    assert w.prompt.is_empty()
+}
+
+test "earlier messages can be searched and undo restores the draft" {
+    let w = talk()
+    w.prompt.set_text("unsent")
+    press(mut w,'r',terminal.MOD_CTRL)
+    assert w.menu == EARLIER_MENU && w.order.len() == 3
+    press(mut w,'s')
+    press(mut w,'e')
+    press(mut w,'c')
+    assert w.order.len() == 1
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu.is_empty() && w.prompt.text() == "Second question"
+    press(mut w,'z',terminal.MOD_CTRL)
+    assert w.prompt.text() == "unsent"
+}
+
+test "a message that begins with ! or / is restored as a message" {
+    assert editable("!important") == " !important" && editable("/tmp is full") == "//tmp is full"
+}
+
+test "two escapes offer a rewind and one never does" {
+    let w = talk()
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu.is_empty() && w.a.hint.contains("Esc again")
+    press(mut w,'x')
+    press(mut w,terminal.KEY_BACKSPACE)
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu.is_empty()
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu == EDIT_EARLIER_MENU && w.items[0].label == "Third question"
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == REWIND_MENU && w.selected == 0
+    for cols in [40u64,80,160] {
+        let s = frame(mut w,cols,30)
+        assert has(s,"files") && has(s,"Rewind and edit")
+    }
+    // Enter alone cancels, which leads back to the message that was chosen.
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == EDIT_EARLIER_MENU && w.selected == 1 && w.a.outbox.is_empty()
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu.is_empty()
+    execute(mut w,"rewind")
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_ENTER)
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,terminal.KEY_ENTER)
+    engine.receive(mut w.a,"{\"id\":3,\"result\":{\"data\":[{\"id\":\"three\"}]}}")
+    assert w.a.outbox.len() == 2 && w.a.outbox[1].contains("\"beforeTurnId\":\"two\"")
+    engine.receive(mut w.a,"{\"id\":4,\"result\":{\"thread\":{\"id\":\"t\"}}}")
+    sync(mut w)
+    assert w.prompt.text() == "Second question" && w.a.entries.len() == 2 && w.a.hint.contains("Files are unchanged")
+    let s = frame(mut w,100,30)
+    assert has(s,"First question") && !has(s,"Third question")
+}
+
+test "rewind is unavailable while work runs or a draft waits" {
+    let w = talk()
+    w.a.busy = true
+    execute(mut w,"rewind")
+    assert w.menu.is_empty() && w.a.hint.contains("Wait")
+    w.a.busy = false
+    w.a.legacy = true
+    execute(mut w,"rewind")
+    assert w.menu.is_empty() && w.a.hint.contains("/fork")
+    w.a.legacy = false
+    w.prompt.set_text("draft")
+    press(mut w,terminal.KEY_ESCAPE)
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.menu.is_empty() && w.prompt.text() == "draft"
+}
+
+test "find moves between results and returns the composer" {
+    let w = talk()
+    w.prompt.set_text("draft")
+    for i in 0..40 { w.a.entries.push(session.Entry { role:.Assistant,text:"Filler $i" }) }
+    w.a.version += 1
+    let _ = frame(mut w,100,30)
+    press(mut w,terminal.KEY_F1+2)
+    let word: Vec<u32> = ['C','u','r','s','o','r','s']
+    for c in word { press(mut w,c) }
+    let s = frame(mut w,100,30)
+    assert has(s,"3 of 3") && has(s,"cursors") && !w.a.following
+    press(mut w,terminal.KEY_ENTER)
+    let s = frame(mut w,100,30)
+    assert has(s,"1 of 3") && has(s,"First question")
+    press(mut w,terminal.KEY_ENTER,terminal.MOD_SHIFT)
+    let s = frame(mut w,100,30)
+    assert has(s,"3 of 3")
+    press(mut w,'!')
+    let s = frame(mut w,100,30)
+    assert has(s,"No matches")
+    paste(mut w,"zz")
+    assert w.prompt.text() == "draft"
+    press(mut w,terminal.KEY_ESCAPE)
+    assert !w.find.open && w.menu.is_empty()
+    press(mut w,'s')
+    assert w.prompt.text() == "drafts"
+    for cols in [36u64,60,160] {
+        find_open(mut w,"cursors")
+        let _ = frame(mut w,cols,20)
+    }
+}
+
+test "find follows a phrase across a line break" {
+    let w = create(prefs.defaults(),false)
+    w.a.entries.push(session.Entry { role:.Assistant,text:"alpha beta gamma delta epsilon zeta eta theta iota kappa lambda" })
+    find_open(mut w,"zeta eta theta iota")
+    let _ = frame(mut w,44,24)
+    assert w.find.hits.len() == 1
+}
+
+test "a shell draft says where it runs and never reaches the model" {
+    let w = talk()
+    press(mut w,'!')
+    let word: Vec<u32> = ['l','s',' ','$','H']
+    for c in word { press(mut w,c) }
+    assert w.inline_menu == .None
+    let s = frame(mut w,100,30)
+    assert has(s,"outside the sandbox") && has(s,"↵ Run")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.prompt.is_empty() && w.a.outbox.len() == 1 && w.a.outbox[0].contains("thread/shellCommand") && w.a.outbox[0].contains("ls $$H")
+    // While it runs, another stays in the composer.
+    w.prompt.set_text("!pwd")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.prompt.text() == "!pwd" && w.a.outbox.len() == 1 && w.a.hint.contains("Wait")
+    press(mut w,terminal.KEY_TAB)
+    assert w.a.queued.is_empty() && w.prompt.text() == "!pwd"
+}
+
+test "question mark opens the shortcuts only from an empty composer" {
+    let w = talk()
+    press(mut w,'?')
+    assert w.menu == SHORTCUTS_MENU
+    press(mut w,terminal.KEY_ESCAPE)
+    press(mut w,'w')
+    press(mut w,'?')
+    assert w.menu.is_empty() && w.prompt.text() == "w?"
+}
+
+test "reasoning keys leave the draft alone" {
+    let w = talk()
+    w.a.model = "m"
+    w.a.catalog = session.Catalog { provider:w.a.provider.clone(),state:.Ready }
+    w.a.catalog.models.push(session.Model { name:"m",efforts:[session.Choice { label:"low",description:"",value:"low" },session.Choice { label:"high",description:"",value:"high" }] })
+    w.a.effort = "low"
+    w.prompt.set_text("text")
+    press(mut w,'.',terminal.MOD_ALT)
+    assert w.a.effort == "high" && w.prompt.text() == "text"
+    press(mut w,',',terminal.MOD_ALT)
+    assert w.a.effort == "low"
+}
+
+priv fn approval(id: str,wider: bool) -> session.Pending {
+    let p = session.Pending { id:id.clone(),title:"Run command?",details:"pnpm test --all",approval_turn:"three" }
+    if wider {
+        p.choices.push(session.Decision { key:"a",name:"session",label:"Allow for this session",result:"{\"decision\":\"acceptForSession\"}" })
+        p.choices.push(session.Decision { key:"p",name:"prefix",label:"Always allow pnpm test",result:"{\"decision\":{\"prefix\":1}}" })
+    }
+    p
+}
+
+test "wider approvals need an offer and a plain key press" {
+    let w = talk()
+    w.a.requests.push(approval("1",false))
+    sync(mut w)
+    let s = frame(mut w,120,36)
+    assert docked(w) && reads(s,"pnpm test --all") && has(s,"Third question")
+    press(mut w,'a')
+    press(mut w,'p')
+    assert w.a.requests.len() == 1 && w.a.outbox.is_empty()
+    w.a.requests.clear()
+    let cases: Vec<(u32,str)> = [('a',"acceptForSession"),('p',"prefix")]
+    for (c,result) in cases {
+        w.a.requests.push(approval("$result",true))
+        sync(mut w)
+        let s = frame(mut w,120,36)
+        assert has(s,"Allow for this session")
+        key(mut w,tui.KeyEvent { code:c,kind:terminal.KEY_REPEAT })
+        press(mut w,c,terminal.MOD_CTRL)
+        paste(mut w,"$result")
+        assert w.a.requests.len() == 1
+        press(mut w,c)
+        assert w.a.requests.len() == 1 && has(frame(mut w,120,36),"again to confirm")
+        press(mut w,c)
+        assert w.a.requests.is_empty() && w.a.outbox[w.a.outbox.len()-1].contains(result)
+    }
+}
+
+test "full access asks first from the menu and from a typed name" {
+    let full = ":danger-full-access"
+    for typed in [false,true] {
+        let w = talk()
+        for accept in [false,true] {
+            w.a.outbox.clear()
+            if typed {
+                execute(mut w,"permissions",full)
+                let call = w.a.outbox[w.a.outbox.len()-1].clone()
+                assert call.contains("\"cwd\":\"/tmp/relay\"")
+                engine.receive(mut w.a,"{\"id\":${w.a.sequence},\"result\":{\"data\":[{\"id\":\"$full\",\"allowed\":true}]}}")
+                sync(mut w)
+            } else {
+                open(mut w,engine.PERMISSIONS,[session.Choice { label:"Everything",description:"",value:"profile/$full" }])
+                press(mut w,terminal.KEY_ENTER)
+            }
+            assert w.menu == ALL_ACCESS && w.selected == 0 && w.a.permission.is_empty() && w.a.picks.permission.is_empty()
+            for cols in [40u64,80,160] { let s = frame(mut w,cols,30); assert has(s,"Codex could") && has(s,"Allow full access") }
+            if accept { press(mut w,terminal.KEY_DOWN) }
+            press(mut w,terminal.KEY_ENTER)
+            // Turned down, it leads back to where it was chosen.
+            assert w.menu == (if typed || accept { "" } else { engine.PERMISSIONS })
+            dismiss(mut w)
+            assert (w.a.permission == full) == accept && (w.a.picks.permission == full) == accept
+        }
+        // It is on already, so there is nothing left to confirm.
+        open(mut w,engine.PERMISSIONS,[session.Choice { label:"Everything",description:"",value:"profile/$full" }])
+        press(mut w,terminal.KEY_ENTER)
+        assert w.menu.is_empty() && w.a.permission == full
+    }
+}
+
+test "a new thread stays in the folder of the conversation it follows" {
+    let w = new_thread("one")
+    w.a.project = "/work/one"
+    let d = Sides {}
+    let other = new_thread("two")
+    other.a.project = "/work/two"
+    other.a.picks.model = "m"
+    other.a.entries.push(session.Entry { role:.User,text:"Hello" })
+    std.mem.swap(mut w,mut other)
+    d.mains.push(move other)
+    // The open blank thread belongs to another folder, even with a draft in it.
+    d.mains[0].prompt.set_text("draft")
+    w.navigation = "new"
+    change_thread(mut w,mut d)
+    assert d.mains.len() == 2 && w.a.outbox.is_empty() && w.a.gate.stage == .Find && w.a.gate.cwd == "/work/two"
+    // Codex has a decision for its repository, so nothing is asked.
+    engine.folder_found(mut w.a,"/work/two",["/work","/work/two"])
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("config/read")
+    engine.receive(mut w.a,"{\"id\":${w.a.rpc[w.a.rpc.len()-1].id},\"result\":{\"config\":{\"projects\":{\"/work\":{\"trust_level\":\"untrusted\"}}}}}")
+    ask_trust(mut w)
+    assert w.menu.is_empty() && w.a.outbox[1].contains("thread/start")
+    assert w.a.outbox[1].contains("\"cwd\":\"/work/two\",") && w.a.outbox[1].contains("\"modelProvider\":\"openai\"")
+    // The folder Forel was started in is not named, or Codex would trust it.
+    let same = new_thread("four")
+    same.a.launched = "/work/two"
+    same.a.project = "/work/two"
+    same.a.picks.model = "m"
+    same.a.entries.push(session.Entry { role:.User,text:"Hello" })
+    same.navigation = "new"
+    let empty = Sides {}
+    change_thread(mut same,mut empty)
+    assert same.a.outbox.len() == 1 && !same.a.outbox[0].contains("cwd")
+    let p = new_thread("three")
+    p.a.project = "/work/two"
+    p.navigation = "provider"
+    p.destination = "{\"modelProvider\":\"other\",\"model\":null}"
+    let none = Sides {}
+    change_thread(mut p,mut none)
+    assert p.a.gate.params.contains("\"model\":null") && p.a.gate.cwd == "/work/two"
+}
+
+priv fn next_up() -> Workspace {
+    let w = new_thread("one")
+    w.a.queued.push(session.Queued { text:"next",kind:.Code })
+    w
+}
+priv fn sent_turn(w: Workspace) -> bool { for line in w.a.outbox { if line.contains("turn/start") { return true } }; false }
+
+test "a queued message waits for the model and permissions being chosen" {
+    for name in ["Model",engine.EFFORT_MENU,engine.PERMISSIONS] {
+        let w = next_up()
+        w.menu = name.clone()
+        sync(mut w)
+        assert !sent_turn(w) && !w.a.queue_paused && w.a.queued.len() == 1
+        dismiss(mut w)
+        sync(mut w)
+        assert sent_turn(w) && w.a.queued.is_empty()
+    }
+    // Any other list stays open over a delivery.
+    let other = next_up()
+    other.menu = LINKS_MENU
+    sync(mut other)
+    assert sent_turn(other)
+    // The typed form waits for Codex, and then uses what it confirmed.
+    let w = next_up()
+    execute(mut w,"permissions",":read-only")
+    sync(mut w)
+    assert w.a.outbox.len() == 1 && !sent_turn(w)
+    engine.receive(mut w.a,"{\"id\":3,\"result\":{\"data\":[{\"id\":\":read-only\",\"allowed\":true}]}}")
+    sync(mut w)
+    assert sent_turn(w) && w.a.outbox[1].contains(":read-only")
+}
+
+priv fn goal_reply(mut w: Workspace,body: str) {
+    engine.receive(mut w.a,"{\"id\":${rpc_id(w.a.outbox[w.a.outbox.len()-1])},$body}")
+    sync(mut w)
+}
+priv fn last_sent(w: Workspace) -> str { w.a.outbox[w.a.outbox.len()-1].clone() }
+
+test "a new goal asks before it replaces an unfinished one" {
+    let w = new_thread("one")
+    execute(mut w,"goal","Ship it")
+    assert last_sent(w).contains("thread/goal/get")
+    goal_reply(mut w,"\"result\":{\"goal\":{\"objective\":\"Old aim\",\"status\":\"paused\"}}")
+    assert w.menu == NEW_GOAL && w.selected == 0 && w.items[0].description.contains("Old aim") && w.items[0].description.contains("Ship it")
+    // Cancel leaves the old goal and returns what was written.
+    choose(mut w,false)
+    sync(mut w)
+    assert w.menu.is_empty() && w.a.outbox.len() == 1 && w.prompt.text() == "/goal Ship it"
+    w.prompt.clear()
+    execute(mut w,"goal","Ship it")
+    goal_reply(mut w,"\"result\":{\"goal\":{\"objective\":\"Old aim\",\"status\":\"active\"}}")
+    w.selected = 1
+    choose(mut w,false)
+    assert last_sent(w).contains("thread/goal/clear") && w.prompt.is_empty()
+    goal_reply(mut w,"\"result\":{\"cleared\":true}")
+    assert last_sent(w).contains("\"objective\":\"Ship it\",\"status\":\"active\"")
+    goal_reply(mut w,"\"result\":{\"goal\":{\"objective\":\"Ship it\",\"status\":\"active\"}}")
+    assert w.a.info.goal == "Ship it" && w.a.hint == "Goal updated"
+}
+
+test "a goal starts at once when none is in the way" {
+    for old in ["null","{\"objective\":\"Old aim\",\"status\":\"complete\"}"] {
+        let w = new_thread("one")
+        execute(mut w,"goal","Ship it")
+        goal_reply(mut w,"\"result\":{\"goal\":$old}")
+        assert w.menu.is_empty()
+        if old != "null" {
+            assert last_sent(w).contains("thread/goal/clear")
+            goal_reply(mut w,"\"result\":{\"cleared\":true}")
+        }
+        assert last_sent(w).contains("thread/goal/set") && last_sent(w).contains("\"status\":\"active\"")
+        // A refusal gives the text back.
+        goal_reply(mut w,"\"error\":{\"message\":\"Goals are off\"}")
+        assert w.prompt.text() == "/goal Ship it" && w.a.hint == "Goals are off"
+    }
+    let w = new_thread("one")
+    execute(mut w,"goal","PAUSE")
+    assert last_sent(w).contains("\"status\":\"paused\"") && !last_sent(w).contains("objective")
+    execute(mut w,"goal","Edit")
+    goal_reply(mut w,"\"result\":{\"goal\":{\"objective\":\"Old aim\",\"status\":\"paused\"}}")
+    assert w.prompt.text() == "/goal Old aim"
+    // Sending the edit changes that goal. A later one is new again.
+    w.prompt.set_text("/goal Older aim")
+    sync(mut w)
+    submit(mut w)
+    assert last_sent(w).contains("thread/goal/set") && last_sent(w).contains("Older aim") && !last_sent(w).contains("status")
+    goal_reply(mut w,"\"result\":{\"goal\":{\"objective\":\"Older aim\",\"status\":\"paused\"}}")
+    execute(mut w,"goal","Another")
+    assert last_sent(w).contains("thread/goal/get")
+}

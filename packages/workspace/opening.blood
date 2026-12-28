@@ -1,0 +1,86 @@
+namespace desk
+
+// What the command line asked for. It belongs to the first conversation that
+// opens, which may still have to be chosen from the list of sessions.
+pub struct Opening {
+    // The prompt is in the composer. It is sent as it is, unless it changes.
+    pub send: bool = false
+    text: str = ""
+    model: str = ""
+    // The folder was given with -C, so there is nothing to ask about it.
+    here: bool = false
+}
+
+pub fn open_with(mut w: Workspace,prompt: str,images: Vec<str>,model: str,here: bool = false) {
+    w.a.picks.model = model.clone()
+    w.a.start_params = engine.thread_params(w.a.picks,"")
+    w.opening = Opening { send:!prompt.is_empty() || !images.is_empty(),model:model.clone(),here }
+    w.prompt.set_text(prompt.clone())
+    w.a.attachments = images.clone()
+    w.dismissed = true
+    w.opening.text = w.prompt.text()
+}
+
+// Every other session keeps its own model. This one was named with -m.
+priv fn open_chosen(mut w: Workspace,mut next: Workspace) {
+    let opening = std.mem.replace(mut w.opening,Opening {})
+    if !opening.model.is_empty() {
+        next.a.picks.model = opening.model.clone()
+        w.a.picks.model = ""
+    }
+    if opening.send && w.prompt.text() == opening.text {
+        next.prompt.set_text(w.prompt.full())
+        next.a.attachments = std.mem.take(mut w.a.attachments)
+        clear_prompt(mut w)
+        next.dismissed = true
+        next.opening = move opening
+    }
+}
+
+// Sends what was meant to go out by itself: a prompt from the command line, or
+// one that was sent while the conversation was opening. The host calls this
+// again once it has read the saved mode and plan, which decide how it is sent.
+pub fn send_waiting(mut w: Workspace) {
+    let restored = w.a.side.serial != 0 || w.a.demo || !w.a.thread_id.is_empty() && w.loaded_thread == w.a.thread_id
+    if w.a.ready && w.a.vacant { w.awaiting = "" }
+    if w.a.ready && !restored { return }
+    if w.a.ready && w.early_mode is .Some(plan) { w.early_mode = .None; mode(mut w,plan) }
+    if !w.awaiting.is_empty() && (w.a.ready || w.a.offline || !w.a.away.is_empty() || !still_awaited(w)) {
+        let send = w.a.ready && still_awaited(w) && w.a.requests.is_empty()
+        stop_awaiting(mut w)
+        if send { submit(mut w) }
+    }
+    send_opening(mut w)
+}
+
+// What goes along with the draft, to see whether it is still the one that was sent.
+priv fn draft_extras(w: Workspace) -> str {
+    let list = w.a.attachments.clone()
+    for skill in w.a.mentioned { list.push(skill.label.clone()); list.push(skill.value.clone()) }
+    "${w.a.attachments.len()}${std.json.encode(list)}"
+}
+priv fn still_awaited(w: Workspace) -> bool { w.prompt.full() == w.awaiting && draft_extras(w) == w.awaiting_with }
+priv fn stop_awaiting(mut w: Workspace) {
+    w.awaiting = ""
+    if w.a.hint == WAITING { w.a.hint = "" }
+}
+
+priv fn send_opening(mut w: Workspace) {
+    if !w.opening.send && !w.opening.here && w.opening.model.is_empty() { return }
+    if w.a.offline || !w.a.away.is_empty() || w.prompt.text() != w.opening.text { w.opening.send = false }
+    if !w.a.ready || w.a.thread_id.is_empty() || w.resume_on_ready || !w.a.requests.is_empty() { return }
+    if w.menu == engine.RESUME_MENU { w.opening_list = true; return }
+    if !w.navigation.is_empty() { return }
+    // This conversation is the first one. Those opened later are not asked for here.
+    if !w.opening.send { w.opening = Opening {}; return }
+    if !w.menu.is_empty() { return }
+    w.opening = Opening {}
+    if unseen(mut w) { return }
+    // The list was closed without a choice, so nobody said where it should go.
+    if w.opening_list { w.opening_list = false; w.a.hint = "↵ sends this in a new conversation"; return }
+    let text = w.prompt.full()
+    // Nothing else in it is a command, as in stock Codex.
+    if text.starts_with("!") { submit(mut w); return }
+    run(mut w,text,composer_kind(w))
+    clear_prompt(mut w)
+}

@@ -1,0 +1,661 @@
+namespace desk
+
+priv fn key_hint(w: Workspace, mac: str, other: str) -> str { if w.term.cmd { mac.clone() } else { other.clone() } }
+// The theme list shows each theme while it is selected. Esc keeps the old one.
+priv fn theme(w: Workspace) -> paint.Theme {
+    let name = if w.menu == THEME_MENU && w.selected < w.order.len() { w.items[w.order[w.selected]].value.clone() } else { w.prefs.value(.Theme) }
+    paint.Theme { name,flat:w.term.flat,ground:w.term.ground }
+}
+
+priv fn hint_bar(mut s: paint.Scene,y: u64,text: str,left: u64 = 2,action: paint.Action = .Inside) {
+    let room = paint.min(paint.sub(s.cols,left+2),paint.width(text))
+    if room == 0 { return }
+    let x = s.cols-room-2
+    s.fill(x,y,room,1,.Base)
+    s.put(x,y,room,text,.Gold)
+    s.hit(x,y,room,action)
+}
+
+// A question or approval sits above the composer when there is room to keep
+// reading the conversation. Otherwise it is a dialog.
+priv fn docked(w: Workspace) -> bool {
+    !w.a.requests.is_empty() && !w.request_full && (w.a.focus == .Chat || beside(w) && w.a.focus != .Confirm) && !w.feedback.open && w.feedback.writing.is_empty() &&
+        w.menu.is_empty() && !viewing(w) && w.a.rows >= 18
+}
+
+priv fn stop_text(w: Workspace,width: u64) -> str {
+    if w.stop_overdue && w.a.stopping { return if width < 44 { "Force" } else { "Force stop" } }
+    if w.a.stopping { return "Stopping" }
+    if width < 44 { return "Stop" }
+    let inserting = w.prefs.on(.Vim) && !w.vim_normal
+    if inserting || w.pane_focus || w.a.focus != .Chat || w.select.selection || w.prompt.marked() || w.inline_menu != .None || !w.a.requests.is_empty() { "Ctrl-C Stop" }
+    else { "${stop_key(w)} Stop" }
+}
+
+priv fn spinner(w: Workspace) -> str {
+    if !animated(w) { return paint.RUNNING }
+    let frames = [paint.RUNNING,"◓","◑","◒"]
+    frames[w.animation%4].clone()
+}
+
+priv fn activity_text(w: Workspace,open: u64) -> str {
+    if w.a.stopping { "Stopping…" } else if session.recapping(w.a) { "Summarizing" }
+    else if w.a.busy { if w.a.reviewing { "Reviewing" } else { session.doing(w.a) } }
+    else if open == 1 { "1 agent still working" } else { "$open agents still working" }
+}
+// The one place that says what is happening, for how long, and how to stop it.
+// It reads as the pet's own words. Without a pet it carries the spinner, so
+// only one thing ever moves. Takes no row when idle.
+priv fn activity_line(mut s: paint.Scene,w: Workspace,x: u64,y: u64,width: u64,pet: bool) {
+    let n = session.count_agents(w.a)
+    let open = n.working+n.waiting
+    let can_stop = w.a.busy || session.recapping(w.a)
+    let at = x
+    if !pet {
+        s.put(at,y,1,spinner(w),if w.prefs.on(.Colors) { .Accent } else { .Text },.Base,true)
+        at += 2
+    }
+    let start = session.turn_started(w.a)
+    let time = if w.a.busy && start > 0 && w.a.now_ms > start { session.elapsed(w.a.now_ms-start) } else { "" }
+    let stop = if can_stop { stop_text(w,width) } else { "" }
+    let team = if open == 0 || width < 60 || !can_stop { "" }
+        else if n.waiting > 0 { session.agent_counts(session.AgentCount { waiting:n.waiting }) } else if open == 1 { "1 agent" } else { "$open agents" }
+    let tail = 0u64
+    for part in [time.clone(),stop.clone(),team.clone()] { if !part.is_empty() { tail += paint.width(part)+3 } }
+    let shown = ui.tokens.fit(activity_text(w,open).replace("\n"," "),paint.sub(width-2,at+tail),.Right)
+    s.put(at,y,paint.width(shown),shown,.Text)
+    if !can_stop { s.hit(at,y,paint.width(shown),.ShowAgents) }
+    at += paint.width(shown)+2
+    if !time.is_empty() { s.put(at,y,paint.width(time),time,.Muted); at += paint.width(time)+3 }
+    if !stop.is_empty() { s.button(at,y,stop,.Stop,if w.a.stopping { .Error } else { .Muted },.Base,0,!w.a.stopping); at += paint.width(stop)+3 }
+    if !team.is_empty() { s.button(at,y,team,.ShowAgents,if n.waiting > 0 { .Gold } else { .Muted },.Base) }
+}
+
+// Keys that act on the draft. They share the footer, so typing never reflows
+// the composer.
+priv fn draft_keys(mut s: paint.Scene,w: Workspace,y: u64,edge: u64) -> u64 {
+    if w.passive || w.a.closing || w.a.focus != .Chat || !w.a.requests.is_empty() || !w.menu.is_empty() || fixing(w) { return edge }
+    let text = w.prompt.text()
+    if draft_free(w) { return edge }
+    let command = commands.is_command(text)
+    let shell = text.starts_with("!")
+    let queue_only = queue_issue(w)
+    let send = if w.inline_menu != .None && !command && takes_mention(w) { "↵ Insert" } else if command || shell { "${send_sign(w)} Run" }
+        else if w.a.demo { "Demo" } else if w.a.offline { "Offline" }
+        else if !queue_only.is_empty() { "" } else if w.a.busy { "${send_sign(w)} Send now" } else { "${send_sign(w)} Send" }
+    let at = edge
+    if !send.is_empty() {
+        at -= paint.width(send)
+        s.shortcut(at,y,send,.Send,if command || shell || !w.a.demo && !w.a.offline { .Accent } else { .Muted },.Base)
+        at -= 2
+    }
+    if w.a.busy && !command && !shell && w.inline_menu == .None {
+        let queue = with_key(key_sign(w,"composer.queue"),"Queue")
+        at -= paint.width(queue)
+        s.shortcut(at,y,queue,.Enqueue,if send.is_empty() { .Accent } else { .Text },.Base)
+        at -= 2
+    }
+    at
+}
+priv fn queue_tip(w: Workspace) -> str {
+    let key = key_for(w,"composer.queue")
+    if key.is_empty() { "Queue a message…" } else { "$key to queue…" }
+}
+priv fn shell_hint(w: Workspace,width: u64) -> str {
+    let issue = if w.a.demo { "" } else { engine.shell_issue(w.a) }
+    if !issue.is_empty() { return issue }
+    if width < 60 { "Runs outside the sandbox" } else { "Shell   Runs outside the sandbox. Codex sees the output." }
+}
+priv fn queue_issue(w: Workspace) -> str {
+    let text = w.prompt.text()
+    if w.a.busy && !text.starts_with("!") && !commands.is_command(text) && w.inline_menu == .None { engine.steering_issue(w.a,composer_kind(w)) } else { "" }
+}
+
+// The prompt that the visible answer belongs to, in the row above the chat.
+priv fn pinned_prompt(mut s: paint.Scene,w: Workspace,cols: u64) {
+    if w.chat_top < 2 || w.chat_height < 8 || w.a.scroll >= w.history.rows.len() { return }
+    let i = w.history.rows[w.a.scroll].anchor+1
+    while i > 0 && i <= w.a.entries.len() {
+        i -= 1
+        let e = w.a.entries[i]
+        if e.role != .User || e.steered { continue }
+        let shown = false
+        for j in w.a.scroll..paint.min(w.history.rows.len(),w.a.scroll+w.chat_height) {
+            if w.history.rows[j].anchor > i { break }
+            if w.history.rows[j].anchor == i && w.history.rows[j].surface == .Panel { shown = true; break }
+        }
+        if shown { return }
+        // Under the title, so a spare row falls between the pin and the answer scrolled beneath it.
+        let y = paint.min(w.chat_top-1,s.header_height)
+        s.fill(2,y,cols-4,1,.Panel)
+        s.put(2,y,1,paint.FOCUS,.Accent,.Panel,true)
+        s.put(4,y,cols-7,session.headline(e.text),.Muted,.Panel)
+        s.hit(2,y,cols-4,.Pin,i)
+        return
+    }
+}
+
+// An existing conversation is on its way. The greeting is for new ones.
+priv fn opening(w: Workspace) -> bool {
+    w.a.side.serial == 0 && !w.a.demo && !w.a.offline && w.a.thread_id.is_empty() && w.a.start_method != "thread/start"
+}
+
+priv fn side_welcome(mut s: paint.Scene,w: Workspace,cols: u64,room: u64) {
+    let top = w.chat_top+paint.sub(room,2)/2
+    centered(mut s,cols,top,if w.a.ready { "Ask a side question" } else { "Opening side chat…" },.Bright)
+    let key = key_for(w,"global.toggle_side_conversation")
+    if !key.is_empty() { centered(mut s,cols,top+1,"$key to switch to main",.Muted) }
+}
+priv fn home_pet(mut s: paint.Scene,mut w: Workspace,x: u64,y: u64,wide: u64,tall: u64) {
+    let name = w.prefs.value(.Pet)
+    place_pet(mut w,name)
+    let frame = pet_frame(w,name,true)
+    if frame != 0 { for line in 0..tall { s.tile(x,y+line,paint.Tile { id:frame,line,cols:wide,rows:tall },.Base) } }
+    s.hit(x,y,wide,.Pets,0,tall)
+    w.motion.home_x = x+(wide-8)/2
+    w.motion.home_y = y+paint.sub(tall,pet_rows(w,8))
+    w.motion.home_w = if frame == 0 { 0 } else { wide }
+}
+// The pet stands in the middle with the greeting below it. A window without
+// room for both keeps the words.
+priv fn welcome(mut s: paint.Scene,mut w: Workspace,cols: u64,y: u64) {
+    let room = paint.sub(y,w.chat_top)
+    w.motion.home_w = 0
+    if w.a.side.serial != 0 { side_welcome(mut s,w,cols,room); return }
+    if opening(w) {
+        // Most arrive at once. A message that comes and goes would only flicker.
+        if w.slow_open { centered(mut s,cols,w.chat_top+room/2,"Opening conversation…",.Muted) }
+        return
+    }
+    let pitch = if cols < 64 { "Describe a change or type / for commands." } else { "Describe a change, add files with @, or start with a plan." }
+    let words = if w.prefs.on(.Tips) && room >= 5 { 4u64 } else { 1u64 }
+    let (wide,tall) = pet_home(w,cols)
+    let show = tall > 0 && room >= tall+1+words
+    let group = words+if show { tall+1 } else { 0u64 }
+    let top = w.chat_top+paint.sub(room,group)/2
+    if show {
+        // The picker has its own large pet, and both share one picture.
+        if w.menu != PETS_MENU { home_pet(mut s,mut w,paint.sub(cols,wide)/2,top,wide,tall) }
+        top += tall+1
+    }
+    centered(mut s,cols,top,"What are we building?",.Bright)
+    if words == 1 { return }
+    centered(mut s,cols,top+1,pitch,.Muted)
+    let actions: Vec<(str,paint.Action)> = []
+    if !w.a.planning { actions.push(("Plan",.Mode)) }
+    actions.push(("Resume…",.Resume))
+    actions.push(("Review…",.Review))
+    let span = 0u64
+    for (label,_) in actions { span += paint.width(label)+3 }
+    let x = paint.sub(cols+3,span)/2
+    for (label,action) in actions {
+        s.button(x,top+3,label,action,.Accent,.Base)
+        x += paint.width(label)+3
+    }
+}
+priv fn centered(mut s: paint.Scene,cols: u64,y: u64,text: str,ink: paint.Ink) {
+    let n = paint.min(paint.width(text),paint.sub(cols,4))
+    s.put(paint.sub(cols,n)/2,y,n,text,ink,.Base,ink == .Bright)
+}
+
+priv fn queued_row(mut s: paint.Scene,w: Workspace,i: u64,shown: u64,y: u64,cols: u64) {
+    let item = w.a.queued[i]
+    let hot = s.hover.y == y && (s.hover.action == .Queue || s.hover.action == .QueueEdit || s.hover.action == .QueueSend || s.hover.action == .QueueRemove)
+    let bg: paint.Ink = if hot { .Panel } else { .Base }
+    if hot { s.fill(2,y,cols-4,1,bg) }
+    s.hit(2,y,cols-4,.Queue)
+    let narrow = cols < 52
+    let edge = cols-2
+    edge -= 6
+    s.button(edge,y,"Remove",.QueueRemove,if hot { .Error } else { .Muted },bg,i)
+    edge -= 6
+    s.button(edge,y,"Edit",.QueueEdit,if hot { .Text } else { .Muted },bg,i)
+    if can_deliver(w,item) {
+        let label = if narrow { "Send" } else { "Send now" }
+        edge -= paint.width(label)+2
+        s.button(edge,y,label,.QueueSend,if hot { .Accent } else { .Muted },bg,i)
+    }
+    let count = w.a.queued.len()
+    let more = i == 0 && count > shown
+    let state = if w.a.queue_paused { if more { "$count paused" } else { "Paused" } }
+        else if more { "$count queued" } else if item.kind == .Review { "Review" } else { "Queued" }
+    s.put(2,y,1,"⇥",.Muted,bg)
+    s.put(4,y,paint.width(state),state,if w.a.queue_paused { .Gold } else { .Muted },bg)
+    let x = 6+paint.width(state)
+    s.put(x,y,paint.sub(edge,x+2),session.wording(item.text,item.images).replace("\n"," "),.Text,bg)
+}
+
+// The Inspector beside the conversation shows the latest steps, also when its
+// section is folded. Drawn there and here they would only repeat each other. In
+// a short window they can start below its first screen, so they stay here.
+priv fn steps_elsewhere(w: Workspace) -> u64 {
+    if !w.steps_visible { return 0 }
+    let i = session.latest(w.a,.Progress)
+    if i < w.a.entries.len() && !w.a.entries[i].steps.is_empty() { i+1 } else { 0 }
+}
+
+// Where the composer stands, with its pet to the left.
+priv struct Stage {
+    cols: u64
+    bottom: u64
+    // The pet lives in the middle of an empty conversation instead.
+    home: bool
+    pet: u64
+    left: u64
+    width: u64
+    text_width: u64
+    lines: composer.Lines
+    // The rows of text, and the first of them.
+    height: u64
+    entry: u64
+    pad: u64
+    y: u64
+    box_height: u64
+    tall: u64
+    // How far a tall pet reaches above the composer.
+    extra: u64
+}
+priv fn stage(w: Workspace,rows: u64,cols: u64,bottom: u64,pad: u64) -> Stage {
+    // Reserve space only beside the prompt. History and queued rows keep the full pane.
+    let home = pet_home(w,cols).0 > 0
+    let pet = if home { 0u64 } else { pet_width(w,cols) }
+    // One column before the pet and one between it and the prompt.
+    let left = pet+2
+    let width = cols-left+2
+    let text_width = width-7
+    let lines = composer.wrap(w.prompt,text_width)
+    let height = paint.min(paint.max(1,if rows >= 40 { rows/4 } else { rows/5 }),lines.rows.len())
+    let box_height = height+2*pad
+    let y = bottom-box_height
+    let tall = pet_rows(w,pet)
+    // A four-row pet next to one line of text can use the existing gap.
+    // Move full-width controls clear of that row, including attachments.
+    Stage { cols,bottom,home,pet,left,width,text_width,lines:move lines,height,entry:y+pad,pad,y,box_height,tall,extra:paint.sub(tall,box_height) }
+}
+
+priv fn inbox_line(mut s: paint.Scene,w: Workspace,y: u64) {
+    s.put(2,y,1,"?",.Gold,.Base,true)
+    let asked = 0u64
+    for one in w.a.inbox { asked += paint.max(1,paint.sub(one.questions.len(),one.partial.len())) }
+    s.button(4,y,if asked == 1 { "1 question  Ctrl-X q" } else { "$asked questions  Ctrl-X q" },.Questions,.Gold,.Base)
+}
+priv fn stray_line(mut s: paint.Scene,count: u64,x: u64,y: u64) {
+    s.button(x,y,if count == 1 { "1 unsent comment on an earlier plan" } else { "$count unsent comments on an earlier plan" },.Comments,.Muted,.Base)
+}
+// At least four lines of the conversation stay above the pictures.
+priv fn attached_rows(mut s: paint.Scene,mut w: Workspace,above: u64,cols: u64,controls: u64) -> u64 {
+    let thumbs = thumbnail_rows(mut w,s.rows,paint.sub(above,w.chat_top+controls+5))
+    attachment_line(mut s,w,above-1,cols)
+    let top = above-1-thumbs
+    if thumbs > 0 { thumbnails(mut s,mut w,top,cols) }
+    top
+}
+priv fn voice_rows(mut s: paint.Scene,w: Workspace,g: Stage,above: u64,room: bool) -> u64 {
+    // The wave gets rows of its own where the conversation can spare them.
+    let band = room && w.wave.count > 0 && s.rows >= 28
+    let top = if band { above-WAVE_ROWS } else { above }
+    if band { draw_wave(mut s,w,g.left,top,g.cols-g.left-2,WAVE_ROWS) }
+    voice_line(mut s,w,g.left,top-1,g.cols,band)
+    top-1
+}
+// From the composer up: approval, attachments, activity, queue, questions.
+// Returns the first of these rows and the plan that waits for a decision.
+priv fn chat_controls(mut s: paint.Scene,mut w: Workspace,g: Stage,dock: bool) -> (u64,Option<u64>) {
+    let above = g.y-g.extra
+    let cols = g.cols
+    let files = !w.a.attachments.is_empty() || !w.a.mentioned.is_empty()
+    let voice = w.a.voice.stage != .Off || w.a.voice.open
+    let queue_rows = paint.min(w.a.queued.len(),paint.min(3,s.rows/10))
+    let stray = if w.a.side.serial == 0 && s.rows >= 18 { stray_notes(w) } else { 0u64 }
+    let counts = session.count_agents(w.a)
+    // A request says everything itself.
+    let active = w.a.requests.is_empty() && (w.a.busy || session.recapping(w.a) || counts.working+counts.waiting > 0 && !w.a.demo)
+    // These rows always show. A request, then pictures, get what they leave.
+    let controls = queue_rows
+    for on in [files,voice,active,!w.a.inbox.is_empty(),stray > 0] { if on { controls += 1 } }
+    if dock {
+        let view = request_view(w,cols-4,paint.sub(above,w.chat_top+5+controls))
+        above -= view.height+1
+        w.dock_top = above
+        draw_request(mut s,mut w,view,2,above,cols-4)
+    }
+    let plan: Option<u64> = if dock || !w.a.requests.is_empty() { .None } else { session.ready_plan(w.a) }
+    if plan is .Some(_) { above = g.y-1-g.pad }
+    if files { above = attached_rows(mut s,mut w,above,cols,controls) }
+    if voice { above = voice_rows(mut s,w,g,above,!dock && !files) }
+    if active {
+        above -= 1
+        activity_line(mut s,w,if g.pet > 0 { g.left } else { 2 },above,cols,g.pet > 0 && pet_ready(w,w.prefs.value(.Pet)) && w.menu != PETS_MENU)
+    }
+    above -= queue_rows
+    for i in 0..queue_rows { queued_row(mut s,w,i,queue_rows,above+i,cols) }
+    if !w.a.inbox.is_empty() { above -= 1; inbox_line(mut s,w,above) }
+    if stray > 0 { above -= 1; stray_line(mut s,stray,g.left,above) }
+    (above,plan)
+}
+
+// The first row that shows entry `i` itself.
+priv fn entry_row(rows: Vec<paint.Row>,i: u64) -> Option<u64> {
+    for j in 0..rows.len() { if rows[j].anchor == i && !rows[j].spacer && rows[j].action != .Summary { return .Some(j) } }
+    .None
+}
+// How many rows come at or before a place in the conversation.
+priv fn rows_through(rows: Vec<paint.Row>,anchor: u64,offset: u64) -> u64 {
+    let left = 0u64
+    let right = rows.len()
+    while left < right {
+        let mid = (left+right)/2
+        let r = rows[mid]
+        if r.anchor < anchor || r.anchor == anchor && r.offset <= offset { left = mid+1 }
+        else { right = mid }
+    }
+    left
+}
+// The last row at or before a place in the conversation.
+priv fn reading_row(rows: Vec<paint.Row>,anchor: u64,offset: u64) -> u64 { paint.sub(rows_through(rows,anchor,offset),1) }
+
+// The last row that was on screen while the reader followed the end, and how
+// many lines came after it. It is kept as a place in an entry, which a new
+// width or a fold moves but does not lose.
+struct Caught { key: str = "", anchor: u64 = 0, offset: u64 = 0, fresh: u64 = 0 }
+// Another conversation has other entries, so a place in this one means nothing there.
+priv fn caught_key(w: Workspace) -> str { "${w.a.thread_id}/${w.a.side.serial}" }
+// How far an entry's places go, or zero when it has no rows. Prose counts in
+// its source and other entries in rows.
+priv fn entry_reach(rows: Vec<paint.Row>,anchor: u64) -> u64 {
+    let n = rows_through(rows,anchor+1,0)
+    while n > 0 && rows[n-1].anchor > anchor { n -= 1 }
+    if n == 0 || rows[n-1].anchor != anchor { 0 } else { rows[n-1].offset+1 }
+}
+// `reach` is what the caught entry had before its rows were cut again for a
+// new width or fold, and zero when they only grew. The same share of it stays
+// read, so an entry that was read to its end still is.
+priv fn catch_up(mut w: Workspace,reach: u64) {
+    let key = caught_key(w)
+    let n = w.history.rows.len()
+    if w.a.following || w.caught.key != key || n == 0 {
+        w.caught = Caught { key,anchor:if n > 0 { w.history.rows[n-1].anchor } else { 0u64 },offset:if n > 0 { w.history.rows[n-1].offset } else { 0u64 } }
+        return
+    }
+    let now = if reach > 0 { entry_reach(w.history.rows,w.caught.anchor) } else { 0u64 }
+    if now > 0 { w.caught.offset = paint.sub(paint.min(w.caught.offset+1,reach)*now/reach,1) }
+    let fresh = 0u64
+    for j in rows_through(w.history.rows,w.caught.anchor,w.caught.offset)..n { if !w.history.rows[j].spacer { fresh += 1 } }
+    w.caught.fresh = fresh
+}
+// A tall result must not scroll its own disclosure control out of view.
+// Keep its old position unless it needs room for the first few lines.
+priv fn show_toggled(mut w: Workspace,prev: u64,end: u64) {
+    let stop = paint.min(w.history.rows.len(),prev+w.chat_height)
+    for j in prev..stop {
+        let r = w.history.rows[j]
+        if r.index+1 != w.toggled || r.action != .Fold && r.action != .Summary { continue }
+        let first = paint.sub(j+paint.min(6,w.chat_height),w.chat_height)
+        w.a.scroll = paint.min(end,paint.max(paint.min(prev,j),first))
+        break
+    }
+    w.toggled = 0
+    w.a.following = w.a.scroll == end
+}
+priv fn show_member(mut w: Workspace,end: u64) {
+    w.team.reveal = false
+    let at = team_row(w)
+    if at >= w.history.rows.len() { return }
+    if at < w.a.scroll+1 || at >= w.a.scroll+w.chat_height { w.a.scroll = paint.min(end,paint.sub(at,w.chat_height/2)) }
+    // New output must not push the selected row away.
+    w.a.following = false
+}
+// Lays out the conversation again and finds the row to start at.
+priv fn lay_history(mut w: Workspace,cols: u64,metrics: paint.Metrics) {
+    if !w.a.pages.preview.is_empty() {
+        lay_preview(mut w,cols-4)
+        remember_recovery(mut w,w.a.pages.preview)
+        w.caught = Caught {}
+        return
+    }
+    if !w.preview_thread.is_empty() { w.history.width = 0; w.preview_thread = "" }
+    if w.history.width != cols-4 { w.select.selection = false; w.select.selecting = false }
+    let prev = w.a.scroll
+    let layout = transcript.Layout { collapsed: w.prefs.folded(),times: w.prefs.on(.Timestamps),metrics,elsewhere:steps_elsewhere(w),
+        hurry:if w.a.stopping || w.a.steering.is_empty() { "" } else { key_for(w,"chat.interrupt_turn") } }
+    install_prepared(mut w,cols-4,layout)
+    if w.history.outgrown(w.a) { w.history.width = 0 }
+    let reflow = w.history.version != w.a.version || w.history.hurry != layout.hurry || !w.history.fits(cols-4,layout,w.a.activity)
+    let (anchor,offset) = if prev < w.history.rows.len() { (w.history.rows[prev].anchor,w.history.rows[prev].offset) } else { (0u64,0u64) }
+    let reach = if w.history.fits(cols-4,layout,w.a.activity) { 0u64 } else { entry_reach(w.history.rows,w.caught.anchor) }
+    transcript.refresh(mut w.history,w.a,cols-4,layout,mut w.diagrams)
+    if w.jump_entry > 0 {
+        if entry_row(w.history.rows,w.jump_entry-1) is .Some(j) {
+            w.a.following = false
+            prev = j
+            w.a.scroll = j
+            reflow = false
+        }
+        w.jump_entry = 0
+    }
+    let end = paint.sub(w.history.rows.len(), w.chat_height)
+    find_rows(mut w)
+    if w.a.following { w.a.scroll = end }
+    else if reflow {
+        if prev >= w.history.rows.len() || w.history.rows[prev].anchor != anchor || w.history.rows[prev].offset != offset { w.a.scroll = reading_row(w.history.rows,anchor,offset) }
+        w.a.scroll = paint.min(w.a.scroll,end)
+    } else { w.a.scroll = paint.min(end,prev) }
+    if w.toggled > 0 { show_toggled(mut w,prev,end) }
+    if w.team.reveal { show_member(mut w,end) }
+    // A new size can bring the end into view. Then there is nothing to catch up on.
+    if (w.laid_cols != cols || w.laid_height != w.chat_height) && w.laid_height > 0 && !w.a.following && !w.team.open && !w.find.open && w.a.scroll >= end { w.a.following = true }
+    w.laid_cols = cols
+    w.laid_height = w.chat_height
+    find_scroll(mut w,end)
+    if w.a.pages.context.starts_with("reload/") { remember_recovery(mut w,w.a.entries) }
+    else if w.a.pages.thread.is_empty() && w.recovery_place is .Some(_) { recovered_position(mut w,end) }
+    catch_up(mut w,reach)
+}
+
+// Counted from 1, the row that the keyboard has selected.
+priv fn keyboard_row(w: Workspace) -> u64 {
+    if w.tool_target == 0 { return if w.team.open { team_row(w)+1 } else { 0 } }
+    for i in w.a.scroll..paint.min(w.history.rows.len(),w.a.scroll+w.chat_height) { if tool_target(w,w.history.rows[i]) { return i+1 } }
+    0
+}
+priv fn draw_history(mut s: paint.Scene,w: Workspace,cols: u64) {
+    s.hit(2,w.chat_top,cols-4,.Select,0,w.chat_height)
+    paint.list(mut s,w.history.rows,w.a.scroll,2,w.chat_top,cols-4,w.chat_height,.Base,"history",keyboard_row(w))
+    if !w.preview_thread.is_empty() {
+        if w.select.selection { draw_selection(mut s,w,cols) }
+        return
+    }
+    draw_team(mut s,w,cols)
+    draw_matches(mut s,w,cols)
+    if w.select.selection { draw_selection(mut s,w,cols) }
+}
+
+// What the empty composer asks for.
+priv fn prompt_tip(w: Workspace,g: Stage,answering: bool,plan: bool,issue: str) -> str {
+    if w.a.closing { return "Closing…" }
+    if beside(w) && (w.a.focus == .Plan || w.a.focus == .Changes || w.a.focus == .Usage || w.a.focus == .File) && w.feedback.writing.is_empty() { return "Tab to reply…" }
+    if answering { return "Answer above to continue" }
+    if !issue.is_empty() { return queue_tip(w) }
+    if !w.a.away.is_empty() { return "Nothing can be sent here" }
+    if w.a.busy { return if key_for(w,"composer.queue").is_empty() { "Send now…" } else { "Send now or ${queue_tip(w)}" } }
+    let narrow = g.text_width < 32
+    if w.a.planning && plan { return if narrow { "Or type a change…" } else { "Or type what to change in the plan…" } }
+    if w.a.planning { "Describe your plan…" }
+    else if stranded(w) { "Send a message to start a new conversation…" }
+    else if w.a.side.serial > 0 { "Ask on the side…" }
+    else if narrow { "Ask Codex…" } else { "Ask Codex or type / for commands" }
+}
+priv fn rest_pet(mut s: paint.Scene,mut w: Workspace,g: Stage,walking: bool) {
+    if g.pet == 0 || w.menu == PETS_MENU { return }
+    let name = w.prefs.value(.Pet)
+    place_pet(mut w,name)
+    if walking { return }
+    let bg: paint.Ink = if s.hover.action == .Pets { .Panel } else { .Base }
+    draw_pet(mut s,w,1,g.bottom-g.tall,g.tall,bg)
+    s.hit(1,g.bottom-g.tall,g.pet,.Pets,0,g.tall)
+}
+priv fn draw_composer(mut s: paint.Scene,mut w: Workspace,g: Stage,plan: Option<u64>,focused: bool,fixes: bool,tip: str) {
+    s.fill(g.left,g.y,g.width-4,g.box_height,.Panel)
+    let walking = g.pet == 8 && w.motion.walk_ms > 0
+    s.put(g.left,g.entry,1,paint.FOCUS,if !focused || fixes { .Edge } else if w.prompt.text().starts_with("!") { .Gold } else { mode_ink(w) },.Panel,true)
+    rest_pet(mut s,mut w,g,walking)
+    s.hit(g.left,g.y,g.width-4,.Focus,0,g.box_height)
+    if plan is .Some(i) { plan_strip(mut s,w,i,g.left,g.y-1,g.width-4,g.pad) }
+    if fixes { let at = w.spell.issues[w.spell.selected].offset; aim(mut w.prompt,g.lines,g.height,at) }
+    if w.spell.plan || w.spell.note { composer.draw(mut s,mut w.prompt,g.lines,g.left+2,g.entry,g.text_width,g.height,focused,.Panel,.Cursor,[],tip) }
+    else { composer.draw(mut s,mut w.prompt,g.lines,g.left+2,g.entry,g.text_width,g.height,focused && !fixes,.Panel,.Cursor,w.spell.issues,tip,caret_word(w.spell)) }
+    paint.scrollbar(mut s,"prompt",g.left+g.width-5,g.entry,g.height,g.lines.rows.len(),w.prompt.top,.Panel)
+    draw_sweep(mut s,w,g.left+1,g.y,g.width-5,g.box_height)
+    if walking {
+        let (px,py) = walk_place(w,1,g.bottom-g.tall)
+        draw_pet(mut s,w,px,py,g.tall,.Base)
+    }
+}
+
+// What the row above the composer is for. Anything but Free sets the row aside.
+@derive(Copy,std.Eq)
+priv enum HintKind { Free, Find, Note, Latest }
+priv struct Hint { kind: HintKind = .Free, text: str = "", action: paint.Action = .Inside }
+priv fn hint_note(text: str) -> Hint { Hint { kind:.Note,text:text.clone() } }
+// The most pressing thing to say above the composer. This alone decides both
+// whether the row is set aside and what goes in it.
+priv fn chat_hint(w: Workspace,g: Stage,issue: str) -> Hint {
+    let width = g.width
+    if w.a.prefix { return hint_note(prefix_hint(w,width)) }
+    if w.find.open { return Hint { kind:.Find } }
+    if w.prefs_failed || w.review_failed { return hint_note(unsaved(w)) }
+    if !w.a.hint.is_empty() { return hint_note(w.a.hint) }
+    if w.prompt.text().starts_with("!") { return hint_note(shell_hint(w,width)) }
+    if w.team.open { return hint_note(team_hint(w,width)) }
+    if w.tool_target > 0 { return hint_note(if width < 55 { "Ctrl-X ↑↓  f Fold  Esc" } else { "Ctrl-X ↑↓ Select   Ctrl-X f Fold   Esc Back" }) }
+    if w.a.offline { return hint_note(if session.resume_command(w.a).is_empty() { "Restart forel" } else if width < 52 { "Offline  /copy resume" } else { "Disconnected    /copy resume" }) }
+    if !w.a.away.is_empty() { return hint_note(engine.away_reason(w.a)) }
+    if !issue.is_empty() && !w.prompt.is_empty() { return hint_note(issue) }
+    if !file_issue(w).is_empty() { return hint_note(file_issue(w)) }
+    // A jump that is still to be laid out leaves the end as well.
+    if !w.a.following || w.jump_entry > 0 { return Hint { kind:.Latest,text:latest_hint(w.caught.fresh,g.cols),action:.Follow } }
+    Hint {}
+}
+// How to get back to the end, and how much has come in since it was left.
+priv fn latest_hint(fresh: u64,cols: u64) -> str {
+    let plain = "Ctrl-O Latest"
+    if fresh == 0 { return plain.clone() }
+    let text = "$plain   $fresh new ${if fresh == 1 { "line" } else { "lines" }}"
+    if paint.width(text)+4 > cols { plain.clone() } else { text }
+}
+// The row above the composer has the suggestions, Find, a hint, the draft's
+// keys or the pet's words, whichever comes first.
+priv fn chat_foot(mut s: paint.Scene,w: Workspace,g: Stage,above: u64,margin: u64,focused: bool,hinted: bool,bare: bool,issue: str) {
+    let suggestions = w.inline_menu != .None && focused && !w.a.prefix
+    if suggestions { inline_list(mut s,w,g.left,g.y,g.width) }
+    // The row was set aside before the conversation was laid out. A resize can
+    // catch up with the end since then, and then the row stays empty.
+    let hint = chat_hint(w,g,issue)
+    if hint.kind == .Find { find_bar(mut s,w,above-1,g.cols) }
+    else if !suggestions && hinted && hint.kind != .Free { hint_bar(mut s,above-1,hint.text,2,hint.action) }
+    if hinted || suggestions { return }
+    // Without a footer the draft's keys need another place.
+    if bare {
+        let _ = draft_keys(mut s,w,above-1,g.cols-2)
+    }
+    // The pet speaks only where nothing else is, so the layout never moves.
+    // A pet taller than the composer leaves a free row beside its head.
+    else if (margin > 0 || g.extra > 0 && above == g.y-g.extra) && !w.passive && w.menu.is_empty() && (g.pet > 0 || g.home) {
+        let line = pet_line(w)
+        if !line.is_empty() { s.put(g.left,if margin > 0 { above-1 } else { g.y-1 },paint.width(line),line,.Muted) }
+    }
+}
+
+priv fn conversation(mut s: paint.Scene, mut w: Workspace, cols: u64, bottom: u64) {
+    let metrics = paint.metrics(w.prefs.value(.Density),s.rows)
+    let g = stage(w,s.rows,cols,bottom,metrics.pad)
+    s.header_height = 1
+    // One line under the title is for the pinned prompt. A tall window sets the chat apart from it.
+    w.chat_top = (if s.rows >= 18 { 2u64 } else { 1 })+(if s.rows >= 34 { metrics.pad } else { 0u64 })
+    w.dock_top = s.rows
+    let dock = docked(w)
+    let (above,plan) = chat_controls(mut s,mut w,g,dock)
+    let issue = queue_issue(w)
+    let hinted = chat_hint(w,g,issue).kind != .Free
+    let bare = bottom == s.rows && !draft_free(w)
+    let margin = if s.rows >= 18 && g.extra == 0 || hinted || bare { 1u64 } else { 0u64 }
+    w.chat_height = paint.sub(above,w.chat_top+margin)
+    lay_history(mut w,cols,metrics)
+    if !w.history.rows.is_empty() { draw_history(mut s,w,cols) } else if !dock { welcome(mut s,mut w,cols,above) }
+    if !w.background.is_empty() && w.chat_top > 1 && (!w.sessions_visible || !w.background.contains(" open ")) {
+        s.button(2,w.chat_top-1,ui.tokens.fit(w.background,cols-4,.Right),.Sessions,if w.background.contains("input") { .Gold } else { .Muted },.Base)
+    } else if w.preview_thread.is_empty() { pinned_prompt(mut s,w,cols) }
+
+    let focused = !w.passive && !w.a.closing && !w.team.open && w.a.focus == .Chat && w.menu.is_empty() && (w.a.requests.is_empty() || !ready(w)) && !w.find.open && !viewing(w)
+    let fixes = !w.spell.plan && !w.spell.note && fixing(w)
+    draw_composer(mut s,mut w,g,plan,focused,fixes,prompt_tip(w,g,dock && w.guard.shown,plan is .Some(_),issue))
+    chat_foot(mut s,w,g,above,margin,focused,hinted,bare,issue)
+    if fixes { fix_list(mut s,w,w.prompt,g.y) }
+}
+
+priv fn base_frame(mut w: Workspace, cols: u64, rows: u64) -> paint.Scene {
+    w.a.cols = cols
+    w.a.rows = rows
+    let s = paint.Scene { cols, rows, theme: theme(w), hover: w.hover.clone(), dragging: w.drag_track.clone() }
+    s.fill(0,0,cols,rows,.Base)
+    if cols < 36 || rows < 13 {
+        let message = "Resize to 36 × 13"
+        let x = paint.sub(cols,paint.width(message))/2
+        s.put(x,rows/2,cols-x,message,.Gold)
+        return s
+    }
+    let bottom = if status_visible(w) || w.prefs_failed { rows-1 } else { rows }
+    let focus = if w.a.focus == .Confirm { w.previous } else { w.a.focus }
+    w.divider = 0
+    // The page can go away while you comment on it. Your text stays, in Comments.
+    if !w.feedback.writing.is_empty() && (!writing_here(w) || focus == .Chat && !beside(w)) { w.feedback.open = true }
+    if w.feedback.open { footer(mut s,w); feedback_screen(mut s,mut w,bottom); return s }
+    // The composer stands clear of the footer, as the conversation does of the header.
+    let floor = if bottom < rows && rows >= 28 { bottom-paint.spacing(w.prefs.value(.Density),rows) } else { bottom }
+    if beside(w) { draw_beside(mut s,mut w,floor); link_label(mut s,w); return s }
+    if focus == .Chat {
+        column(mut s,mut w,floor)
+        header(mut s,w)
+    } else {
+        document_screen(mut s,mut w,bottom,focus)
+        page_fixes(mut s,w)
+        if w.a.prefix {
+            s.fill(0,1,cols,1,.Panel)
+            s.put(2,1,cols-4,prefix_hint(w,cols),.Gold,.Panel)
+        }
+    }
+    footer(mut s,w)
+    link_label(mut s,w)
+    s
+}
+
+// Shows the whole destination, like a browser, so a label can't hide it.
+priv fn link_label(mut s: paint.Scene,w: Workspace) {
+    if w.hover_link.is_empty() || w.passive || dialog_open(w) { return }
+    let y = s.rows-1
+    s.fill(0,y,s.cols,1,.Base)
+    s.hit(0,y,s.cols,.Inside)
+    let text = ui.tokens.fit(paint.describe(w.hover_link),paint.sub(s.cols,4),.Right)
+    s.put(2,y,s.cols-4,text,.Accent)
+    let edge = 4+paint.width(text)
+    if edge+13 < s.cols { s.put(edge,y,13,"Click to open",.Muted) }
+}
+
+// Dialogs own the whole terminal even when their conversation is docked.
+priv fn dialogs(mut s: paint.Scene,mut w: Workspace) {
+    if w.passive || s.cols < 36 || s.rows < 13 || !dialog_open(w) { return }
+    w.select.selecting = false
+    s.hover = w.hover.clone()
+    s.dragging = w.drag_track.clone()
+    if priority_menu(w) { popup(mut s,mut w) }
+    else if !w.a.requests.is_empty() || w.a.focus == .Confirm { decision(mut s,mut w) }
+    else if w.diagrams.expanded > 0 { diagram_view(mut s,mut w) }
+    else if w.diagrams.images.expanded > 0 { image_view(mut s,mut w) }
+    else if !w.menu.is_empty() { popup(mut s,mut w) }
+}
+
+pub fn frame(mut w: Workspace, cols: u64, rows: u64) -> paint.Scene {
+    let s = base_frame(mut w,cols,rows)
+    dialogs(mut s,mut w)
+    s
+}

@@ -1,0 +1,37 @@
+namespace forel
+
+test "a copy goes to a program first, and to the terminal when there is none" {
+    let plain = Outlet { known:true }
+    assert copy_route(.Done,10,plain) == .Program && copy_route(.Done,TERMINAL_CLIP+1,Outlet { known:true,refuses:true }) == .Program
+    assert copy_route(.Missing,10,plain) == .Terminal && copy_route(.Failed,TERMINAL_CLIP,plain) == .Terminal
+    assert copy_route(.Missing,TERMINAL_CLIP+1,plain) == .TooLarge
+    assert copy_route(.Missing,10,Outlet { known:true,refuses:true }) == .NoWay
+    let caps = terminal.caps_for_env("xterm-256color","truecolor",.None,.None,false)
+    caps.mux = .Tmux
+    assert outlet(caps).known && outlet(caps).mux == .Tmux && !outlet(caps).refuses
+    caps.osc52_support = .Unsupported
+    assert outlet(caps).refuses
+}
+
+test "the terminal's clipboard takes base64, wrapped for a multiplexer, up to a size" {
+    assert clip_sequence("hi\n",.None) == "\u{1b}]52;c;aGkK\u{7}"
+    assert clip_sequence("hi\n",.Zellij) == "\u{1b}]52;c;aGkK\u{7}"
+    // tmux passes on what is inside, with each escape doubled.
+    assert clip_sequence("hi\n",.Tmux) == "\u{1b}Ptmux;\u{1b}\u{1b}]52;c;aGkK\u{7}\u{1b}\\"
+    assert clip_sequence("hi\n",.Screen) == "\u{1b}P\u{1b}]52;c;aGkK\u{7}\u{1b}\\"
+    let most = clip_sequence(paint.repeat("a",TERMINAL_CLIP),.None)
+    assert most.len() == 100_000 && most.ends_with("\u{7}")
+    assert clip_sequence(paint.repeat("a",TERMINAL_CLIP+1),.None).is_empty()
+    assert clip_sequence(paint.repeat("a",TERMINAL_CLIP+1),.Tmux).is_empty()
+}
+
+test "a copy that failed says why, and one through the terminal says so" {
+    assert copy_note(.Program,.Done,false) == (true,"") && copy_note(.Terminal,.Missing,true) == (true,"via the terminal")
+    assert copy_note(.NoWay,.Missing,false) == (false,"No clipboard program found")
+    assert copy_note(.NoWay,.Failed,false) == (false,"The clipboard program failed")
+    assert copy_note(.NoWay,.Missing,true) == (false,"This terminal takes no copies over SSH")
+    assert copy_note(.TooLarge,.Missing,false) == (false,"No clipboard program, too large for the terminal")
+    assert copy_note(.TooLarge,.Failed,false) == (false,"Clipboard program failed, too large for the terminal")
+    assert copy_note(.TooLarge,.Missing,true) == (false,"Too large to copy over SSH")
+    assert copy_note(.Lost,.Missing,false) == (false,"Could not write to the terminal")
+}

@@ -1,0 +1,145 @@
+namespace commands
+
+@derive(Copy, std.Eq)
+pub enum Search { All, Labels, Models, Palette, Slash }
+
+priv fn score(q: str, label: str) -> i64 {
+    if label == q { return 100000 }
+    if label.starts_with(q) { return 50000 }
+    if tui.fuzzy_score(q,label) is .Some(v) { return 1000 + v }
+    0
+}
+
+// Preserve catalog order on ties. File names and other pickers keep literal
+// slashes and never inherit command aliases.
+pub fn filter(items: Vec<session.Choice>, query: str, mode: Search, limit: u64 = 200) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let scores: Vec<i64> = []
+    let command = mode == .Slash || mode == .Palette
+    let q = if command { key(query) } else { std.text.lower(query.trim()) }
+    for i in 0..items.len() {
+        if q.is_empty() {
+            if command && quiet(items[i].label) { continue }
+            order.push(i)
+            if order.len() >= limit { break }
+            continue
+        }
+        let rank = item_score(q,items[i],mode)
+        if rank != 0 { place(mut order,mut scores,i,rank,limit) }
+    }
+    order
+}
+priv fn item_score(q: str,item: session.Choice,mode: Search) -> i64 {
+    let label = std.text.lower(item.label)
+    let rank = score(q,label)
+    if mode == .Models {
+        let id = score(q,std.text.lower(item.value))
+        if id > rank { rank = id }
+    }
+    let alt = if mode == .Slash || mode == .Palette { alias(label) } else { "" }
+    if !alt.is_empty() {
+        // The start of a hidden alias ranks below a name on screen.
+        let other = score(q,alt)
+        if other == 50000 { other = 40000 }
+        if other > rank { rank = other }
+    }
+    if rank == 0 && (mode == .Palette || mode == .All || mode == .Models) && std.text.lower(item.description).contains(q) { return 1 }
+    rank
+}
+// Behind everything that ranks as high, so ties stay in the order of the list.
+priv fn place(mut order: Vec<u64>,mut scores: Vec<i64>,i: u64,rank: i64,limit: u64) {
+    if order.len() == limit && scores[limit-1] >= rank { return }
+    let j = order.len()
+    order.push(i)
+    scores.push(rank)
+    while j > 0 && scores[j-1] < rank {
+        scores[j] = scores[j-1]
+        order[j] = order[j-1]
+        j -= 1
+    }
+    scores[j] = rank
+    order[j] = i
+    if order.len() > limit { scores.truncate(limit); order.truncate(limit) }
+}
+
+// Whole names, beginnings, beginnings of an alias, and everything else.
+priv fn tier(rank: i64) -> u64 { if rank >= 100000 { 3 } else if rank >= 50000 { 2 } else if rank >= 40000 { 1 } else { 0 } }
+// Rows that match alike are in the order of the list. This puts the ones used
+// lately first among them, the latest at the top. `used` ends with the latest.
+pub fn prefer(items: Vec<session.Choice>,mut order: Vec<u64>,query: str,mode: Search,used: Vec<str>) {
+    if used.is_empty() || order.len() < 2 { return }
+    let command = mode == .Slash || mode == .Palette
+    let q = if command { key(query) } else { std.text.lower(query.trim()) }
+    let tiers: Vec<u64> = []
+    let ages: Vec<u64> = []
+    for i in order {
+        tiers.push(if q.is_empty() { 0u64 } else { tier(item_score(q,items[i],mode)) })
+        let age = 0u64
+        for k in 0..used.len() { if used[k] == items[i].label { age = k+1 } }
+        ages.push(age)
+    }
+    for a in 1..order.len() {
+        let j = a
+        while j > 0 && tiers[j-1] == tiers[j] && ages[j-1] < ages[j] {
+            let row = order[j]
+            order[j] = order[j-1]
+            order[j-1] = row
+            let age = ages[j]
+            ages[j] = ages[j-1]
+            ages[j-1] = age
+            j -= 1
+        }
+    }
+}
+// Remembers a name as the one used last. Only the latest two dozen count.
+pub fn note_use(mut used: Vec<str>,name: str) {
+    let i = used.len()
+    while i > 0 {
+        i -= 1
+        if used[i] == name { let _ = used.remove(i) ?? { continue } }
+    }
+    used.push(name.clone())
+    if used.len() > 24 { let _ = used.remove(0) ?? { return } }
+}
+
+priv struct Narrowed { query: str, hits: Vec<u64> }
+// A long list that is searched again with every key. Its names are prepared
+// once. Whatever matches a longer query also matched the one before it, so only
+// those are looked at again, and Backspace finds the earlier ones still there.
+pub struct Index {
+    names: Vec<str> = []
+    steps: Vec<Narrowed> = []
+    // Names compared so far, for the tests.
+    pub compared: u64 = 0
+}
+pub fn index(items: Vec<session.Choice>) -> Index {
+    let out = Index {}
+    for item in items { out.names.push(std.text.lower(item.label)) }
+    out
+}
+pub fn Index.len(x: Index) -> u64 { x.names.len() }
+// The same rows in the same order as filter with .Labels.
+pub fn Index.find(mut x: Index,query: str,limit: u64 = 200) -> Vec<u64> {
+    let q = std.text.lower(query.trim())
+    let order: Vec<u64> = []
+    if q.is_empty() {
+        x.steps.clear()
+        for i in 0..x.names.len() { if i >= limit { break }; order.push(i) }
+        return order
+    }
+    while !x.steps.is_empty() && !q.starts_with(x.steps[x.steps.len()-1].query) { x.steps.truncate(x.steps.len()-1) }
+    let hits: Vec<u64> = []
+    let scores: Vec<i64> = []
+    let last = x.steps.len()
+    let n = if last == 0 { x.names.len() } else { x.steps[last-1].hits.len() }
+    for k in 0..n {
+        let i = if last == 0 { k } else { x.steps[last-1].hits[k] }
+        let found = tui.fuzzy_score(q,x.names[i])
+        let rank = if x.names[i] == q { 100000i64 } else if x.names[i].starts_with(q) { 50000i64 } else if found is .Some(v) { 1000+v } else { continue }
+        hits.push(i)
+        if rank != 0 { place(mut order,mut scores,i,rank,limit) }
+    }
+    x.compared += n
+    if last == 0 || x.steps[last-1].query != q { x.steps.push(Narrowed { query:q,hits }) }
+    order
+}

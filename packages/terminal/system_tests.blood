@@ -1,0 +1,104 @@
+namespace platform
+
+test "a file that another window changed is not replaced" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert replace("/p/notes","one","") is .Done
+        assert replace("/p/notes","two","one") is .Done
+        // This window still thinks that it says one.
+        assert replace("/p/notes","three","one") is .Changed
+        assert read("/p/notes") == "two" && !std.sys.Fs.exists("/p/notes.lock")?
+        assert replace("/p/notes","two","one") is .Done
+        std.sys.Fs.remove("/p/notes")?
+        assert replace("/p/notes","three","two") is .Done && read("/p/notes") == "three"
+    }
+}
+
+test "nothing is saved while another window holds the lock" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert save("/p/notes","one")
+        let held = hold("/p/notes") ?? { assert false; return }
+        assert replace("/p/notes","two","one") is .Failed && read("/p/notes") == "one"
+        release("/p/notes",move held)
+        assert replace("/p/notes","two","one") is .Done && read("/p/notes") == "two"
+    }
+}
+
+test "a dictionary that can't be read stays as it is, and others keep their words" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert save("/p/c.dictionary","{\"version\":1,\"words\":[\"kubectl\"],\"projects\":[]}")
+        assert add_word("/p/c.dictionary","zorp","") && add_word("/p/c.dictionary","blib","/here")
+        let own = std.json.decode<OwnWords>(read("/p/c.dictionary")) ?? OwnWords {}
+        assert own.words == ["kubectl","zorp"] && own.projects[0].words == ["blib"]
+        assert save("/p/c.dictionary","{\"words\":7}")
+        assert !add_word("/p/c.dictionary","more","") && read("/p/c.dictionary") == "{\"words\":7}"
+    }
+}
+
+test "what is saved goes where XDG puts it, and beside a settings file that was named" {
+    let usual = places_for(Surroundings { named:"",home:"/home/u",config:"",state:"",cache:"" })
+    assert usual.config == "/home/u/.config/forel/config.json" && usual.dictionary == "/home/u/.config/forel/dictionary.json"
+    assert usual.plans == "/home/u/.local/state/forel/plans/" && usual.words == "/home/u/.cache/forel/words"
+    let set = places_for(Surroundings { named:"",home:"/home/u",config:"/c/",state:"/s",cache:"/k" })
+    assert set.config == "/c/forel/config.json" && set.dictionary == "/c/forel/dictionary.json"
+    assert set.plans == "/s/forel/plans/" && set.words == "/k/forel/words"
+    // A folder that is not absolute is ignored, each on its own.
+    let mixed = places_for(Surroundings { named:"",home:"/home/u",config:"rel/config",state:"",cache:"~/cache" })
+    assert mixed.config == usual.config && mixed.plans == usual.plans && mixed.words == usual.words
+    let named = places_for(Surroundings { named:"/t/prefs.json",home:"/home/u",config:"/c",state:"/s",cache:"/k" })
+    assert named.config == "/t/prefs.json" && named.dictionary == "/t/prefs.json.dictionary"
+    assert named.plans == "/t/prefs.json.plan-" && named.words == "/t/prefs.json.words"
+    // Without a home only what the environment names has a place.
+    let lost = places_for(Surroundings { named:"",home:"",config:"/c",state:"",cache:"" })
+    assert lost.config == "/c/forel/config.json" && lost.plans.is_empty() && lost.words.is_empty()
+    assert places_for(Surroundings { named:"",home:"",config:"",state:"",cache:"" }).config.is_empty()
+}
+
+test "folders are made for the first save and not for a look" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        assert load("/home/u/.config/forel/config.json") is .Missing && !std.sys.Fs.exists("/home/u/.config")?
+        assert replace("/home/u/.config/forel/config.json","{}","") is .Done
+        assert read("/home/u/.config/forel/config.json") == "{}" && !std.sys.Fs.exists("/home/u/.config/forel/config.json.lock")?
+        // The memory file system keeps no modes. tests/regress_places.py checks them.
+        assert std.sys.Fs.stat("/home/u/.config/forel")?.kind == .Dir
+    }
+}
+
+priv fn tools_of(s: Seat,paste: bool) -> str {
+    let all: Vec<str> = []
+    for tool in clip_tools(s,paste) { all.push(std.text.join(tool," ")) }
+    std.text.join(all,"|")
+}
+test "the clipboard programs follow the desktop, and a remote session has none" {
+    assert tools_of(Seat { mac:true },false) == "pbcopy" && tools_of(Seat { mac:true },true) == "pbpaste"
+    // A Mac with XQuartz still has one clipboard.
+    assert tools_of(Seat { mac:true,x11:true },false) == "pbcopy"
+    assert tools_of(Seat { wayland:true },false) == "wl-copy" && tools_of(Seat { wayland:true },true) == "wl-paste"
+    assert tools_of(Seat { x11:true },false) == "xclip -selection clipboard|xsel --clipboard --input"
+    assert tools_of(Seat { x11:true },true) == "xclip -selection clipboard -o|xsel --clipboard --output"
+    assert tools_of(Seat { wayland:true,x11:true },false) == "wl-copy|xclip -selection clipboard|xsel --clipboard --input"
+    // With no display named it is as it was before.
+    assert tools_of(Seat {},false) == "wl-copy" && tools_of(Seat {},true) == "wl-paste"
+    for s in [Seat { mac:true,remote:true },Seat { x11:true,remote:true },Seat { remote:true }] {
+        assert clip_tools(s,false).is_empty() && clip_tools(s,true).is_empty()
+    }
+}
+
+test "where the user sits is read from the environment" {
+    provide { std.sys.Env.Test } {
+        let s = seat()
+        assert !s.wayland && !s.x11 && !s.remote
+        std.sys.Env.Test.set("DISPLAY",":0")
+        std.sys.Env.Test.set("SSH_TTY","/dev/ttys001")
+        s = seat()
+        assert s.x11 && !s.wayland && s.remote
+        std.sys.Env.Test.unset("SSH_TTY")
+        std.sys.Env.Test.set("WAYLAND_DISPLAY","wayland-0")
+        std.sys.Env.Test.set("SSH_CONNECTION","1.2.3.4 5 6.7.8.9 22")
+        s = seat()
+        assert s.wayland && s.remote
+    }
+}

@@ -1,0 +1,213 @@
+namespace desk
+
+const F5: u32 = terminal.KEY_F1+4
+const F10: u32 = terminal.KEY_F1+9
+priv fn remap(id: str,keys: Vec<str>) -> session.Remap { session.Remap { id:id.clone(),keys:keys.clone() } }
+// What /keymap wrote for the action, as Codex would give it back.
+priv fn saved_keys(b: Bench) -> str { b.w.a.outbox[b.w.a.outbox.len()-1].clone() }
+priv fn one_more(mut b: Bench,id: str,code: u32) {
+    ask_key(mut b.w,id)
+    b.w.key_more = true
+    await_key(mut b.w)
+    take_key(mut b.w,tui.KeyEvent { code })
+}
+
+test "one more key for a new line leaves Enter to sending" {
+    let b = idle_bench()
+    one_more(mut b,"editor.insert_newline",F10)
+    let sent = saved_keys(b)
+    assert sent.contains("tui.keymap.editor.insert_newline") && sent.contains("[\"ctrl-j\",\"shift-enter\",\"alt-enter\",\"f10\"]")
+    b.w.a.outbox.clear()
+    set_keys(mut b.w,[remap("editor.insert_newline",["ctrl-j","shift-enter","alt-enter","f10"])])
+    b.write("one")
+    b.tap(F10)
+    b.write("two")
+    assert b.w.prompt.text() == "one\ntwo" && b.w.a.outbox.is_empty()
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.prompt.is_empty() && b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("one\\ntwo")
+}
+
+test "Enter sends even where the settings also list it for something else" {
+    // Forel itself used to write the first of these.
+    for one in [remap("editor.insert_newline",["ctrl-j","ctrl-m","enter","shift-enter","alt-enter","f10"]),remap("composer.queue",["enter"])] {
+        let b = idle_bench()
+        set_keys(mut b.w,[one.clone()])
+        b.write("one")
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.prompt.is_empty() && b.w.a.outbox.len() == 1
+        assert !keys_of(b.w,one.id).contains("enter") && key_for(b.w,"composer.submit") == "Enter"
+    }
+    // Without a usable key of its own, sending keeps the usual one.
+    let useless: Vec<Vec<str>> = [[],["ctrl-x s"],["a"]]
+    for keys in useless {
+        let b = idle_bench()
+        set_keys(mut b.w,[remap("composer.submit",keys)])
+        b.write("one")
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.a.outbox.len() == 1
+    }
+}
+
+test "one more key keeps what works in either program" {
+    let b = idle_bench()
+    one_more(mut b,"composer.redo",F10)
+    // Stock Codex does not start with Ctrl-Y here, so it is not written.
+    assert saved_keys(b).contains("[\"alt-shift-z\",\"shift-super-z\",\"shift-f7\",\"f10\"]")
+    set_keys(mut b.w,[remap("composer.redo",["shift-super-z","f10"])])
+    assert key_labels(keys_of(b.w,"composer.redo")) == "Shift-Cmd-Z / F10 / Ctrl-Y / Cmd-Y / Ctrl-Shift-Z"
+    b.write("x")
+    b.tap('z',CTRL)
+    assert b.w.prompt.is_empty()
+    b.tap('y',CTRL)
+    assert b.w.prompt.text() == "x"
+    // Off is off, whichever program the key came from.
+    set_keys(mut b.w,[remap("composer.redo",[])])
+    b.tap('z',CTRL)
+    b.tap('y',CTRL)
+    assert b.w.prompt.is_empty() && current_keys(b.w,"composer.redo") == "Off"
+}
+
+test "the order of the actions decides nothing" {
+    let remaps: Vec<session.Remap> = [remap("composer.submit",["f5"]),remap("composer.queue",["alt-j","f8"]),remap("chat.toggle_voice",["ctrl-r"]),
+        remap("composer.history_search_previous",["f10"]),remap("editor.insert_newline",["f10","f5","alt-enter"]),remap("composer.undo",[])]
+    let turned: Vec<KeyAction> = []
+    let codes: Vec<u32> = ['j','r','z','y','?',F5,F10,terminal.KEY_F1+7]
+    for action in ACTIONS { turned.insert(0,action.clone()) ?? () }
+    assert turned.len() == ACTIONS.len() && turned[0].id == ACTIONS[ACTIONS.len()-1].id
+    for text in ["","half a thought","/help","!ls"] { for busy in [false,true] { for voice in [false,true] {
+        let b = if busy { bench() } else { idle_bench() }
+        let _ = b.w.prompt.insert(text)
+        let a = compile_keys(ACTIONS,remaps)
+        let z = compile_keys(turned,remaps)
+        for (_,code) in NAMED { for mods in [0u8,CTRL,terminal.MOD_ALT,terminal.MOD_SHIFT] {
+            b.w.keymap = a.clone()
+            let first = shape(find_route(b.w,tui.KeyEvent { code,mods },voice))
+            b.w.keymap = z.clone()
+            assert first == shape(find_route(b.w,tui.KeyEvent { code,mods },voice))
+        } }
+        for code in codes { for mods in [0u8,CTRL,terminal.MOD_ALT] {
+            b.w.keymap = a.clone()
+            let first = shape(find_route(b.w,tui.KeyEvent { code,mods },voice))
+            b.w.keymap = z.clone()
+            assert first == shape(find_route(b.w,tui.KeyEvent { code,mods },voice))
+        } }
+        for action in ACTIONS {
+            b.w.keymap = a.clone()
+            let first = current_keys(b.w,action.id)
+            b.w.keymap = z.clone()
+            assert first == current_keys(b.w,action.id)
+        }
+    } } }
+}
+priv fn shape(r: Route) -> str {
+    match r { .Pass => "pass", .Drop => "drop", .Run(name) => "run $name", .Press(k) => "press ${k.code} ${k.mods}" }
+}
+
+test "the keys are worked out when they change and not on a key press" {
+    let b = idle_bench()
+    set_keys(mut b.w,[remap("composer.history_search_previous",["f10"])])
+    let n = b.w.keymap.builds
+    b.write("a long sentence that nobody will ever read in full")
+    for _ in 0..20 { b.tap(terminal.KEY_BACKSPACE) }
+    assert b.w.keymap.builds == n
+    set_keys(mut b.w,[])
+    assert b.w.keymap.builds == n+1
+    b.write("more")
+    assert b.w.keymap.builds == n+1
+}
+
+test "hints name the key that does it, or none" {
+    let b = bench()
+    b.write("hello")
+    let s = b.draw()
+    assert has(s,"↵ Send now") && has(s,"⇥ Queue") && has(s,"Esc Stop")
+    set_keys(mut b.w,[remap("composer.submit",["f5"]),remap("composer.queue",["alt-j"]),remap("chat.interrupt_turn",[]),remap("global.find_transcript",["alt-w"]),remap("composer.undo",["f10"])])
+    s = b.draw()
+    assert has(s,"F5 Send now") && has(s,"Alt-J Queue") && has(s,"Ctrl-C Stop") && !has(s,"↵ Send") && !has(s,"⇥ Queue")
+    b.w.prompt.clear()
+    assert has(b.draw(),"Send now or Alt-J to queue…")
+    shortcuts(mut b.w)
+    for item in b.w.items {
+        if item.description == "Send now or queue while running" { assert item.label == "F5 / Alt-J" }
+        if item.description == "Find in this conversation" { assert item.label == "Alt-W" }
+        if item.description == "Stop work or review" { assert item.label == "Ctrl-C" }
+        assert item.label != "F3" && item.label != "Enter / Tab"
+    }
+    dismiss(mut b.w)
+    set_keys(mut b.w,[remap("composer.queue",[])])
+    assert has(b.draw(),"Send now…")
+    b.write("hello")
+    assert has(b.draw(),"Queue") && !has(b.draw(),"⇥")
+}
+
+test "a command still runs with Enter, and says so" {
+    let b = idle_bench()
+    set_keys(mut b.w,[remap("composer.submit",["f5"])])
+    b.write("!ls")
+    assert has(b.draw(),"F5 Run")
+    b.w.prompt.set_text("/usage now")
+    b.w.inline_menu = .None
+    assert has(b.draw(),"↵ Run")
+}
+
+test "voice hints follow the voice keys" {
+    let w = on_call()
+    w.a.voice.muted = true
+    let s = frame(mut w,120,30)
+    // A hold needs a terminal that says when a key comes up.
+    assert has(s,"F9 Unmute") && !has(s,"or hold to talk") && has(s,"F8 Stop")
+    w.talk.releases = true
+    assert has(frame(mut w,120,30),"F9 Unmute, or hold to talk")
+    set_keys(mut w,[remap("chat.toggle_voice",["alt-v"]),remap("chat.toggle_voice_mute",["f6"])])
+    s = frame(mut w,120,30)
+    assert has(s,"F6 Unmute, or hold to talk") && has(s,"Alt-V Stop") && !has(s,"F8") && !has(s,"F9")
+    assert about_setting(w,.VoiceStart).contains("Hold F6")
+    set_keys(mut w,[remap("chat.toggle_voice",[]),remap("chat.toggle_voice_mute",[])])
+    s = frame(mut w,120,30)
+    assert has(s,"Unmute") && has(s,"Stop") && !has(s,"hold to talk") && !has(s,"F8") && !has(s,"F9") && !has(s,"F6")
+    assert !about_setting(w,.VoiceStart).contains("F9")
+}
+
+test "F8 can belong to something else once voice has another key" {
+    let b = bench()
+    set_keys(mut b.w,[remap("chat.toggle_voice",["f10"]),remap("composer.queue",["f8"])])
+    b.write("later")
+    b.tap(VOICE_KEY)
+    assert b.w.a.queued.len() == 1 && b.w.a.queued[0].text == "later" && b.w.a.voice.stage == .Off
+}
+
+test "one more key keeps the two-stroke keys of stock Codex" {
+    let cases: Vec<(str,Vec<str>,str)> = [
+        ("composer.submit",["ctrl-enter","ctrl-x enter"],"[\"ctrl-enter\",\"ctrl-x enter\",\"f10\"]"),
+        ("composer.submit",["ctrl-k s","ctrl-enter"],"[\"ctrl-k s\",\"ctrl-enter\",\"f10\"]"),
+        // Enter must not begin to send in stock Codex.
+        ("composer.submit",["ctrl-x enter"],"[\"ctrl-x enter\",\"f10\"]"),
+        ("composer.submit",[],"[\"enter\",\"f10\"]"),
+        ("composer.redo",["ctrl-x r"],"\"ctrl-x r\",")
+    ]
+    for (id,keys,wanted) in cases {
+        let b = idle_bench()
+        set_keys(mut b.w,[remap(id,keys)])
+        one_more(mut b,id,F10)
+        assert saved_keys(b).contains(wanted)
+    }
+    // Stock Codex also reads the shared name of the action.
+    let g = idle_bench()
+    set_keys(mut g.w,[remap("global.submit",["ctrl-enter","ctrl-x enter"])])
+    one_more(mut g,"composer.submit",F10)
+    assert saved_keys(g).contains("[\"ctrl-enter\",\"ctrl-x enter\",\"f10\"]")
+}
+
+test "a two-stroke Send key sends the draft and never starts the plan" {
+    for id in ["composer.submit","global.submit"] { for text in ["","Use one file"] {
+        let w = proposed("Short plan")
+        set_keys(mut w,[remap(id,["ctrl-x enter"])])
+        let _ = frame(mut w,100,30)
+        w.prompt.set_text(text.clone())
+        press(mut w,'x',terminal.MOD_CTRL)
+        assert !has(frame(mut w,100,30),"Implement plan")
+        press(mut w,terminal.KEY_ENTER)
+        assert w.a.pending_plan.is_empty() && w.a.outbox.len() == (if text.is_empty() { 0u64 } else { 1u64 })
+        if !text.is_empty() { assert w.a.outbox[0].contains(text) && w.a.outbox[0].contains("\"mode\":\"plan\"") && !w.a.outbox[0].contains("Implement the following plan") }
+    } }
+}

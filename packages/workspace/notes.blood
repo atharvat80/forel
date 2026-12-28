@@ -1,0 +1,190 @@
+namespace desk
+
+// Comments are part of the page. Each sits under the line it is about, and so
+// does the editor while one is written, so the rest stays readable.
+
+// A block or patch line can wrap over several rows. Its comments follow the last one.
+priv fn closes(c: session.Comment,d: review.Document,i: u64) -> bool {
+    if !review.matches(c,d,i) { return false }
+    if c.side != "plan" { return i+1 >= d.lines.len() || d.lines[i+1].head != d.lines[i].head }
+    for j in i+1..d.rows.len() {
+        if d.rows[j].end <= d.rows[j].start { continue }
+        return !review.matches(c,d,j)
+    }
+    true
+}
+
+// Whether the editor belongs to the open page rather than to Comments.
+priv fn writing_here(w: Workspace) -> bool { w.feedback.writing == "Comment" && !w.feedback.open && w.view.kind != .Chat }
+
+// The row the editor follows. Its line can disappear while the diff updates.
+priv fn writing_at(w: Workspace) -> Option<u64> {
+    for i in 0..w.view.doc.rows.len() { if closes(w.feedback.pending,w.view.doc,i) { return .Some(i) } }
+    .None
+}
+
+priv fn editor_rows(w: Workspace) -> u64 {
+    let lines = composer.wrap(w.note,paint.max(1,paint.sub(w.view.width,3))).rows.len()
+    paint.max(1,paint.min(lines,paint.min(8,w.view.height/2)))+1
+}
+
+priv fn thread(w: Workspace,i: u64) -> Vec<paint.Row> {
+    let out: Vec<paint.Row> = []
+    if w.view.preview { return out }
+    let here = writing_here(w)
+    for k in 0..w.a.book.comments.len() {
+        let c = w.a.book.comments[k]
+        if here && w.feedback.index == k || !closes(c,w.view.doc,i) { continue }
+        let first = out.len()
+        paint.block(mut out,c.body,paint.max(1,paint.sub(w.view.width,3)),.Bright,.Panel)
+        for j in first..out.len() {
+            out[j].indent = paint.GUTTER
+            out[j].mark = "▌"
+            out[j].mark_ink = .Accent
+            out[j].action = .EditNote
+            out[j].index = k
+            out[j].joined = j > first
+        }
+        if w.view.doc.split { out[first].trailing = if c.side == "old" { "Old ${c.position} " } else { "New ${c.position} " } }
+        else if c.sent { out[first].trailing = "Sent " }
+        else if !c.checked { out[first].trailing = "Not selected " }
+    }
+    // Long comments must not push the page itself out of a short window.
+    let most = paint.max(1,if here { w.view.height/4 } else { w.view.height/2 })
+    if out.len() > most {
+        out.truncate(most)
+        out[most-1] = paint.Row { action:.Comments,surface:.Panel,indent:paint.GUTTER,mark:"▌",mark_ink:.Accent }
+        out[most-1].add("More in Comments",.Accent)
+    }
+    out
+}
+
+// Screen rows that one row of the document needs, with everything under it.
+priv fn cost(w: Workspace,i: u64) -> u64 {
+    1+thread(w,i).len()+(if writing_here(w) && closes(w.feedback.pending,w.view.doc,i) { editor_rows(w) } else { 0u64 })
+}
+// The first row to show so that row i is still complete at the bottom.
+priv fn top_for(w: Workspace,i: u64) -> u64 {
+    let used = cost(w,i)
+    let t = i
+    while t > 0 {
+        used += cost(w,t-1)
+        if used > w.view.height { break }
+        t -= 1
+    }
+    t
+}
+priv fn doc_end(w: Workspace) -> u64 { if w.view.doc.rows.is_empty() { 0 } else { top_for(w,w.view.doc.rows.len()-1) } }
+priv fn doc_last(w: Workspace) -> u64 {
+    let i = w.view.top
+    let used = cost(w,i)
+    while i+1 < w.view.doc.rows.len() {
+        used += cost(w,i+1)
+        if used > w.view.height { break }
+        i += 1
+    }
+    i
+}
+// The document row at a line of the page, or the one its comment belongs to.
+priv fn doc_row_at(w: Workspace,line: u64) -> u64 {
+    let i = w.view.top
+    let used = cost(w,i)
+    while used <= line && i+1 < w.view.doc.rows.len() { i += 1; used += cost(w,i) }
+    i
+}
+// Scrolling moves the cursor along, except from a line that is being written on.
+priv fn show_doc(mut w: Workspace,top: u64) {
+    let end = doc_end(w)
+    w.view.top = paint.min(top,end)
+    if writing_here(w) { w.view.reveal = false; return }
+    let last = doc_last(w)
+    w.view.cursor = paint.max(w.view.top,paint.min(w.view.cursor,last))
+    // Scrolling to the end of a draft reads along, as the End key does.
+    if w.view.draft && end > 0 && w.view.top == end { w.view.cursor = last }
+}
+
+priv fn edit_note(mut w: Workspace,k: u64) {
+    if k >= w.a.book.comments.len() { return }
+    w.feedback.selected = k
+    if w.view.kind == .Plan && !writable(w) { w.a.hint = "This plan is read-only"; return }
+    annotation(mut w,"change")
+    for i in 0..w.view.doc.rows.len() { if review.matches(w.a.book.comments[k],w.view.doc,i) { w.view.cursor = i; w.view.missing = false; break } }
+}
+
+// The text, then what to do with it. Used in the page and in Comments.
+priv fn note_editor(mut s: paint.Scene,mut w: Workspace,x: u64,y: u64,width: u64,height: u64) {
+    if height == 0 { return }
+    let text = paint.max(1,paint.sub(height,1))
+    s.fill(x,y,width,height,.Panel)
+    s.hit(x,y,width,.Inside,0,height)
+    let focused = reading_focus(w)
+    for j in 0..height { s.put(x,y+j,1,"▌",if focused { .Accent } else { .Edge },.Panel) }
+    let lines = composer.wrap(w.note,paint.max(1,paint.sub(width,3)))
+    let extra = w.feedback.writing == "Instructions"
+    let tip = if extra { if extra_group(w) == CODE { "Instructions for all code comments…" } else { "Instructions for this plan’s comments…" } } else { "What should change here?" }
+    let fixes = w.spell.note && fixing(w)
+    if fixes { let at = w.spell.issues[w.spell.selected].offset; aim(mut w.note,lines,text,at) }
+    composer.draw(mut s,mut w.note,lines,x+2,y,paint.max(1,paint.sub(width,3)),text,focused && !fixes,.Panel,.NoteCursor,w.spell.issues,tip,caret_word(w.spell))
+    if height < 2 { return }
+    let row = y+height-1
+    s.shortcut(x+1,row," ↵ Save ",.NoteSave,.Green,.Panel)
+    s.shortcut(x+9,row," Esc Cancel ",.NoteCancel,.Text,.Panel)
+    let at = x+21
+    if !extra && w.feedback.index < w.a.book.comments.len() && at+8 <= x+width { s.button(at,row," Delete ",.NoteDelete,.Error,.Panel); at += 8 }
+    let place = if extra || w.feedback.pending.side == "plan" { "" } else { location(w.a,w.feedback.pending) }
+    let room = paint.sub(x+width,at+2)
+    if !place.is_empty() && room >= 12 {
+        let label = ui.tokens.fit(place,room,.Middle)
+        s.put(x+width-paint.width(label)-1,row,paint.width(label),label,.Muted,.Panel)
+    }
+}
+// Every key goes to the comment, so the page's own actions step aside.
+priv fn note_bar(mut s: paint.Scene,w: Workspace,y: u64,rows: u64) {
+    for j in 0..rows { s.action_bar(y-j) }
+    let at = 2u64
+    for tip in [newline_tip(w),key_hint(w,"Cmd-G Check","Ctrl-G Check"),if w.feedback.open { "" } else { "PgUp PgDn Scroll" }] {
+        if tip.is_empty() || at+paint.width(tip)+1 > s.cols { continue }
+        s.key_label(at,y,paint.width(tip),tip,.Muted,.Panel)
+        at += paint.width(tip)+3
+    }
+}
+
+// Comments on this version of a plan that are ready to go.
+priv fn sendable(c: session.Comment,key: str,revision: u64) -> bool {
+    c.side == "plan" && c.key == key && c.revision == revision && c.checked && !c.resolved && !c.outdated && !c.sent
+}
+priv fn note_count(w: Workspace,key: str,revision: u64) -> u64 {
+    let n = 0u64
+    for c in w.a.book.comments { if sendable(c,key,revision) { n += 1 } }
+    n
+}
+priv fn send_label(n: u64) -> str { if n == 1 { "Send comment" } else { "Send $n comments" } }
+
+// You wrote these on the plan and can see them there, so nothing is previewed.
+priv fn send_notes(mut w: Workspace) {
+    if w.view.draft { w.a.hint = locked(w); return }
+    if w.a.busy || w.a.sending { w.a.hint = "Finish the current turn first"; return }
+    if !w.a.ready || w.a.demo { w.a.hint = "Requires an idle live connection"; return }
+    if engine.settling(w.a) { w.a.hint = engine.SETTLING; return }
+    if !writable(w) { w.a.hint = "This plan is read-only"; return }
+    let key = w.view.key.clone()
+    let revision = w.view.revision
+    if note_count(w,key,revision) == 0 { w.a.hint = "Press c to comment on a line"; return }
+    let text = plan_source(w.a,key,revision)
+    if text.is_empty() { w.a.hint = "This version is unavailable"; return }
+    w.sent_extra = key.clone()
+    let prompt = revision_prompt(w,key,revision,text)
+    for c in mut w.a.book.comments { c.sent = sendable(c,key,revision) }
+    send_feedback(mut w,prompt,true)
+}
+// Comments that no plan on screen or above the composer shows any more.
+priv fn stray_notes(w: Workspace) -> u64 {
+    let last = session.latest(w.a,.Plan)
+    let n = 0u64
+    for c in w.a.book.comments {
+        if c.side != "plan" || c.resolved || c.sent || c.key == w.a.pending_plan || session.submitted(w.a,c.key) { continue }
+        if beside(w) && w.view.key == c.key && !c.outdated { continue }
+        if c.outdated || last < w.a.entries.len() && w.a.entries[last].key != c.key { n += 1 }
+    }
+    n
+}

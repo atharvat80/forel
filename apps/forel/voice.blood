@@ -1,0 +1,393 @@
+namespace forel
+
+// Codex ships a separate program for voice. It has the microphone, the speaker
+// and the connection. This drives it with one request at a time over a pipe,
+// each a length followed by JSON, and never waits for it.
+const TOLD: u64 = 20_000_000_000
+// The longest an open microphone may take to close once you mute or stop. The
+// helper may be busy with something else first, so this covers that as well.
+const SHUT: u64 = 2_000_000_000
+const METER: u64 = 50_000_000
+// How long a sound counts after it stops, so pauses between words don't show.
+const LINGER: u64 = 500_000_000
+
+priv struct Call {
+    // The request that is waiting for its reply, or nothing.
+    step: str = ""
+    owner: u64 = 0
+    serial: u64 = 0
+    // Started for Settings, only to read the names of the devices.
+    listing: bool = false
+    root: str = ""
+    // Goodbye follows the reply that is still on its way.
+    closing: bool = false
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    due: u64 = 0
+    poll: u64 = 0
+    // What the helper was last told. It opens the devices silent.
+    muted: bool = true
+    quiet: bool = true
+    // Set before the helper is told to listen, and cleared by its reply that
+    // it no longer does.
+    open: bool = false
+    // When to stop a helper that has not confirmed a wanted mute.
+    shut_by: u64 = 0
+    heard: u64 = 0
+    spoke: u64 = 0
+    // Since when an open microphone has been perfectly silent.
+    silent: u64 = 0
+}
+
+// The package that `codex` belongs to, or the standalone install. The first
+// line is its folder and the second the build the helper wants to hear.
+const FIND_HELPER: str = "bin=$$(command -v codex) && bin=$$(realpath \"$$bin\" 2>/dev/null) || bin=
+for root in \"$${bin%/*/*}\" \"$${CODEX_HOME:-$$HOME/.codex}/packages/standalone/current\"; do
+  case \"$$root\" in /*) ;; *) continue ;; esac
+  root=$$(cd \"$$root\" 2>/dev/null && pwd -P) || continue
+  voice=$$root/codex-resources/voice
+  [ -x \"$$voice/bin/codex-voice-host\" ] || continue
+  ls \"$$voice\"/lib/libgstreamer-1.0.* >/dev/null 2>&1 || continue
+  printf '%s\\n' \"$$root\"
+  exec \"$$voice/bin/codex-voice-host\" --build-commit
+done
+exit 3"
+
+priv fn start_program(program: str,args: Vec<str>,cwd: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    let started = try std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true })
+    match started { .Ok(c) => .Some(move c), .Err(_) => .None }
+}
+
+// What forel-guard does on a Mac, for systems with logind. Elsewhere there is
+// no lock to ask about, and the helper runs on its own, as in Codex.
+const LINUX_GUARD: str = "id=$${XDG_SESSION_ID:-$$(loginctl show-user \"$$(id -u)\" -p Display --value 2>/dev/null)}
+state() { loginctl show-session \"$$id\" -p LockedHint --value 2>/dev/null; }
+locked() { printf '\\000\\000\\000\\030{\"type\":\"sessionLocked\"}'; exit 1; }
+case $${id:+$$(state)} in yes) locked ;; no) ;; *) exec \"$$@\" ;; esac
+exec 3<&0
+\"$$@\" <&3 & pid=$$!
+exec 3<&- </dev/null
+while sleep .25; kill -0 $$pid 2>/dev/null; do
+  now=$$(state)
+  [ \"$$now\" = no ] && continue
+  kill -9 $$pid; wait $$pid 2>/dev/null
+  [ \"$$now\" = yes ] && locked
+  printf '\\000\\000\\000\\026{\"type\":\"lockUnknown\"}'; exit 1
+done
+wait $$pid"
+
+// The sound library in the package must not pick up plugins from elsewhere.
+// A call ends with the screen lock. Reading the names of devices needs no such care.
+priv fn start_helper(root: str,mac: bool,call: bool) -> Option<std.sys.IoChild> needs { std.sys.Process, std.os.Libc } {
+    let line: Vec<str> = []
+    if call && mac {
+        let app = std.os.self_path() ?? ""
+        line.push("${app[0..app.rfind("/") ?? 0]}/forel-guard")
+    }
+    if call && !mac { for word in ["/bin/sh","-c",LINUX_GUARD,"sh"] { line.push(word.clone()) } }
+    for word in ["/usr/bin/env","GST_PLUGIN_PATH=","GST_PLUGIN_PATH_1_0=","GST_PLUGIN_SYSTEM_PATH=","GST_PLUGIN_SYSTEM_PATH_1_0=",
+        "GST_REGISTRY=/dev/null","GST_REGISTRY_UPDATE=no","GST_REGISTRY_FORK=no","$root/codex-resources/voice/bin/codex-voice-host"] { line.push(word.clone()) }
+    let program = line.remove(0) ?? ""
+    start_program(program,line,root)
+}
+
+// The same file that stock Codex locks, so only one terminal listens to you.
+priv fn lock_path(mac: bool) -> str needs { std.sys.Env } {
+    let home = std.os.env("HOME") ?? ""
+    let folder = if mac { "$home/Library/Application Support" } else { std.os.env("XDG_RUNTIME_DIR") ?? "" }
+    if folder.is_empty() { folder = std.os.env("XDG_DATA_HOME") ?? "" }
+    if folder.is_empty() { folder = "$home/.local/share" }
+    "$folder/com.openai.codex/voice.lock"
+}
+priv fn path_bytes(path: str) -> str {
+    let out = "["
+    for i in 0..path.len() { if i > 0 { out.push(",") }; out.push("${path.byte(i)}") }
+    "$out]"
+}
+
+priv fn tell(mut call: Call,step: str,message: str,now: u64,wait: u64 = TOLD) {
+    if call.sent == call.tx.len() { call.tx = std.bytes.Bytes.new(); call.sent = 0 }
+    call.tx.push_u32_be(message.len().to_u32())
+    call.tx.push_str(message)
+    call.step = step.clone()
+    call.due = now+wait
+}
+priv fn end_program(mut helper: Option<std.sys.IoChild>,mut call: Call) needs { std.sys.Process } {
+    stop_child(mut helper)
+    call = Call {}
+}
+priv fn goodbye(mut call: Call,now: u64,wait: u64 = SHUT) { tell(mut call,"close","{\"type\":\"close\"}",now,wait) }
+// Ask it to put the microphone down. It gets two seconds in all. Before the
+// devices are open there is nothing to put down.
+priv fn hang_up(mut helper: Option<std.sys.IoChild>,mut call: Call,now: u64) needs { std.sys.Process } {
+    if call.step == "close" || call.closing { return }
+    match call.step {
+        "live" | "wait" => goodbye(mut call,now)
+        "devices" | "controls" | "audio" | "inputs" | "outputs" => { call.closing = true; call.due = now+SHUT }
+        _ => end_program(mut helper,mut call)
+    }
+}
+// The same before leaving the screen, where nothing polls it any more.
+priv fn leave_call(mut w: desk.Workspace,mut helper: Option<std.sys.IoChild>,mut call: Call) needs { std.sys.Process } {
+    if session.voice_on(w.a) { engine.stop_voice(mut w.a); w.a.hint = "Voice stopped" }
+    close_child(mut helper)
+    call = Call {}
+}
+
+priv fn trouble(step: str,late: bool) -> str {
+    match step {
+        "find" => "Voice needs the standalone Codex install. Its helper codex-voice-host was not found."
+        "guard" => "Voice could not run forel-guard, which stops it when the screen locks. Keep that file in the same folder as forel."
+        "sessionLocked" => "Voice stopped because the screen locked."
+        "lockUnknown" => "Voice stopped because Forel could not tell whether the screen is locked."
+        "hello" | "runtime" => "Voice could not start on this computer."
+        "claim" => if late { "Voice is in use in another terminal. Stop it there and try again." } else { "Voice could not start on this computer." }
+        "devices" => "The microphone or speaker could not be opened. Choose them in /voice settings."
+        "mute" => "Voice stopped because the microphone did not confirm that it was muted."
+        "live" | "audio" | "controls" | "inputs" | "outputs" => "Voice ended. The connection or a sound device was lost."
+        _ => "Voice could not connect. Check your network and try again."
+    }
+}
+priv fn give_up(mut w: desk.Workspace,mut helper: Option<std.sys.IoChild>,mut call: Call,late: bool) needs { std.sys.Process } {
+    let step = call.step.clone()
+    let ours = call.owner == w.a.client && call.serial == w.a.voice.serial
+    let listing = call.listing
+    let closing = call.closing
+    end_program(mut helper,mut call)
+    if step == "close" || closing { return }
+    if listing { w.a.voice.want_devices = false; w.a.voice.issue = trouble(if step == "find" { "find" } else { "devices" },late); w.a.voice.updated = true }
+    else if ours { engine.voice_failed(mut w.a,trouble(step,late),step == "offer" || step == "answer") }
+}
+
+// Quiet rooms stay at zero, and normal speech reaches the top.
+priv fn loudness(peak: u64) -> u64 { if peak <= 512 { 0 } else { paint.min(5,1+(peak-512)*5/7680) } }
+// The square root keeps soft words visible and loud ones apart.
+priv fn strength(peak: u64) -> u64 {
+    if peak <= 512 { return 0 }
+    let want = paint.min(1000,peak*1000/12000)*1000
+    let root = 1000u64
+    for _ in 0..12 { root = (root+want/root)/2 }
+    root
+}
+priv fn peak(state: std.json.Value,key: str) -> u64 { let v = state.get(key) ?? .Null; v.as_u64() ?? 0 }
+
+priv fn meter(mut w: desk.Workspace,mut call: Call,state: std.json.Value,now: u64) -> bool {
+    let old = (w.a.voice.mic,w.a.voice.speaker,w.a.voice.hearing,w.a.voice.speaking)
+    let raw = peak(state,"microphonePeak")
+    let mic = if w.a.voice.muted { 0u64 } else { loudness(raw) }
+    let sound = if w.a.voice.quiet { 0u64 } else { peak(state,"speakerPeak") }
+    let speaker = loudness(sound)
+    w.a.voice.mic_peak = if w.a.voice.muted { 0 } else { strength(raw) }
+    w.a.voice.speaker_peak = strength(sound)
+    if mic > 0 { call.heard = now+LINGER }
+    if speaker > 0 { call.spoke = now+LINGER }
+    w.a.voice.mic = mic
+    w.a.voice.speaker = speaker
+    w.a.voice.hearing = !w.a.voice.muted && now < call.heard
+    w.a.voice.speaking = now < call.spoke
+    // A real microphone always has some noise. Without permission it has none.
+    if raw > 0 || w.a.voice.muted || call.muted { call.silent = 0 }
+    else if call.silent == 0 { call.silent = now }
+    else if call.silent != 1 && now >= call.silent+8_000_000_000 {
+        call.silent = 1
+        w.a.hint = if w.term.mac { "No sound from the microphone. Allow your terminal in Privacy settings." } else { "No sound from the microphone" }
+        return true
+    }
+    old.0 != mic || old.1 != speaker || old.2 != w.a.voice.hearing || old.3 != w.a.voice.speaking
+}
+
+priv fn send_controls(mut w: desk.Workspace,mut call: Call,now: u64) {
+    call.muted = w.a.voice.muted
+    call.quiet = w.a.voice.quiet
+    if !call.muted { call.open = true }
+    tell(mut call,"controls","{\"type\":\"setAudioControls\",\"controls\":{\"microphoneMuted\":${call.muted},\"speakerSuppressed\":${call.quiet}}}",now)
+}
+priv fn controls_wait(w: desk.Workspace,call: Call) -> bool { !call.listing && (call.muted != w.a.voice.muted || call.quiet != w.a.voice.quiet) }
+// The helper is free again. A changed microphone goes before anything else.
+priv fn settle(mut w: desk.Workspace,mut call: Call,now: u64) {
+    call.step = "live"
+    if controls_wait(w,call) { send_controls(mut w,mut call,now) }
+}
+priv fn ask_devices(mut call: Call,kind: str,now: u64) { tell(mut call,"${kind}s","{\"type\":\"listDevices\",\"kind\":\"$kind\"}",now) }
+
+// Takes one reply and sends what follows from it. False means it made no sense.
+priv fn on_reply(mut w: desk.Workspace,mut call: Call,line: str,now: u64) -> bool needs { std.sys.Env } {
+    let reply = std.json.Value.parse(line) ?? .Null
+    let kind = (reply.get("type") ?? .Null).as_str() ?? ""
+    let step = call.step.clone()
+    if step == "close" { return true }
+    if kind == "sessionLocked" || kind == "lockUnknown" { call.step = kind.clone(); return false }
+    if call.closing { goodbye(mut call,now,paint.sub(call.due,now)); return true }
+    match (step,kind) {
+        ("hello","ready") => tell(mut call,"runtime","{\"type\":\"initializeRuntime\"}",now,30_000_000_000)
+        ("runtime","runtimeReady") => {
+            if call.listing { ask_devices(mut call,"input",now) }
+            else { tell(mut call,"claim","{\"type\":\"claimVoice\",\"lockPath\":{\"Unix\":${path_bytes(lock_path(w.term.mac))}}}",now,5_000_000_000) }
+        }
+        ("claim","voiceClaimed") => tell(mut call,"offer","{\"type\":\"startTransport\"}",now)
+        ("offer","offer") => {
+            engine.voice_offer(mut w.a,(reply.get("sdp") ?? .Null).as_str() ?? "")
+            call.step = "wait"
+            call.due = now+40_000_000_000
+        }
+        ("answer","transportReady") =>
+            tell(mut call,"devices","{\"type\":\"openDevices\",\"selection\":{\"microphone\":${desk.voice_device(w,.Microphone)},\"speaker\":${desk.voice_device(w,.Speaker)},\"channel\":null}}",now)
+        ("devices","devicesOpened") => send_controls(mut w,mut call,now)
+        ("controls","audioControlsApplied") => {
+            if call.muted { call.open = false }
+            engine.voice_live(mut w.a)
+            settle(mut w,mut call,now)
+        }
+        ("audio","audioState") => settle(mut w,mut call,now)
+        ("inputs","deviceList") => {
+            w.a.voice.inputs = device_names(reply)
+            // Settings can wait. The list is still wanted, so it starts again.
+            if controls_wait(w,call) { settle(mut w,mut call,now) } else { ask_devices(mut call,"output",now) }
+        }
+        ("outputs","deviceList") => {
+            w.a.voice.outputs = device_names(reply)
+            w.a.voice.listed = true
+            w.a.voice.want_devices = false
+            w.a.voice.updated = true
+            settle(mut w,mut call,now)
+        }
+        _ => return false
+    }
+    true
+}
+priv fn device_names(reply: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    let list = reply.get("devices") ?? .Null
+    for i in 0..list.len() {
+        let device = list.at(i) ?? .Null
+        names.push((device.get("name") ?? .Null).as_str() ?? "")
+    }
+    names
+}
+
+// When the loop has to look at the helper again. Zero means there is no call.
+priv fn call_due(call: Call,now: u64) -> u64 {
+    if call.step.is_empty() { 0 } else if call.step == "live" { paint.max(call.poll,now) } else { now+16_000_000 }
+}
+
+// The screen shows what is known about the microphone, not only what was asked.
+// That also holds while a call that is over still has the helper.
+priv fn voice(mut w: desk.Workspace,mut sides: desk.Sides,mut helper: Option<std.sys.IoChild>,mut call: Call,now: u64) -> bool
+    needs { std.sys.Process, std.sys.Env, std.os.Libc } {
+    let dirty = drive(mut w,mut sides,mut helper,mut call,now)
+    if w.a.voice.open != call.open { w.a.voice.open = call.open; dirty = true }
+    dirty
+}
+priv fn drive(mut w: desk.Workspace,mut sides: desk.Sides,mut helper: Option<std.sys.IoChild>,mut call: Call,now: u64) -> bool
+    needs { std.sys.Process, std.sys.Env, std.os.Libc } {
+    let dirty = tick_voices(mut w,mut sides,now)
+    let wanted = session.voice_on(w.a)
+    let same = call.owner == w.a.client && call.serial == w.a.voice.serial
+    if !call.step.is_empty() && call.step != "close" && (if call.listing { wanted || !w.a.voice.want_devices } else { !wanted || !same }) {
+        hang_up(mut helper,mut call,now)
+    }
+    time_mute(mut call,w.a.voice.muted && wanted && same,now)
+    if call.step.is_empty() {
+        if !wanted && !w.a.voice.want_devices { return dirty }
+        call = Call { step:"find",owner:w.a.client,serial:w.a.voice.serial,listing:!wanted,due:now+10_000_000_000 }
+        match take_child(move helper) { .Some(c) => std.sys.IoChild.abort(move c), .None => () }
+        helper = start_program("/bin/sh",["-c",FIND_HELPER],"/")
+    }
+    if call.step == "find" { return await_helper(mut w,mut helper,mut call,now) || dirty }
+    if call.step == "wait" && !w.a.voice.answer.is_empty() {
+        let sdp = std.mem.take(mut w.a.voice.answer)
+        tell(mut call,"answer","{\"type\":\"applyAnswer\",\"sdp\":${std.json.encode(sdp)}}",now)
+    }
+    if call.step == "live" && !ask_live(mut w,mut helper,mut call,now) { return dirty }
+    let gone = !talk(mut helper,mut call)
+    if !take_replies(mut w,mut call,mut dirty,now) { gone = true }
+    if !gone && call.shut_by != 0 && call.open && now >= call.shut_by { call.step = "mute"; give_up(mut w,mut helper,mut call,false); return true }
+    if gone || now >= call.due && call.step != "live" { give_up(mut w,mut helper,mut call,!gone); return true }
+    dirty
+}
+// Counts from the moment that a wanted mute is not confirmed yet.
+priv fn time_mute(mut call: Call,muted: bool,now: u64) {
+    if !call.open || !muted { call.shut_by = 0 }
+    else if call.shut_by == 0 { call.shut_by = now+SHUT }
+}
+// A conversation out of sight must not keep listening.
+priv fn tick_voices(mut w: desk.Workspace,mut sides: desk.Sides,now: u64) -> bool {
+    let dirty = desk.tick_voice(mut w,now)
+    if engine.check_voice(mut w.a,now) { dirty = true }
+    for other in mut sides.mains {
+        if session.voice_on(other.a) { engine.stop_voice(mut other.a); dirty = true }
+        if engine.check_voice(mut other.a,now) { dirty = true }
+    }
+    dirty
+}
+// Sends what is due during a call. False when that is nothing. Turning the
+// microphone off never waits for the meter.
+priv fn ask_live(mut w: desk.Workspace,mut helper: Option<std.sys.IoChild>,mut call: Call,now: u64) -> bool needs { std.sys.Process } {
+    if call.listing { w.a.voice.want_devices = false; hang_up(mut helper,mut call,now) }
+    else if controls_wait(w,call) { send_controls(mut w,mut call,now) }
+    else if w.a.voice.want_devices { ask_devices(mut call,"input",now) }
+    else if now >= call.poll { call.poll = now+METER; tell(mut call,"audio","{\"type\":\"inspectAudio\"}",now) }
+    else { return false }
+    true
+}
+// Moves bytes both ways. False when the program is gone.
+priv fn talk(mut helper: Option<std.sys.IoChild>,mut call: Call) -> bool {
+    match take_child(move helper) {
+        .None => { helper = .None; false }
+        .Some(c) => { let fine = talk_to(mut c,mut call); helper = .Some(move c); fine }
+    }
+}
+priv fn talk_to(mut c: std.sys.IoChild,mut call: Call) -> bool {
+    let fine = true
+    if call.sent < call.tx.len() {
+        let bytes = call.tx.view_of()
+        let n: u64 = try { c.write_some(bytes[call.sent..bytes.len])? } catch {
+            e => { if !(e.kind is std.sys.IoKind.WouldBlock) { fine = false }; 0u64 }
+        }
+        call.sent += n
+    }
+    for _ in 0..8 {
+        let n: u64 = try { c.read_stdout_within(mut call.rx,0)? } catch {
+            e => { if e.kind is std.sys.IoKind.TimedOut { return fine }; 0u64 }
+        }
+        if n == 0 { return false }
+    }
+    fine
+}
+// Waits for the shell that looks for the helper, and then starts it.
+priv fn await_helper(mut w: desk.Workspace,mut helper: Option<std.sys.IoChild>,mut call: Call,now: u64) -> bool
+    needs { std.sys.Process, std.os.Libc } {
+    let done = !talk(mut helper,mut call)
+    if !done && now < call.due { return false }
+    let found = (call.rx.to_str_range(0,call.rx.len()) ?? "").split("\n")
+    if !done || found.len() < 2 || !found[0].starts_with("/") || found[1].len() != 40 { give_up(mut w,mut helper,mut call,!done); return true }
+    match take_child(move helper) { .Some(c) => std.sys.IoChild.abort(move c), .None => () }
+    call.rx = std.bytes.Bytes.new()
+    call.root = found[0].clone()
+    helper = start_helper(call.root,w.term.mac,!call.listing)
+    // Everything else on the way to the helper comes with the system.
+    if w.term.mac && !call.listing && helper is .None { call.step = "guard"; give_up(mut w,mut helper,mut call,false); return true }
+    tell(mut call,"hello","{\"type\":\"hello\",\"protocol\":1,\"buildCommit\":${std.json.encode(found[1])}}",now,30_000_000_000)
+    false
+}
+// Handles each whole reply. False when one made no sense.
+priv fn take_replies(mut w: desk.Workspace,mut call: Call,mut dirty: bool,now: u64) -> bool needs { std.sys.Env } {
+    while call.rx.len() >= 4 {
+        let size = 0u64
+        for i in 0..4 { size = size*256+call.rx.byte(i).to_u64() }
+        if size > 131072 { return false }
+        if call.rx.len() < size+4 { break }
+        let line = call.rx.to_str_range(4,size+4) ?? ""
+        call.rx.consume(size+4)
+        if call.step == "audio" {
+            let reply = std.json.Value.parse(line) ?? .Null
+            if meter(mut w,mut call,reply.get("state") ?? .Null,now) { dirty = true }
+        } else { dirty = true }
+        if !on_reply(mut w,mut call,line,now) { return false }
+    }
+    true
+}

@@ -1,0 +1,344 @@
+namespace engine
+
+priv fn child_edit(method: str,turn: str,changes: str) -> str {
+    if method == "item/started" {
+        return "{\"method\":\"$method\",\"params\":{\"threadId\":\"child\",\"turnId\":\"$turn\",\"item\":{\"type\":\"fileChange\",\"id\":\"f\",\"status\":\"inProgress\",\"changes\":$changes}}}"
+    }
+    "{\"method\":\"item/fileChange/patchUpdated\",\"params\":{\"threadId\":\"child\",\"turnId\":\"$turn\",\"itemId\":\"f\",\"changes\":$changes}}"
+}
+priv fn edit_of(lines: str) -> str { "[{\"path\":\"a.ts\",\"diff\":\"$lines\"}]" }
+priv const CHILD_ASKS: str = "{\"id\":3,\"method\":\"item/fileChange/requestApproval\",\"params\":{\"threadId\":\"child\",\"turnId\":\"c1\",\"itemId\":\"f\"}}"
+
+test "a child approval shows the patch Codex would apply now" {
+    for first in [edit_of("-old\\n+first"),"[]"] {
+        let a = family()
+        a.info.selected = "child"
+        receive(mut a,child_edit("item/started","c1",first))
+        receive(mut a,child_edit("","c1",edit_of("-old\\n+second")))
+        // Item IDs can repeat, so an update of an earlier turn is another edit.
+        receive(mut a,child_edit("","c0",edit_of("-old\\n+stale")))
+        receive(mut a,CHILD_ASKS)
+        assert a.requests.len() == 1 && a.outbox.is_empty()
+        let shown = a.requests[0].details
+        assert shown.contains("+second") && !shown.contains("+first") && !shown.contains("+stale")
+        // The agent's own transcript stands beside the card.
+        let row = a.info.transcript[a.info.transcript.len()-1]
+        assert row.text.contains("+second") && !row.text.contains("+first")
+    }
+}
+
+test "a child edit is declined when its current patch is unknown" {
+    // An update without a readable patch, one from another turn, and no patch at all.
+    let unclear = [child_edit("","c1","null"),child_edit("","c1","[{\"path\":7}]"),child_edit("","c1","[]")]
+    for line in unclear {
+        let a = family()
+        receive(mut a,child_edit("item/started","c1",edit_of("+first")))
+        receive(mut a,line)
+        receive(mut a,CHILD_ASKS)
+        assert a.requests.is_empty() && a.outbox.len() == 1 && a.outbox[0].contains("\"decline\"")
+    }
+    let b = family()
+    receive(mut b,child_edit("item/started","c0",edit_of("+earlier turn")))
+    receive(mut b,CHILD_ASKS)
+    assert b.requests.is_empty() && b.outbox[0].contains("\"decline\"")
+}
+
+priv struct Reported { model: str = "m", effort: str = "null", tier: str = "null", cwd: str = "/work/one", profile: str = ":workspace", policy: str = "on-request", mode: str = "default", more: str = "" }
+priv fn reported(mut a: session.App,s: Reported) {
+    let kind = if s.profile == ":read-only" { "readOnly" } else { "workspaceWrite" }
+    receive(mut a,"{\"method\":\"thread/settings/updated\",\"params\":{\"threadId\":\"t\",\"threadSettings\":{\"cwd\":\"${s.cwd}\",\"model\":\"${s.model}\",\"modelProvider\":\"p\",\"effort\":${s.effort},\"serviceTier\":${s.tier},\"approvalPolicy\":\"${s.policy}\",\"approvalsReviewer\":\"user\",\"sandboxPolicy\":{\"type\":\"$kind\"},\"activePermissionProfile\":{\"id\":\"${s.profile}\"},\"collaborationMode\":{\"mode\":\"${s.mode}\",\"settings\":{\"model\":\"${s.model}\"}}${s.more}}}}")
+}
+priv fn settled() -> session.App {
+    let a = live()
+    a.project = "/work/one"
+    a.guard = session.Guard { profile:":workspace",sandbox:"{\"type\":\"workspaceWrite\"}",policy:"\"on-request\"",reviewer:"user",roots:"[\"/shared\",\"/work/one\"]" }
+    a
+}
+// The settings the next message would carry.
+priv fn next_turn(mut a: session.App) -> str {
+    let n = a.outbox.len()
+    begin_turn(mut a,"go",.Code)
+    a.outbox[n].clone()
+}
+priv fn accept(mut a: session.App) { let id = a.start_id.clone(); receive(mut a,"{\"id\":$id,\"result\":{\"turn\":{\"id\":\"u\"}}}") }
+
+test "settings changed by another client are what the next turn uses" {
+    let a = settled()
+    a.effort = "low"
+    a.tier = "priority"
+    reported(mut a,Reported { model:"m2",effort:"\"high\"",cwd:"/work/two",profile:":read-only",policy:"never",mode:"plan" })
+    assert a.model == "m2" && a.effort == "high" && a.tier.is_empty() && a.project == "/work/two" && a.planning && a.book.planning
+    assert a.guard.profile == ":read-only" && a.guard.policy == "\"never\"" && a.guard.roots == "[\"/work/two\",\"/shared\"]"
+    let sent = next_turn(mut a)
+    assert sent.contains("\"model\":\"m2\"") && sent.contains("\"reasoning_effort\":\"high\"")
+    assert !sent.contains("permissions") && !sent.contains("approvalPolicy") && !sent.contains("serviceTier")
+    // Codex can also name the folders, and drop a level it had.
+    let b = settled()
+    b.effort = "low"
+    reported(mut b,Reported { more:",\"environments\":[{\"environmentId\":\"local\",\"cwd\":\"/work/one\",\"runtimeWorkspaceRoots\":[\"/a\",\"/b\"]}]" })
+    assert b.effort.is_empty() && b.guard.roots == "[\"/a\",\"/b\"]" && !b.planning
+    // A notice that names only some settings leaves the others alone.
+    receive(mut b,"{\"method\":\"thread/settings/updated\",\"params\":{\"threadId\":\"t\",\"threadSettings\":{\"serviceTier\":\"priority\"}}}")
+    assert b.tier == "priority" && b.model == "m" && b.project == "/work/one" && b.guard.reviewer == "user"
+}
+
+test "a new thread stops using a preset that was undone elsewhere" {
+    for undone in [false,true] {
+        let a = settled()
+        a.reviewers.selected = "user"
+        reported(mut a,Reported { profile:if undone { ":read-only" } else { ":workspace" } })
+        assert a.reviewers.selected == (if undone { "" } else { "user" })
+    }
+}
+
+test "a choice that has not been sent wins over what Codex reports" {
+    let a = settled()
+    pick_model(mut a,"mine")
+    pick_effort(mut a,"high")
+    pick_permission(mut a,":read-only")
+    pick_policy(mut a,"untrusted")
+    pick_tier(mut a,"priority")
+    a.planning = true
+    reported(mut a,Reported { model:"m2",effort:"\"low\"",policy:"never" })
+    assert a.model == "mine" && a.effort == "high" && a.planning && a.guard.policy == "\"never\""
+    for rejected in [true,false] {
+        let sent = next_turn(mut a)
+        for part in ["\"model\":\"mine\"","\"reasoning_effort\":\"high\"","\"permissions\":\":read-only\"","\"approvalPolicy\":\"untrusted\"","\"serviceTier\":\"priority\""] { assert sent.contains(part) }
+        // An older report can still arrive while the turn is on its way.
+        reported(mut a,Reported { model:"m2",effort:"\"low\"" })
+        assert a.model == "mine" && a.permission == ":read-only"
+        if rejected {
+            let id = a.start_id.clone()
+            receive(mut a,"{\"id\":$id,\"error\":{\"message\":\"rejected\"}}")
+            reported(mut a,Reported { model:"m2" })
+            assert a.model == "mine" && a.effort == "high" && a.permission == ":read-only" && a.policy == "untrusted" && a.picks.tier == "priority"
+        } else { accept(mut a) }
+    }
+    // Codex has them now, so later changes elsewhere count again.
+    reported(mut a,Reported { model:"mine",effort:"\"high\"",tier:"\"priority\"",profile:":read-only",policy:"untrusted" })
+    assert a.guard.profile == ":read-only" && a.picks.tier == "priority"
+    session.finish_turn(mut a)
+    reported(mut a,Reported { model:"m2",profile:":workspace" })
+    let sent = next_turn(mut a)
+    assert sent.contains("\"model\":\"m2\"") && sent.contains("\"reasoning_effort\":null")
+    assert !sent.contains("permissions") && !sent.contains("approvalPolicy") && !sent.contains("serviceTier")
+}
+
+test "a choice made while a turn is on its way waits for the turn after it" {
+    let a = settled()
+    pick_permission(mut a,":read-only")
+    let _ = next_turn(mut a)
+    pick_model(mut a,"later")
+    accept(mut a)
+    reported(mut a,Reported { profile:":read-only" })
+    assert a.model == "later" && a.permission.is_empty()
+}
+
+test "Code or Plan follows another client unless it was changed here" {
+    let a = settled()
+    // The report of our own turn is no news, whatever the composer says now.
+    begin_turn(mut a,"plan it",.Plan)
+    reported(mut a,Reported { mode:"plan" })
+    assert !a.planning
+    accept(mut a)
+    reported(mut a,Reported { mode:"plan" })
+    assert !a.planning
+    session.finish_turn(mut a)
+    let b = settled()
+    reported(mut b,Reported { mode:"plan" })
+    assert b.planning
+    reported(mut b,Reported {})
+    assert !b.planning
+}
+
+test "an open permissions menu is read again when access changes elsewhere" {
+    let a = settled()
+    reviewer_menu(mut a,PERMISSIONS)
+    receive(mut a,"{\"id\":3,\"result\":{\"data\":[]}}")
+    receive(mut a,"{\"id\":4,\"result\":{\"requirements\":null}}")
+    receive(mut a,"{\"id\":5,\"result\":{\"data\":[{\"id\":\":workspace\",\"allowed\":true},{\"id\":\":read-only\",\"allowed\":true}]}}")
+    assert a.picker == PERMISSIONS && a.outbox.len() == 3
+    // The model is no part of it.
+    reported(mut a,Reported { model:"m2" })
+    assert a.outbox.len() == 3
+    reported(mut a,Reported { profile:":read-only" })
+    assert a.outbox.len() == 4 && a.outbox[3].contains("experimentalFeature/list")
+}
+
+// Codex closed the thread, and says what it has when it is opened again.
+priv fn opened_again(mut a: session.App,s: Reported) {
+    receive(mut a,"{\"method\":\"thread/closed\",\"params\":{\"threadId\":\"t\"}}")
+    let id = a.rpc[a.rpc.len()-1].id.clone()
+    receive(mut a,"{\"id\":$id,\"result\":{\"thread\":{\"id\":\"t\",\"turns\":[]},\"cwd\":\"${s.cwd}\",\"model\":\"${s.model}\",\"modelProvider\":\"p\",\"reasoningEffort\":${s.effort},\"serviceTier\":${s.tier},\"approvalPolicy\":\"${s.policy}\",\"approvalsReviewer\":\"user\",\"sandbox\":{\"type\":\"workspaceWrite\"},\"activePermissionProfile\":{\"id\":\"${s.profile}\"}}}")
+}
+priv fn all_picked() -> session.App {
+    let a = settled()
+    pick_model(mut a,"mine")
+    pick_effort(mut a,"high")
+    pick_permission(mut a,session.FULL_ACCESS)
+    pick_policy(mut a,"never")
+    a
+}
+priv fn picked_again(sent: str) -> bool { sent.contains("mine") || sent.contains("high") || sent.contains("danger") || sent.contains("never") }
+
+test "access another client took away does not come back" {
+    for told in [true,false] {
+        let a = all_picked()
+        assert next_turn(mut a).contains(":danger-full-access")
+        accept(mut a)
+        reported(mut a,Reported { model:"mine",effort:"\"high\"",profile:session.FULL_ACCESS,policy:"never" })
+        assert a.picks.permission == session.FULL_ACCESS && a.picks.policy == "never" && a.picks.model == "mine"
+        session.finish_turn(mut a)
+        // The change is announced, or only shows when the thread is read again.
+        let now = Reported { profile:":read-only",policy:"untrusted",model:"m2",effort:"\"low\"" }
+        if told {
+            reported(mut a,now)
+            assert !picked_again(thread_params(a.picks,a.reviewers.selected))
+        }
+        opened_again(mut a,now)
+        assert a.ready && a.model == "m2" && a.effort == "low" && a.permission.is_empty() && a.policy.is_empty()
+        // A new thread, a copy and another provider start from the same choices.
+        assert !picked_again(thread_params(a.picks,a.reviewers.selected))
+        assert !picked_again(next_turn(mut a))
+    }
+}
+
+test "a choice no turn has carried survives reading the thread again" {
+    for tried in [false,true] {
+        let a = all_picked()
+        // A turn that Codex lost with the thread has not delivered it either.
+        if tried { let _ = next_turn(mut a) }
+        opened_again(mut a,Reported { profile:":read-only" })
+        let sent = next_turn(mut a)
+        for part in ["\"mine\"","\"high\"",":danger-full-access","\"approvalPolicy\":\"never\""] { assert sent.contains(part) }
+    }
+    // What was accepted and is still so needs no repeating.
+    let b = all_picked()
+    let _ = next_turn(mut b)
+    accept(mut b)
+    let same = Reported { model:"mine",effort:"\"high\"",profile:session.FULL_ACCESS,policy:"never" }
+    opened_again(mut b,same)
+    assert b.picks.permission == session.FULL_ACCESS && b.model == "mine"
+    reported(mut b,Reported {})
+    assert !picked_again(next_turn(mut b))
+}
+
+test "a preset undone while the thread was closed is not used again" {
+    for undone in [false,true] {
+        let a = settled()
+        a.reviewers.selected = "user"
+        opened_again(mut a,Reported { profile:if undone { ":read-only" } else { ":workspace" } })
+        assert a.reviewers.selected == (if undone { "" } else { "user" })
+    }
+}
+
+test "a shell command that still runs is live after the thread is read again" {
+    for active in [false,true] {
+        let a = live()
+        let turn = if active { "\"status\":\"inProgress\"" } else { "\"status\":\"completed\"" }
+        let state = if active { "active" } else { "idle" }
+        let old = "{\"id\":\"o\",\"status\":\"completed\",\"items\":[{$SHELL_ITEM,\"status\":\"completed\",\"aggregatedOutput\":\"old\"}]}"
+        let now = "{\"id\":\"u\",$turn,\"items\":[{\"type\":\"userMessage\",\"id\":\"m\",\"content\":[{\"type\":\"text\",\"text\":\"Go\"}]},{$SHELL_ITEM,\"status\":\"inProgress\",\"aggregatedOutput\":\"one \"}]}"
+        load_thread(mut a,std.json.Value.parse("{\"cwd\":\"/w\",\"model\":\"m\",\"modelProvider\":\"p\",\"thread\":{\"id\":\"t\",\"status\":{\"type\":\"$state\"},\"turns\":[$old,$now]}}") ?? .Null)
+        let last = a.entries.len()-1
+        assert a.busy == active && a.entries[last].running && a.entries[last].ended == 0 && a.live_shells.len() == 1
+        assert !a.entries[0].running && a.entries[0].text == "old"
+        receive(mut a,output("u","s1","two"))
+        assert a.entries[last].text == "one two" && a.entries[0].text == "old"
+        if active { receive(mut a,ended("u")) }
+        assert a.entries[last].running
+        receive(mut a,item_event("item/completed","u","{$SHELL_ITEM,\"status\":\"completed\",\"aggregatedOutput\":\"one two three\"}"))
+        assert !a.entries[last].running && a.entries[last].text == "one two three" && a.live_shells.is_empty() && a.entries.len() == last+1
+    }
+}
+
+test "a speed changed while the thread was closed is not sent again" {
+    for (now,kept) in [("null",false),("\"flex\"",false),("\"priority\"",true)] {
+        let a = settled()
+        pick_tier(mut a,"priority")
+        assert next_turn(mut a).contains("\"serviceTier\":\"priority\"")
+        accept(mut a)
+        opened_again(mut a,Reported { tier:now.clone() })
+        assert next_turn(mut a).contains("\"serviceTier\":\"priority\"") == kept
+    }
+}
+
+// What Codex answered to the last request, whichever that was.
+priv fn answer_call(mut a: session.App,id: str,body: str) { receive(mut a,"{\"id\":$id,$body}") }
+priv fn newest_call(a: session.App) -> str { a.rpc[a.rpc.len()-1].id.clone() }
+priv fn preset_on(mut a: session.App,reviewer: str) {
+    a.reviewers.auto_issue = ""
+    set_reviewer(mut a,reviewer)
+    let id = newest_call(a)
+    answer_call(mut a,id,"\"result\":{}")
+}
+priv const PROFILES: str = "\"result\":{\"data\":[{\"id\":\":workspace\",\"allowed\":true},{\"id\":\":read-only\",\"allowed\":true},{\"id\":\":danger-full-access\",\"allowed\":true}]}"
+
+test "changing one part of a preset keeps the others for the next thread" {
+    for reviewer in ["user","auto_review"] {
+        let a = settled()
+        preset_on(mut a,reviewer)
+        assert thread_params(a.picks,a.reviewers.selected) == "{\"permissions\":\":workspace\",\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"$reviewer\"}"
+        pick_permission(mut a,":read-only")
+        assert thread_params(a.picks,a.reviewers.selected) == "{\"permissions\":\":read-only\",\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"$reviewer\"}"
+        // Its own turn takes the new part, and the rest is in force already.
+        let sent = next_turn(mut a)
+        assert sent.contains("\"permissions\":\":read-only\"") && !sent.contains("approvalPolicy")
+        let b = settled()
+        preset_on(mut b,reviewer)
+        pick_policy(mut b,"untrusted")
+        assert thread_params(b.picks,b.reviewers.selected) == "{\"permissions\":\":workspace\",\"approvalPolicy\":\"untrusted\",\"approvalsReviewer\":\"$reviewer\"}"
+        // Dropping that change goes back to what the preset set.
+        pick_policy(mut b,"")
+        assert thread_params(b.picks,b.reviewers.selected).contains("\"approvalPolicy\":\"on-request\"")
+    }
+}
+
+test "the newest permission wins in whatever order Codex answers" {
+    for backwards in [false,true] {
+        let a = settled()
+        choose_access(mut a,":workspace")
+        let first = newest_call(a)
+        choose_access(mut a,":read-only")
+        let second = newest_call(a)
+        assert selecting(a)
+        for id in if backwards { [second,first] } else { [first,second] } { answer_call(mut a,id,PROFILES) }
+        assert a.permission == ":read-only" && a.picks.permission == ":read-only" && !selecting(a)
+        assert next_turn(mut a).contains("\"permissions\":\":read-only\"")
+    }
+    // The same goes for a choice from the menu, a preset and full access.
+    let a = settled()
+    choose_access(mut a,session.FULL_ACCESS)
+    let id = newest_call(a)
+    pick_permission(mut a,":read-only")
+    answer_call(mut a,id,PROFILES)
+    assert a.permission == ":read-only" && !a.unlimited
+    choose_access(mut a,session.FULL_ACCESS)
+    id = newest_call(a)
+    preset_on(mut a,"user")
+    answer_call(mut a,id,PROFILES)
+    assert a.permission.is_empty() && a.picks.permission == ":workspace" && !a.unlimited
+    choose_access(mut a,session.FULL_ACCESS)
+    id = newest_call(a)
+    answer_call(mut a,id,PROFILES)
+    assert a.unlimited
+    choose_access(mut a,":read-only")
+    assert !a.unlimited
+}
+
+test "a permission looked up for another folder is not applied" {
+    let a = settled()
+    a.queued.push(session.Queued { text:"next",kind:.Code })
+    choose_access(mut a,":workspace")
+    let id = newest_call(a)
+    reported(mut a,Reported { cwd:"/work/two",profile:":read-only" })
+    answer_call(mut a,id,PROFILES)
+    assert a.permission.is_empty() && a.picks.permission.is_empty() && !settling(a) && a.queue_paused && a.hint.contains("folder")
+    // The menu describes a folder too.
+    reviewer_menu(mut a,PERMISSIONS)
+    let asked = newest_call(a)
+    reported(mut a,Reported { cwd:"/work/three",profile:":read-only" })
+    let n = a.outbox.len()
+    answer_call(mut a,asked,"\"result\":{\"data\":[]}")
+    assert a.outbox.len() == n && a.outbox[n-1].contains("experimentalFeature/list")
+}

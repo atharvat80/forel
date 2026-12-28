@@ -1,0 +1,197 @@
+namespace desk
+
+priv fn composer_kind(w: Workspace) -> session.TurnKind { if w.a.planning { .Plan } else { .Code } }
+priv fn draft_free(w: Workspace) -> bool {
+    w.prompt.is_empty() && w.a.attachments.is_empty() && w.a.mentioned.is_empty()
+}
+
+// A restored literal slash stays escaped. Only recorded command syntax may
+// re-enter command dispatch. Review always goes back through confirmation.
+priv fn restore_draft(mut w: Workspace,pending: session.Queued) {
+    if pending.kind != .Review { mode(mut w,pending.kind == .Plan) }
+    let original = if !pending.editable.is_empty() { pending.editable.clone() }
+        else { editable(pending.text) }
+    w.prompt.set_text(move original)
+    w.removed_skills.clear()
+    w.a.attachments = pending.images.clone()
+    w.a.mentioned = pending.skills.clone()
+    w.inline_menu = .None
+    w.dismissed = true
+}
+
+priv fn queue_menu(mut w: Workspace) {
+    let list: Vec<session.Choice> = []
+    for i in 0..w.a.queued.len() {
+        let item = w.a.queued[i]
+        let kind = if item.kind == .Review { "Review" } else if item.kind == .Plan { "Plan" } else { "Code" }
+        let info = if item.recover_only { "Recovered draft" } else { "$kind" }
+        if !item.images.is_empty() { info.push("  ${item.images.len()} img") }
+        if !item.skills.is_empty() { info.push("  ${item.skills.len()} skill") }
+        list.push(session.Choice { label:session.wording(item.text,item.images).replace("\n"," "),description:move info,value:"$i" })
+    }
+    if !w.a.queued.is_empty() {
+        if w.a.queue_paused && (w.a.queued[0].recover_only || w.a.queued[0].kind != composer_kind(w)) {
+            list.push(session.Choice { label:"Edit first item",description:"",value:"edit" })
+        } else if w.a.queue_paused {
+            list.push(session.Choice { label:"Resume queue",description:"",value:"resume" })
+        } else { list.push(session.Choice { label:"Pause queue",description:"",value:"pause" }) }
+    }
+    if w.removed_message is .Some(item) {
+        list.push(session.Choice { label:"Undo remove",description:item.text.replace("\n"," "),value:"undo" })
+    }
+    open(mut w,QUEUE_MENU,move list)
+}
+
+priv fn can_deliver(w: Workspace,item: session.Queued) -> bool {
+    w.a.ready && !w.a.offline && !w.a.demo && !item.recover_only && item.kind != .Review &&
+        (!w.a.busy || engine.steering_issue(w.a,item.kind).is_empty())
+}
+
+priv fn queue_choice(mut w: Workspace,item: session.Choice) {
+    if item.value == "edit" { queue_action(mut w,0,.QueueEdit); return }
+    if item.value == "pause" { session.pause_queue(mut w.a,"Paused manually"); return }
+    if item.value == "resume" {
+        if w.a.queued.is_empty() { return }
+        if w.a.offline { w.a.hint = session.recovery(); return }
+        if w.a.stopping || !w.a.ready || w.a.demo { w.a.hint = "Wait for a live session"; return }
+        if w.a.queued[0].recover_only || w.a.queued[0].kind != composer_kind(w) { w.a.hint = "Edit the first item to resume"; return }
+        w.a.queue_paused = false
+        w.a.pause_reason = ""
+        return
+    }
+    if item.value == "undo" {
+        if w.removed_message is .Some(pending) {
+            let i = paint.min(w.removed_at,w.a.queued.len())
+            w.a.queued.insert(i,pending.clone()) ?? { return }
+            w.removed_message = .None
+            session.pause_queue(mut w.a,"Removal undone")
+        }
+        return
+    }
+    let i = std.num.parse_u64(item.value) ?? { return }
+    if i >= w.a.queued.len() { return }
+    queue_action(mut w,i,.QueueEdit)
+}
+// The message under the cursor. The rows below the messages are about all of them.
+priv fn queue_at(w: Workspace) -> Option<u64> {
+    if w.menu != QUEUE_MENU || w.selected >= w.order.len() { return .None }
+    let i = std.num.parse_u64(w.items[w.order[w.selected]].value) ?? { return .None }
+    if i < w.a.queued.len() { .Some(i) } else { .None }
+}
+priv fn queue_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    let remove = k.code == 'r' && k.mods == terminal.MOD_CTRL
+    if !remove && (k.code != terminal.KEY_TAB || k.mods != 0) { return false }
+    let i = queue_at(w) ?? { return remove }
+    if k.kind == terminal.KEY_PRESS { queue_item(mut w,i,if remove { .QueueRemove } else { .QueueSend }) }
+    true
+}
+// Removing keeps the list open, which then offers to undo it.
+priv fn queue_item(mut w: Workspace,i: u64,action: paint.Action) {
+    if action == .QueueSend {
+        if i >= w.a.queued.len() || !can_deliver(w,w.a.queued[i]) { return }
+        dismiss(mut w)
+        queue_action(mut w,i,action)
+        return
+    }
+    let at = w.selected
+    queue_action(mut w,i,action)
+    w.a.hint = ""
+    queue_menu(mut w)
+    w.selected = paint.min(at,paint.sub(w.order.len(),1))
+    reveal(mut w)
+}
+priv fn queue_help(w: Workspace,i: u64,narrow: bool) -> str {
+    let send = can_deliver(w,w.a.queued[i])
+    if narrow { "↵ Edit  ${if send { "Tab Send  " } else { "" }}^R Remove" }
+    else { "↵ Edit    ${if send { "Tab Send now    " } else { "" }}Ctrl-R Remove    Esc Close" }
+}
+// The same as the row above the composer offers. Returns the cells they take.
+priv fn queue_buttons(mut s: paint.Scene,w: Workspace,index: u64,x: u64,y: u64,width: u64,bg: paint.Ink) -> u64 {
+    let i = std.num.parse_u64(w.items[w.order[index]].value) ?? { return 0 }
+    if i >= w.a.queued.len() || width < 44 { return 0 }
+    s.button(x+width-8,y," Remove",.QueueRemove,.Error,bg,i)
+    if !can_deliver(w,w.a.queued[i]) { return 8 }
+    s.button(x+width-18,y," Send now ",.QueueSend,.Accent,bg,i)
+    18
+}
+
+priv fn send_queued(mut w: Workspace,i: u64) {
+    if w.a.queued[i].recover_only { w.a.hint = "Edit the recovered draft first"; return }
+    if w.a.queued[i].kind == .Review { w.a.hint = "Edit to confirm this review"; return }
+    if w.a.offline { w.a.hint = session.recovery(); return }
+    if !w.a.ready || w.a.demo { w.a.hint = "Requires a live connection"; return }
+    let unseen = engine.picture_issue(w.a,w.a.queued[i].images)
+    if !unseen.is_empty() { session.pause_queue(mut w.a,"Model reads no images"); w.a.hint = unseen; return }
+    if w.a.busy {
+        let pending = w.a.queued[i].clone()
+        if !engine.steer(mut w.a,pending) { return }
+        let _ = w.a.queued.remove(i) ?? { return }
+        return
+    }
+    // Taking it out now would put it back behind the others.
+    if engine.settling(w.a) { w.a.hint = engine.SETTLING; return }
+    let pending = w.a.queued.remove(i) ?? { return }
+    // A manual send uses the queue item's mode. Do not retarget a
+    // different draft already in the composer.
+    std.mem.swap(mut pending.images,mut w.a.attachments)
+    std.mem.swap(mut pending.skills,mut w.a.mentioned)
+    run(mut w,pending.text,pending.kind,pending.editable)
+    std.mem.swap(mut pending.images,mut w.a.attachments)
+    std.mem.swap(mut pending.skills,mut w.a.mentioned)
+}
+priv fn queue_action(mut w: Workspace,i: u64,action: paint.Action) {
+    if i >= w.a.queued.len() { return }
+    if action == .QueueSend {
+        send_queued(mut w,i)
+    } else if action == .QueueEdit {
+        if !draft_free(w) { w.a.hint = "Finish your draft before editing a queued message"; return }
+        let pending = w.a.queued.remove(i) ?? { return }
+        restore_draft(mut w,pending)
+        if !w.a.queued.is_empty() { session.pause_queue(mut w.a,"Editing a message") }
+    } else if action == .QueueRemove {
+        w.removed_at = i
+        w.removed_message = .Some(w.a.queued.remove(i) ?? { return })
+        w.a.hint = "Removed  /queue to undo"
+    }
+}
+
+priv fn choosing_model(w: Workspace) -> bool { w.menu == engine.MODEL_MENU || w.menu == LEVELS || w.menu == engine.EFFORT_MENU }
+
+// A model or permission is being chosen, or Codex still has to confirm one.
+// The next message was queued to run with that choice, not with the old one.
+priv fn choosing(w: Workspace) -> bool {
+    if choosing_model(w) || w.menu == engine.PERMISSIONS || w.menu == ALL_ACCESS { return true }
+    !w.a.reviewers.menu.is_empty() || engine.settling(w.a)
+}
+// A message has to wait, but behind a paused queue it would wait for good.
+priv fn no_place(w: Workspace) -> bool { !w.a.busy && w.a.queue_paused && !w.a.queued.is_empty() && engine.settling(w.a) }
+// However the question was left, full access was not given.
+priv fn note_refusal(mut w: Workspace) {
+    if !w.access_asked || w.menu == ALL_ACCESS { return }
+    w.access_asked = false
+    engine.access_kept(mut w.a)
+}
+
+// Any other passive reader or picker should never hold a message until the user
+// presses Esc. Preserve the current view when delivery starts in the background.
+// A conversation that is not on screen starts nothing new until it is shown.
+priv fn deliver_queue(mut w: Workspace,shown: bool) {
+    note_refusal(mut w)
+    if w.a.queued.is_empty() {
+        if !w.a.stopping { w.a.queue_paused = false; w.a.pause_reason = "" }
+        return
+    }
+    if !shown || w.a.queue_paused && !w.a.queued[0].resend || !w.a.steering.is_empty() || w.a.busy || !w.a.ready || w.a.offline || w.a.demo || !w.a.requests.is_empty() { return }
+    if choosing(w) { return }
+    if w.a.queued[0].recover_only { session.pause_queue(mut w.a,"Edit recovered draft"); return }
+    if w.a.queued[0].kind != composer_kind(w) { session.pause_queue(mut w.a,"Mode changed"); return }
+    if w.a.focus == .Editing || w.a.focus == .Confirm || !w.feedback.writing.is_empty() ||
+        w.menu == QUEUE_MENU || is_confirm(w.menu) {
+        session.pause_queue(mut w.a,"Editing or confirming")
+        w.a.hint = "Queue paused  /queue to resume"
+        return
+    }
+    let focus = w.a.focus
+    queue_action(mut w,0,.QueueSend)
+    w.a.focus = focus
+}

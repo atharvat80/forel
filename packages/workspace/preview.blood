@@ -1,0 +1,73 @@
+namespace desk
+
+// A small conversation beside the settings, drawn by the real renderer with
+// the settings in use, so a change shows what it does before it is kept.
+priv struct Preview {
+    a: session.App = session.App {}
+    cache: transcript.Cache = transcript.Cache {}
+    book: transcript.Diagrams = transcript.Diagrams {}
+}
+
+priv fn fill_preview(mut p: Preview) {
+    p.a.entries.push(session.Entry { role:.User,time:"9:41",text:"Resume the stream where it stopped" })
+    p.a.entries.push(session.Entry { role:.Tool,id:"look",kind:.CommandExecution,status:.Completed,title:"rg cursor src",text:"src/client.ts:47: let cursor = 0" })
+    p.a.entries.push(session.Entry { role:.Tool,id:"edit",kind:.FileChange,status:.Completed,title:"File changes",
+        text:"diff --git a/src/client.ts b/src/client.ts\n--- a/src/client.ts\n+++ b/src/client.ts\n@@ -42,2 +42,2 @@\n-  const stream = open(url)\n+  const stream = open(url, cursor)\n   for await (const event of stream) {" })
+    p.a.entries.push(session.Entry { role:.Assistant,time:"9:42",text:"The retry now continues after the **last event**, and `client.ts` keeps its API." })
+    p.a.version += 1
+}
+
+priv fn preview_room(w: Workspace,cols: u64,rows: u64) -> bool {
+    (w.menu == SETTINGS_MENU || w.menu == THEME_MENU) && cols >= 112 && rows >= 26
+}
+
+priv fn draw_preview(mut s: paint.Scene,mut w: Workspace,x: u64,y: u64,width: u64,h: u64) {
+    if w.sample.a.entries.is_empty() { fill_preview(mut w.sample) }
+    let top = y
+    if w.menu == SETTINGS_MENU {
+        // Three rows whatever the text, so the sample never moves.
+        if w.selected < w.order.len() {
+            let row = w.prefs.rows[w.order[w.selected]]
+            s.put(x,y,width,row.name,.Bright,.Panel,true)
+            let lines: Vec<paint.Row> = []
+            paint.block(mut lines,about_setting(w,row.key),width,.Muted)
+            paint.list(mut s,lines,0,x,y+1,width,paint.min(2,lines.len()),.Panel)
+        }
+        top += 4
+    }
+    let size = paint.sub(y+h,top)
+    if size < 8 { return }
+    // Nothing in the picture can be clicked.
+    let (hits,spots) = (s.hits.len(),s.spots.len())
+    s.fill(x,top,width,size,.Base)
+    let status = w.prefs.value(.Status)
+    let foot = if status == "Hidden" { 0u64 } else { 1u64 }
+    let metrics = paint.metrics(w.prefs.value(.Density),40)
+    let box_height = 1+2*metrics.pad
+    let pet = if w.pets.pixels && !pet_missing(w,w.prefs.value(.Pet)) { 8u64 } else { 0 }
+    let box_y = top+size-foot-box_height
+    let view = box_y-top-2
+    w.sample.a.activity = w.a.activity
+    let layout = transcript.Layout { collapsed:w.prefs.folded(),times:w.prefs.on(.Timestamps),metrics }
+    transcript.refresh(mut w.sample.cache,w.sample.a,width-4,layout,mut w.sample.book)
+    let n = w.sample.cache.rows.len()
+    paint.list(mut s,w.sample.cache.rows,paint.sub(n,view),x+2,top+1,width-4,paint.min(n,view),.Base)
+    let left = x+2+pet
+    if pet > 0 {
+        let tall = pet_rows(w,pet)
+        let name = w.prefs.value(.Pet)
+        place_pet(mut w,name)
+        draw_pet(mut s,w,x+1,box_y+box_height-tall,tall,.Base)
+    }
+    s.fill(left,box_y,x+width-2-left,box_height,.Panel)
+    s.put(left,box_y+metrics.pad,1,paint.FOCUS,mode_ink(w),.Panel,true)
+    s.put(left+2,box_y+metrics.pad,x+width-4-left,"Ask Codex",.Muted,.Panel)
+    if foot > 0 {
+        let row = top+size-1
+        s.put(x+2,row,4,"Code",if w.prefs.on(.Colors) { .Accent } else { .Text })
+        s.put(x+8,row,12,"gpt-5.4 high",.Text)
+        if status == "Full" { s.put(x+22,row,11,"10% context",.Muted) }
+    }
+    s.hits.truncate(hits)
+    s.spots.truncate(spots)
+}

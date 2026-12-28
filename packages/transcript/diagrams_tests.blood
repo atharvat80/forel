@@ -1,0 +1,47 @@
+namespace transcript
+
+priv fn fenced(source: str) -> str { "```mermaid\n$source\n```" }
+priv fn drawn(mut book: Diagrams,source: str,owner: str) -> paint.Row {
+    let rows: Vec<paint.Row> = []
+    document(mut rows,fenced(source),72,0,mut book,0,owner)
+    rows[0].clone()
+}
+priv fn chart_of(book: Diagrams,view: u64) -> str { std.text.join(book.charts[book.views[view].chart].preview,"\n") }
+
+test "invalid diagrams leave room for later valid ones" {
+    let book = Diagrams {}
+    let first = drawn(mut book,"flowchart LR\nFirst --> Second","message/0")
+    assert first.action == .Diagram
+    book.views[first.index].raw = true
+    for i in 0..300 { assert drawn(mut book,"flowchart LR\nA$i -->","message/${i+1}").action == .None }
+    let late = drawn(mut book,"flowchart LR\nLate --> Chart","message/400")
+    assert late.action == .Diagram && late.index != first.index && chart_of(book,late.index).contains("Late")
+    // What was drawn before keeps its view, its choice and its chart.
+    let again = drawn(mut book,"flowchart LR\nFirst --> Second","message/0")
+    assert again.index == first.index && again.source && book.views.len() == 2 && chart_of(book,first.index).contains("First")
+    book.expanded = first.index+1
+    let shown = ""
+    for r in expanded(mut book,60,40) { shown.push(paint.row_text(r)) }
+    assert shown.contains("First") && !shown.contains("Late")
+    assert book.charts.len() == 2 && book.failed.len() <= 128
+}
+
+test "a diagram that is edited gives back the room of its old versions" {
+    let book = Diagrams {}
+    let kept = drawn(mut book,"flowchart LR\nKept --> Here","message/0")
+    let view = drawn(mut book,"flowchart LR\nDraft --> Zero","plan/a")
+    for i in 0..300 {
+        let r = drawn(mut book,"flowchart LR\nDraft --> N$i","plan/a")
+        assert r.action == .Diagram && r.index == view.index && chart_of(book,view.index).contains("N$i")
+    }
+    assert book.charts.len() <= 128 && book.views.len() == 2 && chart_of(book,kept.index).contains("Kept")
+}
+
+test "charts that are all in use stay, and one more shows its source" {
+    let book = Diagrams {}
+    for i in 0..128 { assert drawn(mut book,"flowchart LR\nA --> N$i","message/$i").action == .Diagram }
+    assert drawn(mut book,"flowchart LR\nA --> More","message/200").action == .None
+    assert drawn(mut book,"flowchart LR\nA --> N5","message/201").action == .Diagram
+    for i in 0..128 { assert chart_of(book,i).contains("N$i") }
+    assert book.charts.len() == 128
+}

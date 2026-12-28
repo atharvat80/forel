@@ -1,0 +1,193 @@
+namespace paint
+
+pub struct Piece { text: str, fg: Ink, bold: bool = false, decoration: Decoration = .Plain, link: str = "",
+    // A background of its own. Base takes the row's.
+    on: Ink = .Base }
+pub struct Row {
+    parts: Vec<Piece> = []
+    // Drawn in the gutter before the indent. Never part of the row's text, so
+    // a selection copies words and not decoration.
+    mark: str = ""
+    mark_ink: Ink = .Muted
+    trailing: str = ""
+    surface: Ink = .Base
+    action: Action = .None
+    index: u64 = 0
+    start: u64 = 0
+    end: u64 = 0
+    anchor: u64 = 0
+    offset: u64 = 0
+    spacer: bool = false
+    // Wraps or continues the row above, so both are one thing to point at.
+    joined: bool = false
+    // A short link. Only its words react, not the whole width.
+    link: bool = false
+    indent: u64 = 0
+    // The part of the indent that belongs to the text itself, such as the
+    // margin of a code block or a list item.
+    inset: u64 = 0
+    // Bars to the left of a quote, drawn before the inset.
+    quote: u64 = 0
+    // Continues the line above after leaving out `lead`, so copying can
+    // put the line back together.
+    wrapped: bool = false
+    lead: str = ""
+    // Says something about the text and is not copied with it.
+    label: bool = false
+    source: bool = false
+    overflow: bool = false
+    tile: Tile = Tile {}
+}
+pub fn Row.add(mut r: Row, text: str, fg: Ink = .Text, bold: bool = false, decoration: Decoration = .Plain, link: str = "", on: Ink = .Base) {
+    if !text.is_empty() { r.parts.push(Piece { text: text.clone(), fg, bold, decoration, link: link.clone(), on }) }
+}
+pub fn line(text: str, fg: Ink = .Text, surface: Ink = .Base) -> Row {
+    let r = Row { surface }
+    r.add(text, fg)
+    r
+}
+pub fn block(mut rows: Vec<Row>, text: str, w: u64, fg: Ink = .Text, bg: Ink = .Base) {
+    let at = 0u64
+    let end = 0u64
+    let scan = Scan {}
+    while at <= text.len() {
+        let next = at > 0
+        let l = wrapped_line(text, w, mut at, mut scan)
+        let r = line(text[l.start..l.end].clone(), fg, bg)
+        if next { r.wrapped = true; r.lead = text[min(end,l.start)..l.start].clone() }
+        end = l.end
+        rows.push(move r)
+    }
+}
+// A line of source with its changed words on a stronger background.
+pub fn Row.add_marked(mut r: Row,text: str,at: u64,fg: Ink,marks: Vec<Span>,on: Ink) {
+    let pos = 0u64
+    for m in marks {
+        let a = min(text.len(),max(pos,sub(m.start,at)))
+        let b = min(text.len(),sub(m.end,at))
+        if b <= a || !text.is_char_boundary(a) || !text.is_char_boundary(b) { continue }
+        r.add(text[pos..a].clone(),fg)
+        r.add(text[a..b].clone(),fg,false,.Plain,"",on)
+        pos = b
+    }
+    r.add(text[pos..].clone(),fg)
+}
+pub fn row_text(r: Row) -> str {
+    let s = ""
+    for part in r.parts { s.push(part.text) }
+    s
+}
+
+// Buttons on the right edge of a transcript row, only while it is pointed at
+// or selected with the keyboard.
+priv fn row_controls(mut s: Scene,r: Row,x: u64,y: u64,w: u64,surface: Ink) {
+    let controls: Vec<(str,Action)> = [(" View diff ",.Changes),(" Comment ",.NoteDiff)]
+    let size = 0u64
+    for (label,_) in controls { size += width(label) }
+    if size+4 > w { return }
+    let at = x+w-size
+    for (label,action) in controls {
+        s.button(at,y,label,action,.Accent,surface,r.index)
+        at += width(label)
+    }
+}
+
+// Rows with the same target can stand far apart. Only the one under the
+// pointer lights up, together with the rows it wraps over.
+priv fn aims(s: Scene,r: Row) -> bool {
+    r.action != .None && s.hover.index == r.index && (s.hover.action == r.action || r.action == .Changes && s.hover.action == .NoteDiff ||
+        r.action == .ShowAgent && s.hover.action is .Team(_))
+}
+pub fn pointed_rows(s: Scene,rows: Vec<Row>,first: u64,y: u64,h: u64) -> (u64,u64) {
+    if s.hover.action == .None || s.hover.y < y || s.hover.y >= y+h { return (0,0) }
+    let at = first+s.hover.y-y
+    if at >= rows.len() || !aims(s,rows[at]) { return (0,0) }
+    let start = at
+    while start > 0 && rows[start].joined { start -= 1 }
+    let end = at+1
+    while end < rows.len() && rows[end].joined { end += 1 }
+    (start,end)
+}
+
+// Chosen with the keys, or pointed at together with the rows it wraps over.
+@derive(Copy)
+pub struct RowState { selected: bool = false, lit: bool = false }
+
+// Everything left of the text.
+priv fn row_margin(mut s: Scene,r: Row,x: u64,y: u64,surface: Ink) {
+    let edge = sub(r.indent,r.inset+2*r.quote)
+    if !r.mark.is_empty() && edge >= GUTTER { s.put(x+edge-GUTTER,y,GUTTER,r.mark,r.mark_ink,surface,true) }
+    for k in 0..r.quote { s.put(x+edge+2*k,y,1,"│",.Soft,surface) }
+}
+// Returns the column after the text.
+priv fn row_words(mut s: Scene,r: Row,x: u64,y: u64,w: u64,surface: Ink) -> u64 {
+    let offset = r.indent
+    for part in r.parts {
+        if offset >= w { break }
+        let n = width(part.text)
+        s.put(x+offset, y, min(n,w-offset), part.text, part.fg, if part.on == .Base || surface == .Select && part.on == .Chip { surface } else { part.on }, part.bold, part.decoration, part.link)
+        if !part.link.is_empty() { s.spots.push(Spot { x:x+offset,y,w:min(n,w-offset),link:part.link.clone() }) }
+        offset += n
+    }
+    offset
+}
+priv fn plan_buttons(mut s: Scene,r: Row,x: u64,y: u64,w: u64,surface: Ink) {
+    let at = x+r.indent
+    let short = w < 52
+    let list: Vec<(str,Action)> = if r.action == .Submitted { [("View plan",.OpenPlan),("Versions",.Versions)] }
+        else { [(if short { "Implement" } else { "Implement plan" },.ApplyEntry),("Edit",.EditEntry),("Comment",.NoteEntry),("Versions",.Versions)] }
+    for i in 0..list.len() {
+        let (label,action) = list[i]
+        if at+width(label) > x+w { break }
+        s.button(at,y,label,action,if i == 0 { .Accent } else { .Muted },surface,r.index)
+        at += width(label)+3
+    }
+}
+// The buttons of a row, or the whole row as one target.
+priv fn row_targets(mut s: Scene,r: Row,x: u64,y: u64,w: u64,surface: Ink,active: bool) {
+    // A message is no target, so a drag across it selects text.
+    if r.action == .Message { return }
+    if r.action == .Changes {
+        s.hit(x,y,w,.Changes,r.index)
+        if active { row_controls(mut s,r,x,y,w,surface) }
+    } else if r.action == .PlanActions || r.action == .Submitted { plan_buttons(mut s,r,x,y,w,surface) }
+    else if r.action == .Diagram && w >= 24 {
+        let toggle = if r.source { " Preview " } else { " Source " }
+        let x2 = x+w-9
+        if !r.overflow { s.button(x2-width(toggle),y,toggle,.SourceView,.Muted,surface,r.index) }
+        s.button(x2,y," Expand ",.Expand,.Muted,surface,r.index)
+    } else if r.action != .None && !r.link { s.hit(x, y, w, r.action, r.index) }
+}
+
+pub fn row(mut s: Scene, r: Row, x: u64, y: u64, w: u64, bg: Ink, state: RowState = RowState {}, inset: u64 = 0) {
+    let own = state.lit || s.hover.y == y && aims(s,r)
+    let quiet = r.link || r.action == .Message || r.action == .PlanActions || r.action == .Submitted || r.action == .Diagram || r.action == .Image
+    let base = if r.surface == .Base { bg } else { r.surface }
+    let surface = if base == .Added || base == .Removed { base } else { surface(own && !quiet,if state.selected { .Select } else { base }) }
+    if surface != bg { s.fill(x,y,w,1,surface) }
+    row_margin(mut s,r,x,y,surface)
+    if r.tile.id != 0 && r.indent+r.tile.cols <= w { s.tile(x+r.indent,y,r.tile,surface) }
+    if r.link && r.indent > 0 {
+        let n = min(w-r.indent+1,width(row_text(r))+2)
+        if own && surface != .Select { s.fill(x+r.indent-1,y,n,1,.Hover); surface = .Hover }
+        s.hit(x+r.indent-1,y,n,r.action,r.index)
+    }
+    let offset = row_words(mut s,r,x,y,w,surface)
+    if !r.trailing.is_empty() && !(own && r.action == .Changes) {
+        let n = width(r.trailing)
+        if w >= offset+n+inset+2 { s.put(x+w-n-inset,y,n,r.trailing,if r.action == .Changes { .Accent } else { .Muted },surface) }
+    }
+    row_targets(mut s,r,x,y,w,surface,own || state.selected)
+}
+pub fn list(mut s: Scene, rows: Vec<Row>, first: u64, x: u64, y: u64, w: u64, h: u64, bg: Ink, owner: str = "", selected: u64 = 0) {
+    let (start,end) = pointed_rows(s,rows,first,y,h)
+    // One column stays free, so times and totals never touch the scrollbar.
+    let inset = if owner.is_empty() { 0u64 } else { 1u64 }
+    for j in 0..min(h,sub(rows.len(),first)) { row(mut s,rows[first+j],x,y+j,w,bg,RowState { selected:selected == first+j+1,lit:first+j >= start && first+j < end },inset) }
+    if !owner.is_empty() { scrollbar(mut s,owner,x+w,y,h,rows.len(),first,bg) }
+}
+
+// Optional blank rows inside a dialog. Leave short viewports usable.
+// Rows between the content and the top and bottom of the window.
+pub fn margin(density: str,height: u64) -> u64 { if density == "Compact" || height < 26 { 0 } else { 1 } }
+pub fn spacing(density: str,height: u64) -> u64 { if density == "Compact" || height < 20 { 0 } else { 1 } }

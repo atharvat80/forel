@@ -1,0 +1,48 @@
+
+  relay                       Fix reconnect handling                                                                               Inspector
+  fix/reconnect               › The activity list sometimes duplicates a command when I wake my Mac. Can you reproduce that…
+                                                                                                                                   Context                 10%
+  Open                  1     ▌                                                                                                    ███████████████████████████
+  ◐ Fix reconnect             ▌ Acceptance                                                                                         12.4k of 128k     Details ›
+    handling                  ▌                                                                                                    Thread total          14.7k
+  + New thread                ▌ ✓ Reproduce the dropped event
+                              ▌ □ Compare output byte for byte                                                                     Agents                    3
+  ⌕ Search sessions           ▌ □ Run the integration suite                                                                        ○ Main
+                              ▌                                                                                                    ● Atlas  Explorer       42s
+  Recent                      ▌ Implement plan   Edit   Comment   Versions                                                         ✗ Vega  Worker          38s
+    Offline replay            ▌                                                                                                    ✓ Nova  Tester       1m 04s
+
+                                ▸ Thought for 8s  Tracing the retry path                                                           Permissions
+                                ▸ Edited src/client.ts  +2  −1                                                                     Codex defaults
+                                ▸ Ran 1 command  1 failed
+                                                                                                                              ▌    Session
+                              ◐ Main  3 agents  1 working, 1 failed, 1 done                                                   ▌    Folder          /work/relay
+                                ├ ● Atlas  Explorer  Inspecting the event cursor                           42s   18.2k   Open ▌    Fast mode               Off
+                                ├ ✓ Nova   Tester    All three regression tests passed.                 1m 04s   22.4k   Open ▌    Goal             Check goal
+                                └ ✗ Vega   Worker    The websocket suite needs a free port.                38s     31k   Open ▌    Thread            Actions ›
+                                                                                                                              ▌
+                                The retry path reopened the stream at event 40 after the view had already rendered 41. I moved▌    Steps  ━━━━━━━━━━━━━━━  2/4
+                                the cursor outside the retry loop and added a guard before publish.                           ▌    ✓ Trace reconnects
+                                                                                                                              ▌    ✓ Add regression coverage
+                                  ts                                                                                          ▌    ◐ Preserve the event cursor
+                                  if (event.id <= cursor) continue                                                            ▌    ○ Replay interrupted runs
+                                  cursor = event.id                                                                           ▌
+                                  publish(event)                                                                              ▌    Changed files             2
+                                                                                                                              ▌    src/client.ts         +4 −2
+                                Scenario          Before         After                                                        ▌    test/reconnect.ts        +2
+                                ──────────────────────────────────────                                                        ▌
+                                Wake from sleep   2 duplicates   Clean                                                        ▌
+                                New session       Clean          Clean                                                        ▌
+                                                                                                                              ▌
+                                The three reconnect tests pass. I still need to run the full integration suite.               ▌
+                                                                                                                              ▌
+                              ▪ Changed 2 files  +6  −2                                                             View diff ▌
+                                  src/client.ts      ■■■■■  +4  −2                                                            ▌
+                                  test/reconnect.ts  ■■■■■  +2                                                                ▌
+
+
+                              › Ask Codex or type / for commands
+
+
+  Settings   Shortcuts        Code   ▷ Replay   OpenAI gpt-5.4 high                           Shift-Tab mode   Ctrl-P commands
+

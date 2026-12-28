@@ -1,0 +1,425 @@
+namespace desk
+
+const RUN: str = "{\"id\":1,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"command\":\"rm -rf build\",\"availableDecisions\":[\"accept\",\"acceptForSession\",{\"acceptWithExecpolicyAmendment\":{\"execpolicy_amendment\":[\"rm\"]}},\"decline\"]}}"
+
+// A live conversation with a real clock, driven the way the runtime does it.
+struct Bench { w: Workspace, d: Sides, now: u64, cols: u64, rows: u64 }
+priv fn bench(cols: u64 = 104,rows: u64 = 30) -> Bench {
+    let w = live_composer()
+    w.a.busy = true
+    w.a.turn_id = "u"
+    w.a.entries.push(session.Entry { role:.User,text:"Set it up",turn:"u" })
+    let b = Bench { w,d:Sides { parent:"t" },now:10*SECOND,cols,rows }
+    let _ = b.draw()
+    b
+}
+pub fn Bench.draw(mut b: Bench) -> paint.Scene {
+    sync(mut b.w)
+    windows(mut b.w,mut b.d,b.cols,b.rows,b.now)
+}
+pub fn Bench.wait(mut b: Bench,ms: u64) { b.now += ms*1_000_000 }
+pub fn Bench.tap(mut b: Bench,code: u32,mods: u8 = 0) {
+    let s = b.draw()
+    let ev = terminal.Event.Key { code,mods,kind:terminal.KEY_PRESS,key:code,us_key:.None }
+    dispatch(mut b.w,mut b.d,s,ev,std.bytes.Bytes.new(),b.now)
+    let _ = b.draw()
+}
+pub fn Bench.write(mut b: Bench,text: str,gap: u64 = 90) {
+    for i in 0..text.len() { b.wait(gap); b.tap(text.byte(i).to_u32()) }
+}
+pub fn Bench.click(mut b: Bench,action: paint.Action) {
+    let s = b.draw()
+    let hit = hit_of(s,action)
+    assert hit.w > 0
+    let x = (hit.x+b.d.panes.dock_left).to_u32()
+    let ev = terminal.Event.Mouse { kind:terminal.MOUSE_PRESS,button:0,col:x,row:hit.y.to_u32(),mods:0 }
+    dispatch(mut b.w,mut b.d,s,ev,std.bytes.Bytes.new(),b.now)
+    let _ = b.draw()
+}
+priv fn run_request(id: u64,command: str = "rm -rf build") -> str { RUN.replace("\"id\":1,","\"id\":$id,").replace("rm -rf build",command) }
+pub fn Bench.ask(mut b: Bench,line: str) { engine.receive(mut b.w.a,line); let _ = b.draw() }
+
+test "typing through an approval reaches the draft and answers nothing" {
+    for text in ["hy did you say yes to any of that","in a parser","no apples, prune","yes please"] {
+        let b = bench()
+        b.write("w")
+        b.ask(RUN)
+        b.write(text)
+        assert b.w.a.outbox.is_empty() && b.w.a.requests.len() == 1 && b.w.prompt.text() == "w$text"
+        // Enter and Esc were meant for the draft as well.
+        b.tap(terminal.KEY_ENTER)
+        b.tap(terminal.KEY_ESCAPE)
+        assert b.w.a.outbox.is_empty() && b.w.a.requests.len() == 1 && b.w.prompt.text() == "w$text"
+        assert has(b.draw(),"Ready when you stop typing")
+        assert requests_deadline(b.w,b.d) == b.now+SECOND
+        b.wait(1000)
+        assert !has(b.draw(),"stop typing") && requests_deadline(b.w,b.d) == 0
+        b.tap('y')
+        assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("accept") && b.w.prompt.text() == "w$text"
+    }
+}
+
+test "typing in the palette, a plan or a comment does not answer an approval" {
+    let b = bench()
+    b.tap('p',terminal.MOD_CTRL)
+    b.ask(RUN)
+    b.write("copy")
+    assert b.w.a.outbox.is_empty() && b.w.menu == COMMANDS_MENU && b.w.query.text() == "copy"
+    for writing in [false,true] {
+        for cols in [104u64,180] {
+            let p = bench(cols)
+            p.w.a.entries.push(session.Entry { role:.Plan,status:.Completed,key:"plan/u",text:"# Plan\n\nDo it",turn:"u" })
+            open_plan(mut p.w,1)
+            let _ = p.draw()
+            if writing { start_comment(mut p.w) } else { edit(mut p.w) }
+            p.ask(RUN)
+            p.write("y not a queue?")
+            assert p.w.a.outbox.is_empty() && p.w.a.requests.len() == 1
+            assert (if writing { p.w.note.text() } else { p.w.draft.text() }).contains("y not a queue?")
+        }
+    }
+}
+
+test "a held or doubled answer stops at the next request" {
+    let b = bench()
+    for id in 1..6 { engine.receive(mut b.w.a,run_request(id)) }
+    let _ = b.draw()
+    b.wait(1100)
+    for _ in 0..60 { b.wait(33); b.tap('y') }
+    assert b.w.a.outbox.len() == 1 && b.w.a.requests.len() == 4 && b.w.prompt.is_empty()
+    b.wait(1100)
+    b.tap('y')
+    b.wait(150)
+    b.tap('y')
+    assert b.w.a.outbox.len() == 2 && b.w.prompt.is_empty()
+    // The request in front can also be settled somewhere else.
+    b.wait(1100)
+    engine.receive(mut b.w.a,"{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"t\",\"requestId\":3}}")
+    b.tap('y')
+    assert b.w.a.outbox.len() == 2 && b.w.a.requests.len() == 2
+}
+
+test "an answer pressed too early leaves nothing in the draft" {
+    let b = bench()
+    b.ask(RUN)
+    b.wait(300)
+    b.tap('y')
+    b.wait(1100)
+    b.tap('y')
+    assert b.w.a.outbox.len() == 1 && b.w.prompt.is_empty()
+}
+
+test "a click on a new card waits like a key" {
+    let b = bench()
+    b.ask(RUN)
+    b.wait(200)
+    b.click(.Allow)
+    assert b.w.a.outbox.is_empty()
+    b.wait(1000)
+    b.click(.Allow)
+    assert b.w.a.outbox.len() == 1
+}
+
+test "a wider permission takes a second separate press" {
+    for name in ["acceptForSession","acceptWithExecpolicyAmendment"] {
+        let code: u32 = if name == "acceptForSession" { 'a' } else { 'p' }
+        let b = bench()
+        b.ask(RUN)
+        b.wait(1100)
+        for _ in 0..20 { b.tap(code); b.wait(33) }
+        assert b.w.a.outbox.is_empty() && has(b.draw(),"again to confirm")
+        b.tap(terminal.KEY_ESCAPE)
+        assert b.w.a.requests.len() == 1 && !has(b.draw(),"again to confirm")
+        b.tap(code)
+        b.wait(400)
+        b.tap(code)
+        assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains(name)
+    }
+}
+
+test "every line of a long approval is shown before Allow unlocks" {
+    let command = ""
+    for i in 0..40 { command.push("echo line-${100+i}\\n") }
+    for (cols,rows) in [(36u64,13u64),(80,18),(80,24),(108,26),(140,32),(160,48)] {
+        for code in [terminal.KEY_PAGE_DOWN,terminal.KEY_DOWN] {
+            let b = bench(cols,rows)
+            b.ask(run_request(1,command))
+            b.wait(1100)
+            let seen: Vec<bool> = Vec.filled<bool>(40,false)
+            for _ in 0..80 {
+                let s = b.draw()
+                for i in 0..40 { if reads(s,"line-${100+i}") { seen[i] = true } }
+                if hit_of(s,.Allow).w > 0 { break }
+                b.tap('y')
+                assert b.w.a.outbox.is_empty()
+                b.tap(code)
+            }
+            for i in 0..40 { assert seen[i] }
+            // More and back must not ask for the same reading again.
+            b.tap('m')
+            b.tap('m')
+            b.tap('y')
+            assert b.w.a.outbox.len() == 1
+        }
+    }
+}
+
+const FORM: str = "{\"id\":9,\"method\":\"mcpServer/elicitation/request\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"serverName\":\"db\",\"mode\":\"form\",\"message\":\"Set up\",\"requestedSchema\":{\"type\":\"object\",\"required\":[\"ok\"],\"properties\":SCHEMA}}}"
+priv fn form(schema: str) -> Bench {
+    let b = bench()
+    b.ask(FORM.replace("SCHEMA",schema))
+    b.wait(1100)
+    b
+}
+priv fn answer(schema: str,text: str) -> str {
+    let b = form(schema)
+    b.w.answer.set_text(text.clone())
+    b.w.a.answer = text.clone()
+    b.tap(terminal.KEY_ENTER)
+    if b.w.a.outbox.is_empty() { "" } else { b.w.a.outbox[0].clone() }
+}
+test "form fields send what was meant or say why they cannot" {
+    let flag = "{\"ok\":{\"type\":\"boolean\"}}"
+    for text in ["y","Yes","true","1"] { assert answer(flag,text).contains("\"ok\":true") }
+    for text in ["n","No","false","2"] { assert answer(flag,text).contains("\"ok\":false") }
+    assert answer(flag,"yes please").is_empty()
+    let number = "{\"ok\":{\"type\":\"integer\"}}"
+    assert answer(number,"abc").is_empty() && answer(number,"1.5").is_empty() && answer(number,"42").contains("\"ok\":42")
+    let real = "{\"ok\":{\"type\":\"number\"}}"
+    assert answer(real,"inf").is_empty() && answer(real,"-1.5e3").contains("\"ok\":-1.5e3")
+    let list = "{\"ok\":{\"type\":\"string\",\"oneOf\":[{\"const\":\"1\",\"title\":\"One\"},{\"const\":\"b\",\"title\":\"Bee\"}]}}"
+    assert answer(list,"c").is_empty() && answer(list,"b").contains("\"ok\":\"b\"") && answer(list,"1").contains("\"ok\":\"1\"")
+    let b = form(flag)
+    b.write("maybe")
+    assert has(b.draw(),"Choose Yes or No") && !has(b.draw(),"Something else")
+}
+test "an optional form field can be left empty" {
+    let b = form("{\"ok\":{\"type\":\"boolean\"},\"note\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}}")
+    b.tap('1')
+    b.tap(terminal.KEY_ENTER)
+    assert has(b.draw(),"Leave blank")
+    b.tap(terminal.KEY_ENTER)
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("\"content\":{\"ok\":true}")
+}
+
+const ASK: str = "{\"id\":5,\"method\":\"item/tool/requestUserInput\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"i\",\"questions\":[{\"id\":\"q\",\"header\":\"Time\",\"question\":\"How long?\",\"options\":OPTIONS}]}}"
+priv fn asks(options: str = "null") -> str { ASK.replace("OPTIONS",options) }
+const THREE: str = "[{\"label\":\"A day\",\"description\":\"\"},{\"label\":\"A week\",\"description\":\"\"},{\"label\":\"A month\",\"description\":\"\"}]"
+
+test "a question does not take the message being typed" {
+    let b = bench()
+    b.write("please run")
+    b.ask(asks())
+    b.write(" the tests again")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox.is_empty() && b.w.answer.is_empty() && b.w.prompt.text() == "please run the tests again"
+    b.wait(1100)
+    b.write("two days")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("two days") && b.w.prompt.text() == "please run the tests again"
+}
+test "an answer keeps the number it starts with" {
+    for text in ["2 weeks","10 days","24","2, or 3"] {
+        let b = bench()
+        b.ask(asks(THREE))
+        b.wait(1100)
+        b.write(text)
+        assert b.w.answer.text() == text
+    }
+    let b = bench()
+    b.ask(asks(THREE))
+    b.wait(1100)
+    b.write("2")
+    assert b.w.answer.text() == "A week"
+    b.write("3")
+    assert b.w.answer.text() == "A month"
+}
+test "an expired answer can be copied and is not discarded by Ctrl-C" {
+    let b = bench()
+    b.ask(asks())
+    b.wait(1100)
+    b.write("my long answer")
+    engine.receive(mut b.w.a,"{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"t\",\"requestId\":5}}")
+    assert has(b.draw(),"Copy answer")
+    b.tap('y',terminal.MOD_CTRL)
+    assert b.w.copying() == "my long answer"
+    b.w.ask(.Copy(""))
+    b.tap('c',terminal.MOD_CTRL)
+    assert b.w.copying() == "my long answer" && b.w.a.requests.len() == 1 && b.w.a.outbox.is_empty()
+}
+
+test "the agent tree keeps a message while the conversation needs an answer" {
+    for rows in [30u64,16] {
+        for line in [asks(),RUN] {
+            let b = bench(104,rows)
+            b.w.a.info.agents = [session.Agent { id:"t",name:"Main",state:.Other("active") },session.Agent { id:"a",parent:"t",name:"Scout",state:.Other("active") }]
+            b.tap('x',terminal.MOD_CTRL)
+            b.tap('g')
+            assert b.w.team.open
+            b.tap('m')
+            b.write("check the lex")
+            b.ask(line)
+            b.write("er")
+            assert b.w.team.open && b.w.team.message.text() == "check the lexer" && b.w.answer.is_empty() && b.w.a.requests.len() == 1
+            // After a pause the request has the keyboard, and the message waits.
+            b.wait(1100)
+            let _ = b.draw()
+            b.tap('n')
+            assert b.w.team.message.text() == "check the lexer"
+        }
+    }
+}
+
+test "only the card with the keyboard shows its keys" {
+    let b = bench(160)
+    let chat = live_composer()
+    chat.a.side.serial = 1
+    chat.a.side.parent = "t"
+    chat.a.thread_id = "s"
+    chat.a.busy = true
+    chat.a.turn_id = "u"
+    b.d.chats.push(move chat)
+    b.d.visible = true
+    engine.receive(mut b.w.a,RUN)
+    engine.receive(mut b.d.chats[0].a,RUN.replace("\"t\"","\"s\""))
+    sync(mut b.d.chats[0])
+    let _ = b.draw()
+    b.wait(1100)
+    let s = b.draw()
+    assert count_of(s,"Allow once") == 1 && has(s,"Ctrl-/") && has(s,"to answer")
+    assert peer_label("Main needs input",9) == "? Main" && peer_label("Side 2 needs input",30) == "Side 2 needs input"
+    b.d.focused = true
+    assert count_of(b.draw(),"Allow once") == 1
+    b.d.focused = false
+    b.d.panes.focus = "left"
+    let pane = b.draw()
+    assert count_of(pane,"Allow once") == 0 && count_of(pane,"to answer") == 2
+}
+test "a document beside the chat keeps its keys while a request waits" {
+    let b = bench(180)
+    b.w.a.entries.push(session.Entry { role:.Plan,status:.Completed,key:"plan/u",text:"# Plan\n\nDo it",turn:"u" })
+    open_plan(mut b.w,1)
+    b.ask(RUN)
+    b.wait(1100)
+    assert has(b.draw(),"to answer") && count_of(b.draw(),"Allow once") == 0
+    b.tap('y')
+    b.tap('n')
+    assert b.w.a.outbox.is_empty() && b.w.a.requests.len() == 1
+    b.tap(terminal.KEY_TAB)
+    b.wait(1100)
+    assert has(b.draw(),"Allow once")
+    b.tap('y')
+    assert b.w.a.outbox.len() == 1
+}
+test "opening the next question says what is in the way" {
+    let b = bench()
+    b.w.a.inbox.push(session.Pending { id:"async/1",title:"",details:"",questions:[session.Question { id:"q",question:"Q?",isSecret:.None,options:.None }],message_turn:"u",deferred:true })
+    b.ask(RUN)
+    b.wait(1100)
+    b.tap('x',terminal.MOD_CTRL)
+    b.tap('q')
+    assert has(b.draw(),"Answer the approval first")
+}
+
+test "This task only opens on who reviews now" {
+    let w = connected_dialog()
+    w.a.busy = true
+    w.a.turn_id = "u"
+    engine.receive(mut w.a,"{\"id\":9,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"command\":\"echo one\"}}")
+    sync(mut w)
+    for now in ["","user","auto_review"] {
+        w.a.reviewers.turn_reviewer = now.clone()
+        press(mut w,'v')
+        let ask = rpc_id(w.a.outbox[w.a.outbox.len()-1])
+        engine.receive(mut w.a,"{\"id\":$ask,\"result\":{\"data\":[{\"name\":\"guardian_approval\",\"enabled\":true}]}}")
+        let rules = rpc_id(w.a.outbox[w.a.outbox.len()-1])
+        engine.receive(mut w.a,"{\"id\":$rules,\"result\":{\"requirements\":null}}")
+        sync(mut w)
+        assert w.menu == engine.TASK_APPROVALS
+        assert w.items[w.order[w.selected]].value == (if now == "auto_review" { "reviewer/auto_review" } else { "reviewer/user" })
+        dismiss(mut w)
+    }
+}
+
+test "a reviewer chosen for an agent reaches it when the main turn ends first" {
+    let a = session.App { thread_id:"t",turn_id:"u",ready:true,busy:true }
+    a.info.agents = [session.Agent { id:"kid",parent:"t",turn:"k1",live:true }]
+    a.requests.push(session.Pending { id:"42",title:"Run command?",details:"echo hello",thread:"kid" })
+    a.reviewers.request = "42"
+    engine.set_reviewer(mut a,"auto_review",true)
+    let id = rpc_id(a.outbox[0])
+    session.finish_turn(mut a)
+    assert !a.reviewers.updating
+    engine.begin_turn(mut a,"another task",.Code)
+    engine.receive(mut a,"{\"id\":$id,\"result\":{\"status\":\"targetUnavailable\"}}")
+    assert a.reviewers.turn_reviewer.is_empty()
+    let told = a.outbox[a.outbox.len()-1]
+    assert told.contains("turn/settings/update") && told.contains("\"threadId\":\"kid\"") && told.contains("auto_review")
+}
+
+test "a request teaches the app which turn its agent is in" {
+    let a = session.App { thread_id:"t",ready:true }
+    // Codex announced the turn before this agent was known to be ours.
+    a.info.agents = [session.Agent { id:"kid",parent:"t" }]
+    engine.receive(mut a,"{\"id\":0,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"kid\",\"turnId\":\"k1\",\"command\":\"echo child\"}}")
+    assert a.requests.len() == 1
+    a.reviewers.request = "0"
+    engine.set_reviewer(mut a,"auto_review",true)
+    assert a.outbox.len() == 1 && a.outbox[0].contains("\"threadId\":\"kid\",\"turnId\":\"k1\"")
+}
+
+test "a long request beside an agent's transcript names the key that reads it" {
+    let b = bench(104,26)
+    b.w.a.info.agents = [session.Agent { id:"a",parent:"t",name:"Scout",turn:"k1",live:true,state:.Other("active") },session.Agent { id:"b",parent:"t",name:"Rook",state:.Other("active") }]
+    b.tap('x',terminal.MOD_CTRL)
+    b.tap('g')
+    b.tap(terminal.KEY_ENTER)
+    let command = ""
+    for i in 0..60 { command.push("echo line-${100+i}\\n") }
+    b.ask(run_request(1,command).replace("\"threadId\":\"t\",\"turnId\":\"u\"","\"threadId\":\"a\",\"turnId\":\"k1\""))
+    b.wait(1100)
+    let s = b.draw()
+    assert b.d.panes.reader && reads(s,"PgDn Read more") && !reads(s,"↓ Read more")
+    let from = b.w.a.request_scroll
+    b.tap(terminal.KEY_PAGE_DOWN)
+    assert b.w.a.request_scroll > from && b.w.a.info.selected != "b" && reads(b.draw(),"PgDn Read more")
+}
+
+const RULES: str = "{\"id\":1,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"command\":\"git push\",\"availableDecisions\":[\"accept\",{\"acceptWithExecpolicyAmendment\":{\"execpolicy_amendment\":[\"git\"]}},{\"acceptWithExecpolicyAmendment\":{\"execpolicy_amendment\":[\"git\",\"push\"]}},\"decline\",\"cancel\"]}}"
+test "each offered decision has a key and a button" {
+    let cases: Vec<(u32,paint.Action,str)> = [('2',.Choice("prefix/2"),"[\"git\",\"push\"]"),('p',.Choice("prefix"),"[\"git\"]"),('c',.Cancel,"\"cancel\""),('n',.Decline,"\"decline\"")]
+    for (key,action,result) in cases {
+        for click in [false,true] {
+            let b = bench()
+            b.ask(RULES)
+            b.wait(1100)
+            assert has(b.draw(),"Always allow rule 2") && has(b.draw(),"Decline and stop")
+            if click { b.click(action) } else { b.tap(key) }
+            if key == '2' || key == 'p' {
+                // What lasts takes a second action, and only of the same choice.
+                assert b.w.a.outbox.is_empty() && has(b.draw(),"again to confirm")
+                b.wait(1000)
+                b.tap(if key == 'p' { '2' } else { 'p' })
+                assert b.w.a.outbox.is_empty()
+                b.wait(1000)
+                b.tap(key)
+                assert b.w.a.outbox.is_empty()
+                b.wait(1000)
+                if click { b.click(action) } else { b.tap(key) }
+            }
+            assert b.w.a.requests.is_empty() && b.w.a.outbox[b.w.a.outbox.len()-1].contains(result)
+        }
+    }
+}
+test "a page an MCP server asks for opens from its card" {
+    let b = bench()
+    b.ask("{\"id\":9,\"method\":\"mcpServer/elicitation/request\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"serverName\":\"db\",\"mode\":\"url\",\"message\":\"Sign in\",\"url\":\"https://id.example/x\"}}")
+    b.wait(1100)
+    assert has(b.draw(),"https://id.example/x") && has(b.draw(),"Open the page") && !has(b.draw(),"Finished there")
+    b.tap('o')
+    assert b.w.a.browse == "https://id.example/x" && b.w.a.requests.len() == 1 && has(b.draw(),"Finished there")
+    b.wait(1000)
+    b.tap('y')
+    assert b.w.a.requests.is_empty() && b.w.a.outbox[0].contains("\"action\":\"accept\"")
+}

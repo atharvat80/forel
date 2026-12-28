@@ -1,0 +1,33 @@
+namespace desk
+
+
+priv fn list_hooks(mut w: Workspace) { remote(mut w,"hooks/list","{\"threadId\":${std.json.encode(w.a.thread_id)}}",HOOKS) }
+
+priv fn ask_hook(mut w: Workspace,value: str) {
+    let list: Vec<session.Choice> = []
+    w.hooks.clear()
+    if value == "all" {
+        let text = "Trust these hooks? Codex runs them on its own, and they can work outside the sandbox.\n"
+        for hook in w.a.hooks { if session.needs_review(hook) { w.hooks.push(hook.clone()); text.push("\n${hook.event}   ${hook.runs}\n${hook.source}\n") } }
+        list.push(session.Choice { label:"Cancel",description:text.trim() })
+        list.push(session.Choice { label:"Trust all ${w.hooks.len()}",description:"",value:"trust" })
+    } else {
+        let i = std.num.parse_u64(value) ?? { return }
+        if i >= w.a.hooks.len() { return }
+        let hook = w.a.hooks[i].clone()
+        let text = "${hook.event}${if hook.matcher.is_empty() { "" } else { " for ${hook.matcher}" }}   ${session.hook_state(hook)}\n\n${hook.runs}\n\nFrom ${hook.source}"
+        if session.needs_review(hook) { text.push("\n\nCodex runs hooks on its own, and they can work outside the sandbox.") }
+        if hook.trust == "managed" { text.push("\n\nYour organization manages it, so it is always on.") }
+        list.push(session.Choice { label:if hook.trust == "managed" { "Close" } else { "Cancel" },description:text })
+        if session.needs_review(hook) { list.push(session.Choice { label:"Trust this hook",description:"",value:"trust" }) }
+        else if hook.trust != "managed" { list.push(session.Choice { label:if hook.enabled { "Turn off" } else { "Turn on" },description:"",value:"switch" }) }
+        w.hooks.push(move hook)
+    }
+    open(mut w,HOOK,move list)
+}
+priv fn choose_hook(mut w: Workspace,value: str) {
+    let hooks = std.mem.take(mut w.hooks)
+    if value == "trust" { engine.trust_hooks(mut w.a,hooks) }
+    else if value == "switch" && !hooks.is_empty() { engine.switch_hook(mut w.a,hooks[0]) }
+    else { list_hooks(mut w) }
+}

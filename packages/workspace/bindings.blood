@@ -1,0 +1,110 @@
+namespace desk
+
+priv struct Binding { code: u32,key: str,name: str,side: bool = false }
+
+priv fn bindings() -> Vec<Binding> {
+    [
+        Binding { code:'p',key:"p",name:"Plan" },
+        Binding { code:terminal.KEY_ENTER,key:"↵",name:"Implement plan" },
+        Binding { code:'d',key:"d",name:"Diff" },
+        Binding { code:'b',key:"b",name:"Sessions" },
+        Binding { code:'i',key:"i",name:"Inspector" },
+        Binding { code:'v',key:"v",name:"Voice" },
+        Binding { code:'q',key:"q",name:"Questions" },
+        Binding { code:'g',key:"g",name:"Agents" },
+        Binding { code:'u',key:"u",name:"Usage" },
+        Binding { code:'z',key:"z",name:"Expand" },
+        Binding { code:terminal.KEY_TAB,key:"Tab",name:"Cycle panes" },
+        Binding { code:'[',key:"[",name:"Toggle Sessions" },
+        Binding { code:']',key:"]",name:"Toggle Inspector" },
+        Binding { code:'l',key:"l",name:"Links" },
+        Binding { code:'m',key:"m",name:"Diagrams" },
+        Binding { code:'r',key:"r",name:"Message source" },
+        Binding { code:'+',key:"+",name:"Attachments" },
+        Binding { code:'a',key:"a",name:"Toggle all tools" },
+        Binding { code:'f',key:"f",name:"Fold selected tool" },
+        Binding { code:terminal.KEY_UP,key:"↑",name:"Previous tool" },
+        Binding { code:terminal.KEY_DOWN,key:"↓",name:"Next tool" },
+        Binding { code:'s',key:"s",name:"Side chats",side:true },
+        Binding { code:'h',key:"h",name:"Hide side",side:true },
+        Binding { code:'w',key:"w",name:"Close side",side:true },
+        Binding { code:terminal.KEY_LEFT,key:"←",name:"Widen side",side:true },
+        Binding { code:terminal.KEY_RIGHT,key:"→",name:"Narrow side",side:true },
+        Binding { code:'/',key:"/",name:"Find" },
+        Binding { code:'e',key:"e",name:"Edit earlier message" },
+        Binding { code:'?',key:"?",name:"All shortcuts" }
+    ]
+}
+
+priv fn prefix_hint(w: Workspace,width: u64) -> str {
+    let hint = "Ctrl-X  ? All  Esc Cancel"
+    let side = !w.peer.is_empty()
+    let keys = bindings()
+    let send = if find_action("composer.submit") is .Some(action) { listed_keys(w,action) } else { let none: Vec<str> = []; none }
+    // Put remapped Send and the pane focus keys before document actions.
+    // The full help still lists toggle keys separately.
+    for rank in 0u64..4 {
+        for b in keys {
+            let submit = !send.is_empty() && send.contains("ctrl-x ${key_name(b.code,0)}")
+            if !submit && b.side != side { continue }
+            let priority = if submit { 0u64 } else if b.code == 'i' || b.code == 'b' && !w.sessions_visible { 1 }
+                else if b.code == 'p' || b.code == 'd' { 2 } else { 3 }
+            if priority != rank { continue }
+            if !submit && (b.code == 'p' && session.latest(w.a,.Plan) == w.a.entries.len() ||
+                b.code == 'd' && session.latest(w.a,.Changes) == w.a.entries.len() ||
+                b.code == terminal.KEY_ENTER && session.ready_plan(w.a) is .None) { continue }
+            let next = "   ${b.key} ${if submit { "Send" } else { b.name.clone() }}"
+            if paint.width(hint)+paint.width(next)+6 <= width { hint.push(next) }
+        }
+    }
+    hint
+}
+
+priv fn tool_key(mut w: Workspace,c: u32) -> bool {
+    if c == 'f' { fold_visible(mut w) }
+    else if c == terminal.KEY_UP || c == terminal.KEY_DOWN { select_tool(mut w,c == terminal.KEY_UP) }
+    else if c == 'a' { toggle_tools(mut w) }
+    else { return false }
+    true
+}
+priv fn pane_key(mut w: Workspace,c: u32) -> bool {
+    // t is the older key for it.
+    if c == 'b' || c == 't' { w.pane_action = "sessions" }
+    else if c == '[' { w.pane_action = "left" }
+    else if c == ']' { w.pane_action = "inspector" }
+    else if c == 'i' { w.pane_action = "focus-info" }
+    else if c == terminal.KEY_TAB { w.pane_action = "cycle" }
+    else if c == 'g' { w.pane_action = "agents" }
+    else if c == 'q' { w.pane_action = "questions" }
+    else if c == 's' { w.side_action = "choose" }
+    else if c == 'h' { w.side_action = "hide" }
+    else if c == 'w' { w.side_action = "close" }
+    else if c == terminal.KEY_LEFT { w.side_action = "widen" }
+    else if c == terminal.KEY_RIGHT { w.side_action = "narrow" }
+    else { return false }
+    true
+}
+priv fn latest_diff(mut w: Workspace) {
+    let i = session.latest(w.a,.Changes)
+    if w.view.kind == .Changes && w.a.focus == .Chat && i < w.a.entries.len() && w.view.key == w.a.entries[i].key { focus_doc(mut w,true) }
+    else { execute(mut w,"diff","turn") }
+}
+priv fn prefix_action(mut w: Workspace,c: u32) {
+    if c == terminal.KEY_ESCAPE { return }
+    if chord_sends(w,c) { if composing(w) { primary_action(mut w) }; return }
+    if tool_key(mut w,c) || pane_key(mut w,c) { return }
+    if c == '?' { shortcuts(mut w) }
+    else if c == '/' { find_open(mut w) }
+    else if c == 'e' { rewind_menu(mut w) }
+    else if c == 'p' { current_plan(mut w) }
+    else if c == terminal.KEY_ENTER { implement_ready(mut w) }
+    else if c == 'd' { latest_diff(mut w) }
+    else if c == 'r' { source_list(mut w) }
+    else if c == '+' && w.a.focus == .Chat { attachments(mut w) }
+    else if c == 'm' { current_diagram(mut w) }
+    else if c == 'l' { execute(mut w,"links") }
+    else if c == 'u' { execute(mut w,"usage") }
+    else if c == 'v' { execute(mut w,"voice") }
+    else if c == 'z' { expand_view(mut w) }
+    else { w.a.hint = "Unknown key    Ctrl-X ? Help" }
+}

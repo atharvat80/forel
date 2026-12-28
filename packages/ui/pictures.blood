@@ -1,0 +1,260 @@
+namespace paint
+
+// One row of a picture inside a run. The cells hold no text.
+@derive(Copy)
+pub struct Tile { id: u32 = 0, line: u64 = 0, cols: u64 = 0, rows: u64 = 0 }
+
+// A decoded picture. The PNG goes to a terminal that can draw it. The small
+// preview holds ARGB pixels for terminals that can only color cells.
+pub struct Picture {
+    id: u32
+    w: u64 = 0
+    h: u64 = 0
+    png: str = ""
+    preview: Vec<u32> = []
+    pw: u64 = 0
+    ph: u64 = 0
+    sent: bool = false
+    cols: u64 = 0
+    rows: u64 = 0
+}
+pub struct Gallery {
+    pictures: Vec<Picture> = []
+    // The terminal draws real pixels.
+    pixels: bool = false
+    // Pixels in one cell.
+    cell_w: u64 = 8
+    cell_h: u64 = 16
+    // Taken away here, but the terminal still has them.
+    gone: Vec<u32> = []
+    // The pictures that move, by the ID of the one that stands still.
+    clips: Vec<Clip> = []
+}
+
+// A picture with several frames. Each frame is a picture of its own, so the
+// terminal gets it once and the cells then only name another one. `id` is
+// what rows ask for, and what shows while nothing may move.
+pub struct Clip {
+    id: u32
+    frames: Vec<u32> = []
+    // How long each frame stays up, in milliseconds.
+    ms: Vec<u64> = []
+    // How often it plays. Zero never ends.
+    plays: u64 = 0
+    // What the terminal keeps for all frames together.
+    pixels: u64 = 0
+    // When it first moved on screen. Zero until then.
+    since: u64 = 0
+}
+
+// Browsers play a frame that asks for less than 20 ms for 100 ms.
+pub const SHORTEST_FRAME: u64 = 20
+pub fn frame_ms(asked: u64) -> u64 { if asked < SHORTEST_FRAME { 100 } else { min(asked,60_000) } }
+
+// The frame showing after a while, and the time until the next one. No time
+// means that it has come to rest.
+pub fn Clip.at(c: Clip,elapsed: u64) -> (u64,u64) {
+    let total = 0u64
+    for ms in c.ms { total += ms*1_000_000 }
+    if c.frames.len() < 2 || c.ms.len() != c.frames.len() || total == 0 { return (0,0) }
+    if c.plays != 0 && elapsed/total >= c.plays { return (c.frames.len()-1,0) }
+    let left = elapsed%total
+    for i in 0..c.ms.len() {
+        let size = c.ms[i]*1_000_000
+        if left < size { return (i,size-left) }
+        left -= size
+    }
+    (0,0)
+}
+
+// Kitty's row and column marks for image placeholders, in order.
+priv const MARKS: [u32; 297] = [
+    0x0305,0x030d,0x030e,0x0310,0x0312,0x033d,0x033e,0x033f,0x0346,0x034a,0x034b,0x034c,
+    0x0350,0x0351,0x0352,0x0357,0x035b,0x0363,0x0364,0x0365,0x0366,0x0367,0x0368,0x0369,
+    0x036a,0x036b,0x036c,0x036d,0x036e,0x036f,0x0483,0x0484,0x0485,0x0486,0x0487,0x0592,
+    0x0593,0x0594,0x0595,0x0597,0x0598,0x0599,0x059c,0x059d,0x059e,0x059f,0x05a0,0x05a1,
+    0x05a8,0x05a9,0x05ab,0x05ac,0x05af,0x05c4,0x0610,0x0611,0x0612,0x0613,0x0614,0x0615,
+    0x0616,0x0617,0x0657,0x0658,0x0659,0x065a,0x065b,0x065d,0x065e,0x06d6,0x06d7,0x06d8,
+    0x06d9,0x06da,0x06db,0x06dc,0x06df,0x06e0,0x06e1,0x06e2,0x06e4,0x06e7,0x06e8,0x06eb,
+    0x06ec,0x0730,0x0732,0x0733,0x0735,0x0736,0x073a,0x073d,0x073f,0x0740,0x0741,0x0743,
+    0x0745,0x0747,0x0749,0x074a,0x07eb,0x07ec,0x07ed,0x07ee,0x07ef,0x07f0,0x07f1,0x07f3,
+    0x0816,0x0817,0x0818,0x0819,0x081b,0x081c,0x081d,0x081e,0x081f,0x0820,0x0821,0x0822,
+    0x0823,0x0825,0x0826,0x0827,0x0829,0x082a,0x082b,0x082c,0x082d,0x0951,0x0953,0x0954,
+    0x0f82,0x0f83,0x0f86,0x0f87,0x135d,0x135e,0x135f,0x17dd,0x193a,0x1a17,0x1a75,0x1a76,
+    0x1a77,0x1a78,0x1a79,0x1a7a,0x1a7b,0x1a7c,0x1b6b,0x1b6d,0x1b6e,0x1b6f,0x1b70,0x1b71,
+    0x1b72,0x1b73,0x1cd0,0x1cd1,0x1cd2,0x1cda,0x1cdb,0x1ce0,0x1dc0,0x1dc1,0x1dc3,0x1dc4,
+    0x1dc5,0x1dc6,0x1dc7,0x1dc8,0x1dc9,0x1dcb,0x1dcc,0x1dd1,0x1dd2,0x1dd3,0x1dd4,0x1dd5,
+    0x1dd6,0x1dd7,0x1dd8,0x1dd9,0x1dda,0x1ddb,0x1ddc,0x1ddd,0x1dde,0x1ddf,0x1de0,0x1de1,
+    0x1de2,0x1de3,0x1de4,0x1de5,0x1de6,0x1dfe,0x20d0,0x20d1,0x20d4,0x20d5,0x20d6,0x20d7,
+    0x20db,0x20dc,0x20e1,0x20e7,0x20e9,0x20f0,0x2cef,0x2cf0,0x2cf1,0x2de0,0x2de1,0x2de2,
+    0x2de3,0x2de4,0x2de5,0x2de6,0x2de7,0x2de8,0x2de9,0x2dea,0x2deb,0x2dec,0x2ded,0x2dee,
+    0x2def,0x2df0,0x2df1,0x2df2,0x2df3,0x2df4,0x2df5,0x2df6,0x2df7,0x2df8,0x2df9,0x2dfa,
+    0x2dfb,0x2dfc,0x2dfd,0x2dfe,0x2dff,0xa66f,0xa67c,0xa67d,0xa6f0,0xa6f1,0xa8e0,0xa8e1,
+    0xa8e2,0xa8e3,0xa8e4,0xa8e5,0xa8e6,0xa8e7,0xa8e8,0xa8e9,0xa8ea,0xa8eb,0xa8ec,0xa8ed,
+    0xa8ee,0xa8ef,0xa8f0,0xa8f1,0xaab0,0xaab2,0xaab3,0xaab7,0xaab8,0xaabe,0xaabf,0xaac1,
+    0xfe20,0xfe21,0xfe22,0xfe23,0xfe24,0xfe25,0xfe26,0x10a0f,0x10a38,0x1d185,0x1d186,0x1d187,
+    0x1d188,0x1d189,0x1d1aa,0x1d1ab,0x1d1ac,0x1d1ad,0x1d242,0x1d243,0x1d244
+]
+pub const PLACES: u64 = 297
+
+pub fn Gallery.find(g: Gallery,id: u32) -> Option<u64> {
+    // IDs are handed out in order, so a binary search is enough.
+    let a = 0u64
+    let b = g.pictures.len()
+    while a < b {
+        let mid = (a+b)/2
+        if g.pictures[mid].id == id { return .Some(mid) }
+        if g.pictures[mid].id < id { a = mid+1 } else { b = mid }
+    }
+    .None
+}
+pub fn Gallery.add(mut g: Gallery,move p: Picture) {
+    let at = g.pictures.len()
+    while at > 0 && g.pictures[at-1].id > p.id { at -= 1 }
+    let _ = g.pictures.insert(at,move p) ?? {}
+}
+pub fn Gallery.remove(mut g: Gallery,id: u32) {
+    for i in 0..g.clips.len() {
+        if g.clips[i].id != id { continue }
+        let clip = g.clips.remove(i) ?? { break }
+        for frame in clip.frames { if frame != id { g.drop(frame) } }
+        break
+    }
+    g.drop(id)
+}
+priv fn Gallery.drop(mut g: Gallery,id: u32) {
+    let at = g.find(id) ?? { return }
+    if g.pictures[at].sent { g.gone.push(id) }
+    let _ = g.pictures.remove(at) ?? { return }
+}
+
+// The frames of one picture, already in the gallery. Fewer than two do not move.
+pub fn Gallery.animate(mut g: Gallery,move c: Clip) {
+    if c.frames.len() < 2 || c.frames.len() != c.ms.len() { return }
+    for i in 0..c.ms.len() { c.ms[i] = frame_ms(c.ms[i]) }
+    g.clips.push(move c)
+}
+// What the terminal holds for every moving picture together, in pixels.
+pub fn Gallery.moving_pixels(g: Gallery) -> u64 {
+    let n = 0u64
+    for c in g.clips { n += c.pixels }
+    n
+}
+priv fn Gallery.clip(g: Gallery,id: u32) -> Option<u64> { for i in 0..g.clips.len() { if g.clips[i].id == id { return .Some(i) } } else { .None } }
+
+// Some cell of this run is not under a surface drawn after it.
+priv fn seen(s: Scene,at: u64) -> bool {
+    let r = s.runs[at]
+    let hidden: Vec<bool> = Vec.filled(r.w,false)
+    for i in at+1..s.runs.len() {
+        let o = s.runs[i]
+        if !o.text.is_empty() || o.wash || o.y > r.y || o.y+o.h <= r.y || o.x >= r.x+r.w || o.x+o.w <= r.x { continue }
+        for x in max(o.x,r.x)..min(o.x+o.w,r.x+r.w) { hidden[x-r.x] = true }
+    }
+    for h in hidden { if !h { return true } }
+    false
+}
+
+// Turns each moving picture on screen to the frame that is due. Returns when
+// the next one is, or zero when nothing on screen moves. A picture that is
+// scrolled away or covered is not looked at, and so asks for nothing.
+pub fn play(mut g: Gallery,mut s: Scene,now: u64,live: bool) -> u64 {
+    if g.clips.is_empty() || !g.pixels || !live || now == 0 { return 0 }
+    let due = 0u64
+    for i in 0..s.runs.len() {
+        if s.runs[i].tile.id == 0 { continue }
+        let c = g.clip(s.runs[i].tile.id) ?? { continue }
+        if !seen(s,i) { continue }
+        if g.clips[c].since == 0 || g.clips[c].since > now { g.clips[c].since = now }
+        let (frame,left) = g.clips[c].at(now-g.clips[c].since)
+        s.runs[i].tile.id = g.clips[c].frames[frame]
+        if left > 0 && (due == 0 || now+left < due) { due = now+left }
+    }
+    due
+}
+
+// The cells a picture takes, never larger than its own pixels.
+pub fn fit_cells(w: u64,h: u64,cell_w: u64,cell_h: u64,cols: u64,rows: u64) -> (u64,u64) {
+    if w == 0 || h == 0 || cols == 0 || rows == 0 || cell_w == 0 || cell_h == 0 { return (0,0) }
+    let room_w = min(cols,PLACES)*cell_w
+    let room_h = min(rows,PLACES)*cell_h
+    let pw = w
+    let ph = h
+    if pw > room_w { ph = max(1,ph*room_w/pw); pw = room_w }
+    if ph > room_h { pw = max(1,pw*room_h/ph); ph = room_h }
+    ((pw+cell_w-1)/cell_w,(ph+cell_h-1)/cell_h)
+}
+
+pub fn Scene.tile(mut s: Scene,x: u64,y: u64,t: Tile,bg: Ink) {
+    if x >= s.cols || y >= s.rows || t.id == 0 { return }
+    s.runs.push(Run { x,y,w:min(t.cols,s.cols-x),h:1,bg,tile:t })
+}
+
+priv fn place_cells(mut g: terminal.Grid,r: Run,style: terminal.Style) {
+    if r.tile.line >= PLACES { return }
+    for i in 0..min(r.w,PLACES) {
+        let text = "\u{10eeee}"
+        text.push_char(std.text.Char(MARKS[r.tile.line]))
+        text.push_char(std.text.Char(MARKS[i]))
+        terminal.put_grapheme(mut g,r.x+i,r.y,text,style)
+    }
+}
+
+priv fn over(argb: u32,ground: u32) -> u32 {
+    let a = argb >> 24
+    let out = 0u32
+    for shift in [16u32,8,0] { out = out | ((((argb >> shift) & 255)*a+((ground >> shift) & 255)*(255-a))/255) << shift }
+    out
+}
+priv fn sample(p: Picture,t: Tile,x: u64,y: u64,ground: u32) -> u32 {
+    let px = min(p.pw-1,(2*x+1)*p.pw/(2*t.cols))
+    let py = min(p.ph-1,(2*y+1)*p.ph/(4*t.rows))
+    over(p.preview[py*p.pw+px],ground)
+}
+
+// Two pixels a cell, keeping the picture's shape inside its box.
+priv fn half_cells(mut g: terminal.Grid,r: Run,p: Picture,ground: u32) {
+    if p.preview.is_empty() || r.tile.cols == 0 || r.tile.rows == 0 { return }
+    for i in 0..r.w {
+        let style = terminal.style_fg_bg(terminal.hex_color(sample(p,r.tile,i,2*r.tile.line,ground)),terminal.hex_color(sample(p,r.tile,i,2*r.tile.line+1,ground)))
+        terminal.put_str_clipped(mut g,r.x+i,r.y,1,"▀",style)
+    }
+}
+
+// Sends each visible picture once, then its size whenever that changes.
+// Quiet mode keeps replies out of the input stream.
+pub fn upload(mut g: Gallery,s: Scene) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for id in g.gone { out.push_str("\u{1b}_Ga=d,d=I,i=$id,q=2\u{1b}\\") }
+    g.gone.clear()
+    if !g.pixels { return out }
+    for r in s.runs {
+        if r.tile.id == 0 { continue }
+        let i = g.find(r.tile.id) ?? { continue }
+        if g.pictures[i].png.is_empty() { continue }
+        if !g.pictures[i].sent {
+            send_png(mut out,g.pictures[i].id,g.pictures[i].png)
+            g.pictures[i].sent = true
+            g.pictures[i].cols = 0
+        }
+        if g.pictures[i].cols != r.tile.cols || g.pictures[i].rows != r.tile.rows {
+            g.pictures[i].cols = r.tile.cols
+            g.pictures[i].rows = r.tile.rows
+            out.push_str("\u{1b}_Ga=p,U=1,i=${r.tile.id},p=1,c=${r.tile.cols},r=${r.tile.rows},q=2\u{1b}\\")
+        }
+    }
+    out
+}
+priv fn send_png(mut out: std.bytes.Bytes,id: u32,png: str) {
+    let at = 0u64
+    while at < png.len() {
+        let end = min(png.len(),at+4096)
+        out.push_str(if at == 0 { "\u{1b}_Ga=t,f=100,i=$id,q=2," } else { "\u{1b}_Gq=2," })
+        out.push_str(if end < png.len() { "m=1;" } else { "m=0;" })
+        out.push_str(png[at..end])
+        out.push_str("\u{1b}\\")
+        at = end
+    }
+}
+// The terminal dropped its pictures, for example with the alternate screen.
+pub fn Gallery.forget(mut g: Gallery) { g.gone.clear(); for p in mut g.pictures { p.sent = false; p.cols = 0; p.rows = 0 } }

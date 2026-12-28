@@ -1,0 +1,301 @@
+namespace desk
+
+test "every command and alias resolves to one row with or without a slash" {
+    let items = commands.catalog()
+    for i in 0..items.len() {
+        let label = items[i].label
+        for name in [label.clone(),commands.alias(label)] {
+            if name.is_empty() { continue }
+            let input = "/$name"
+            assert (commands.lookup(items,input) ?? items.len()) == i
+            assert commands.filter(items,input,.Slash)[0] == i
+            assert commands.filter(items,input,.Palette)[0] == i
+            assert commands.filter(items,name,.Palette)[0] == i
+        }
+    }
+    assert commands.filter(items,"/config",.All).is_empty()
+    assert commands.filter(items,"btw",.Labels).is_empty()
+}
+
+test "unknown commands and invalid arguments leave the draft and plan intact" {
+    let w = fixture()
+    w.a.demo = false
+    mode(mut w,true)
+    for input in ["/zzz","/use-plan","/sidebar  two words\n界", "/code extra", "/activity separate", "/diff unknown", "/provider local  model extra"] {
+        w.prompt.set_text(input.clone())
+        completion(mut w)
+        press(mut w,terminal.KEY_ENTER)
+        assert w.a.focus == .Chat && w.menu.is_empty() && w.a.planning && !w.a.quit
+        assert w.prompt.text() == input && !w.a.hint.is_empty() && w.a.outbox.is_empty()
+    }
+    w.prompt.clear()
+    paste(mut w,"/raw my path  ")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.prompt.text() == "/raw my path  " && w.a.planning
+    w.prompt.set_text("//raw my path")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("\"text\":\"/raw my path\"")
+}
+
+test "Enter runs the top command and a whole alias runs as itself" {
+    let w = fixture()
+    press(mut w,'/')
+    press(mut w,'s')
+    press(mut w,'e')
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == SETTINGS_MENU && w.prompt.is_empty()
+    dismiss(mut w)
+    paste(mut w,"/config")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == SETTINGS_MENU && w.prompt.is_empty()
+}
+
+test "a stock command that is missing here never runs one it resembles" {
+    for name in ["raw","rc","app","ide","tui","dot"] {
+        let w = fixture()
+        press(mut w,'/')
+        for i in 0..name.len() { press(mut w,name.byte(i).to_u32()) }
+        press(mut w,terminal.KEY_ENTER)
+        assert w.prompt.text() == "/$name" && w.menu.is_empty() && w.a.hint.contains("only in stock Codex")
+        assert w.a.outbox.is_empty() && commands.lookup(w.catalog,name) is .None
+    }
+}
+
+test "explicit keyboard choices last only until the next edit" {
+    let w = fixture()
+    mode(mut w,true)
+    press(mut w,'/')
+    press(mut w,'c')
+    press(mut w,terminal.KEY_DOWN)
+    press(mut w,'o')
+    assert w.selected == 0 && !w.picker.chosen
+    press(mut w,'d')
+    press(mut w,terminal.KEY_ENTER)
+    assert !w.a.planning && w.prompt.is_empty()
+    palette(mut w)
+    paste(mut w,"pla")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.planning && w.menu.is_empty()
+    palette(mut w)
+    paste(mut w,"appr")
+    press(mut w,terminal.KEY_TAB)
+    assert w.prompt.text() == "/approve " && w.a.focus == .Chat
+}
+
+test "palette insert, required arguments and init keep a multiline draft recoverable" {
+    let w = fixture()
+    let text = "First 界\nSecond line"
+    w.prompt.set_text(text.clone())
+    palette(mut w)
+    paste(mut w,"plan")
+    press(mut w,terminal.KEY_TAB)
+    assert w.menu.is_empty() && w.prompt.text() == "/plan $text" && !w.a.planning
+    press(mut w,'z',terminal.MOD_CTRL)
+    assert w.prompt.text() == text
+    // A path and a name are asked for on their own.
+    for key in [terminal.KEY_TAB,terminal.KEY_ENTER] {
+        palette(mut w)
+        paste(mut w,"attach")
+        press(mut w,key)
+        assert w.menu == ATTACH_MENU && w.prompt.text() == text
+        dismiss(mut w)
+    }
+    palette(mut w)
+    paste(mut w,"init")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.prompt.text() == text && w.a.hint.contains("draft")
+}
+
+test "aliases dispatch exactly and internal actions still work through their controls" {
+    let w = fixture()
+    w.prompt.set_text("/CONFIG ")
+    submit(mut w)
+    assert w.menu == SETTINGS_MENU
+    dismiss(mut w)
+    let s = frame(mut w,108,26)
+    for hit in s.hits { if hit.action == .Palette { click(mut w,hit,hit.x) } }
+    assert w.menu == COMMANDS_MENU
+    paste(mut w,"/help")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == SHORTCUTS_MENU
+    dismiss(mut w)
+    execute(mut w,"diff")
+    assert w.a.focus == .Changes && w.load.diff && w.view.key == "worktree"
+    close_doc(mut w)
+    w.a.demo = false
+    w.prompt.set_text("/clear")
+    submit(mut w)
+    let d = Sides {}
+    change_thread(mut w,mut d)
+    assert d.mains.len() == 1 && w.a.outbox.len() == 1 && w.a.outbox[0].contains("thread/start")
+    w.prompt.set_text("/exit")
+    submit(mut w)
+    assert w.a.quit
+}
+
+test "palette close preference applies to quick actions and yields to other views" {
+    let w = fixture()
+    w.prefs.set(.Close,"Off")
+    for name in ["plan","activity","code"] {
+        palette(mut w)
+        paste(mut w,name)
+        press(mut w,terminal.KEY_ENTER)
+        assert w.menu == COMMANDS_MENU
+        if name == "plan" { assert w.a.planning }
+    }
+    assert !w.a.planning && w.a.activity == .Detailed
+    palette(mut w)
+    paste(mut w,"/dff")
+    let s = frame(mut w,108,26)
+    for hit in s.hits {
+        if hit.action == .Choose && hit.index == 0 { click(mut w,hit,hit.x) }
+    }
+    assert w.menu.is_empty() && w.a.focus == .Changes
+    close_doc(mut w)
+    palette(mut w)
+    paste(mut w,"review")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu == TARGETS && !w.a.busy
+    dismiss(mut w)
+    w.prefs.set(.Close,"On")
+    palette(mut w)
+    paste(mut w,"activity")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu.is_empty() && w.prefs.value(.Activity) == "Full"
+    execute(mut w,"activity")
+    assert w.a.activity == .Compact
+}
+
+test "provider argument boundaries and spell checks preserve the intended input" {
+    let w = fixture()
+    w.a.demo = false
+    w.prompt.set_text("/spell")
+    submit(mut w)
+    assert !w.spelling && w.prompt.text() == "/spell "
+    paste(mut w,"some prose")
+    submit(mut w)
+    assert w.spelling && w.prompt.text() == "some prose"
+    w.spelling = false
+    palette(mut w)
+    paste(mut w,"spell")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.spelling && w.prompt.text() == "some prose" && w.menu.is_empty()
+    w.prompt.set_text("/provider    Local \t  team/model")
+    submit(mut w)
+    let d = Sides {}
+    change_thread(mut w,mut d)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("\"modelProvider\":\"Local\"")
+    assert w.a.outbox[0].contains("\"model\":\"team/model\"")
+    w.prompt.set_text("/rename wait for the new thread")
+    submit(mut w)
+    assert w.prompt.text() == "/rename wait for the new thread" && w.a.outbox.len() == 1
+}
+
+test "inline presets and named sessions apply to the intended target" {
+    let w = fixture()
+    w.a.demo = false
+    w.a.thread_id = "source"
+    for command in ["/title off","/statusline compact"] {
+        w.prompt.set_text(command.clone())
+        submit(mut w)
+    }
+    assert w.prefs.value(.Title) == "Off" && w.prefs.value(.Status) == "Compact"
+    for invalid in ["/title random","/statusline typo","/pwd unexpected","/cwd unexpected"] {
+        w.prompt.set_text(invalid.clone())
+        submit(mut w)
+        assert w.prompt.text() == invalid && w.a.outbox.is_empty()
+    }
+    let d = Sides {}
+    w.prompt.set_text("/fork New direction")
+    submit(mut w)
+    change_thread(mut w,mut d)
+    assert d.mains.len() == 1 && d.mains[0].a.thread_id == "source"
+    assert w.a.outbox[0].contains("thread/fork") && w.a.outbox[0].contains("\"source\"")
+    engine.receive(mut w.a,"{\"id\":\"main-1-3\",\"result\":{\"thread\":{\"id\":\"branch\",\"turns\":[]}}}")
+    assert w.a.outbox[1].contains("\"branch\"") && w.a.outbox[1].contains("\"New direction\"")
+    w.a.entries.push(session.Entry { role:.User,text:"Go" })
+    w.prompt.set_text("/clear New project")
+    submit(mut w)
+    change_thread(mut w,mut d)
+    assert d.mains.len() == 2 && w.a.outbox[0].contains("thread/start")
+    engine.receive(mut w.a,"{\"id\":\"main-2-3\",\"result\":{\"thread\":{\"id\":\"empty\",\"turns\":[]}}}")
+    assert w.a.outbox[1].contains("\"empty\"") && w.a.outbox[1].contains("\"New project\"")
+}
+
+test "the visible stop button interrupts only the running recap" {
+    let w = fixture()
+    w.a.demo = false
+    w.a.thread_id = "main"
+    w.a.recap = session.Recap { parent:"main",running:true,thread:"temporary",turn:"r" }
+    let s = frame(mut w,36,13)
+    for hit in s.hits { if hit.action == .Stop { click(mut w,hit,hit.x) } }
+    assert !w.a.recap.running && !w.a.busy && w.a.outbox.len() == 2
+    assert w.a.outbox[0].contains("turn/interrupt") && w.a.outbox[0].contains("\"temporary\"")
+    assert w.a.outbox[1].contains("thread/unsubscribe")
+}
+
+test "choosing /cd from a list asks for the folder and never goes home by itself" {
+    let w = fixture()
+    palette(mut w)
+    paste(mut w,"cd")
+    press(mut w,terminal.KEY_ENTER)
+    assert w.menu.is_empty() && w.prompt.text() == "/cd " && w.navigation.is_empty()
+    w.prompt.clear()
+    w.prompt.set_text("/cd")
+    submit(mut w)
+    // Typed in full, it is the same command as in a shell. The demo has no Codex.
+    assert w.navigation.is_empty() && w.a.hint.contains("live Codex")
+}
+
+test "a prompt from the command line is sent once, and not after an edit or a closed list" {
+    for step in ["send","edit","list"] {
+        let w = fixture()
+        w.a.demo = false
+        w.a.ready = false
+        w.a.thread_id = ""
+        open_with(mut w,"/new plans",[],"other")
+        assert w.a.start_params == "{\"model\":\"other\"}"
+        send_opening(mut w)
+        assert w.opening.send && w.prompt.text() == "/new plans"
+        if step == "edit" { paste(mut w," for me") }
+        if step == "list" { w.menu = engine.RESUME_MENU }
+        w.a.ready = true
+        w.a.thread_id = "one"
+        send_opening(mut w)
+        w.menu = ""
+        send_opening(mut w)
+        send_opening(mut w)
+        let sent = 0u64
+        for line in w.a.outbox { if line.contains("\"turn/start\"") { sent += 1 } }
+        assert w.opening.model.is_empty()
+        assert sent == (if step == "send" { 1u64 } else { 0u64 }) && !w.opening.send
+        assert w.prompt.is_empty() == (step == "send")
+    }
+}
+
+test "a shell command from the command line runs as one and never reaches the model" {
+    for how in ["start","resume","fork"] {
+        let w = live_composer()
+        w.a.ready = false
+        w.a.thread_id = ""
+        w.a.start_method = "thread/$how"
+        open_with(mut w,"!pwd",["shot.png"],"")
+        send_opening(mut w)
+        assert w.a.outbox.is_empty()
+        w.a.ready = true
+        w.a.thread_id = "one"
+        send_opening(mut w)
+        send_opening(mut w)
+        assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("\"thread/shellCommand\"") && w.a.outbox[0].contains("\"command\":\"pwd\"")
+        assert w.prompt.is_empty() && w.a.attachments.len() == 1
+    }
+    // What can't run now stays as a draft.
+    for (text,busy) in [("!",false),("!pwd",true)] {
+        let w = live_composer()
+        open_with(mut w,text,[],"")
+        w.a.busy = busy
+        w.a.reviewing = busy
+        send_opening(mut w)
+        assert w.a.outbox.is_empty() && w.prompt.text() == text && !w.a.hint.is_empty() && !w.opening.send
+    }
+}

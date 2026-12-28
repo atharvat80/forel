@@ -1,0 +1,97 @@
+namespace commands
+
+// The command list and the dispatcher share the same context rules. An exact
+// but unavailable slash command keeps its draft and explains the restriction.
+pub fn side_command(name: str) -> bool {
+    match name {
+        "copy" | "export" | "pwd" | "status" | "interrupt" | "queue" | "mention" | "spell" | "help" |
+        "activity" | "attach" | "detach" | "skills" | "last" | "diff" | "mcp" | "plugins" |
+        "comments" | "inspector" | "usage" | "questions" | "focus" | "agents" | "archive" | "find" => true
+        _ => false
+    }
+}
+
+pub fn blocked_reason(a: session.App,name: str,arg: str) -> str {
+    let side = a.side.serial != 0
+    if side && !side_command(name) { return "Available in the main conversation" }
+    if name == "archive" && side { return "" }
+    if a.offline && offline_reason(name,arg) is .Some(reason) { return reason.clone() }
+    // Its thread is gone, so only what leads away from here is of use.
+    if !a.away.is_empty() && away_reason(a,name,arg) is .Some(reason) { return reason.clone() }
+    if name == "side" { return side_reason(a) }
+    if name == "voice" && (a.demo || !a.ready || a.thread_id.is_empty()) { return "Voice needs a live Codex connection" }
+    if a.busy && (switches(name) && !can_leave(a,name,arg) || waits_for_turn(name,arg)) { return "Wait for the current turn to finish" }
+    if !a.queued.is_empty() && (switches(name) || name == "review" || name == "archive" || name == "delete" || name == "rewind") { return "Finish the queue first" }
+    if session.recapping(a) && (switches(name) || name == "archive" || name == "delete" || name == "recap" || name == "compact" || name == "rewind") { return "Wait for the recap or press Esc" }
+    let missing = if needs_codex(name,arg) { thread_reason(a,name) } else { "" }
+    if missing.is_empty() { kind_reason(a,name) } else { missing }
+}
+// None when being offline makes no difference. An empty reason allows it.
+priv fn offline_reason(name: str,arg: str) -> Option<str> {
+    match name {
+        "new" | "clear" | "fork" | "cd" | "worktree" | "provider" | "archive" | "delete" | "close" | "side" | "stop" | "compact" | "fast" |
+        "goal" | "permissions" | "ps" | "recap" | "review" | "feedback" | "approve" | "model" |
+        "voice" | "skills" | "reload" | "mcp" | "apps" | "plugins" | "hooks" | "keymap" | "status" | "rename" | "rewind" => .Some(session.recovery())
+        "resume" => .Some(if arg.is_empty() { session.recovery() } else { "" })
+        "plan" => if arg.is_empty() { .None } else { .Some(session.recovery()) }
+        _ => .None
+    }
+}
+priv fn away_reason(a: session.App,name: str,arg: str) -> Option<str> {
+    match name {
+        "new" | "clear" | "close" => .Some("")
+        "resume" => .Some(if arg.is_empty() { "Use /new first, or /resume with a session ID" } else { "" })
+        "fork" | "cd" | "worktree" | "provider" | "archive" | "delete" | "side" | "stop" | "compact" | "goal" | "permissions" | "ps" | "recap" |
+        "review" | "approve" | "voice" | "rename" | "rewind" | "fast" => .Some(if a.away == "deleted" { "Deleted in another window" } else { "Archived in another window" })
+        "plan" => if arg.is_empty() { .None } else { .Some("Nothing can be sent here") }
+        _ => .None
+    }
+}
+priv fn side_reason(a: session.App) -> str {
+    if a.reviewing { return "Side chats are unavailable during review" }
+    if a.demo || !a.ready || a.thread_id.is_empty() { return "Side chats need a live Codex thread" }
+    for entry in a.entries { if entry.role == .User || entry.role == .Assistant { return "" } }
+    "Send a main message before opening a side chat"
+}
+// Opens another conversation here.
+priv fn switches(name: str) -> bool {
+    match name { "new" | "resume" | "clear" | "fork" | "provider" | "cd" | "worktree" => true, _ => false }
+}
+// Whether the running turn can go on in the background.
+priv fn can_leave(a: session.App,name: str,arg: str) -> bool {
+    !a.reviewing && !a.stopping && !a.ephemeral && !a.turn_id.is_empty() &&
+        !a.thread_id.is_empty() && (name == "new" || name == "resume" && !arg.is_empty())
+}
+priv fn waits_for_turn(name: str,arg: str) -> bool {
+    match name {
+        "init" | "export" | "compact" | "recap" | "review" | "archive" | "delete" | "rewind" | "login" | "codex" => true
+        "plan" => !arg.is_empty()
+        _ => false
+    }
+}
+priv fn needs_codex(name: str,arg: str) -> bool {
+    match name {
+        "archive" | "delete" | "stop" | "compact" | "goal" | "approve" | "permissions" | "ps" | "close" | "recap" | "rewind" => true
+        "rename" | "plan" => !arg.is_empty()
+        _ => switches(name)
+    }
+}
+priv fn thread_reason(a: session.App,name: str) -> str {
+    if !a.ready || a.demo { return "Requires a live Codex connection" }
+    if a.vacant && a.thread_id.is_empty() && name != "new" && name != "clear" && name != "resume" && name != "provider" { return "There is no conversation. Send a message to start one" }
+    ""
+}
+// What this conversation or this connection cannot do.
+priv fn kind_reason(a: session.App,name: str) -> str {
+    match name {
+        "delete" => if a.ephemeral { return "Temporary conversations are not saved" }
+        "rewind" => {
+            if a.ephemeral { return "Temporary conversations cannot be rewound" }
+            if a.legacy { return "This older conversation cannot be rewound. Use /fork" }
+        }
+        "feedback" => if a.demo || !a.ready || a.offline { return "Start a live session to save Codex diagnostics" }
+        "fast" | "review" => if !a.ready { return "Codex is not connected" }
+        _ => ()
+    }
+    ""
+}

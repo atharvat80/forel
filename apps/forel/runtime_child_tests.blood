@@ -1,0 +1,52 @@
+namespace forel
+
+priv fn shell(script: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c",script.clone()]
+    cmd
+}
+priv fn bytes(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+// Looks until the job is over, for five seconds at most.
+priv fn finish(mut j: Job) -> Turn needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..2500 {
+        let turn = j.tick(1)
+        if !(turn is .Running) { return turn }
+        std.sys.Clock.sleep(std.time.Duration { ns:2_000_000 })
+    }
+    .Running
+}
+
+test "a job hands over its input and returns what the program wrote" {
+    provide { std.sys.Host } {
+        let j = Job {}
+        assert !j.running() && j.tick(1) is .Failed
+        assert j.start(shell("cat; printf end"),.Some(bytes("one\ntwo\n")),Room {},0,1) && j.running()
+        assert finish(mut j).text() == .Some("one\ntwo\nend") && !j.running()
+        // Empty input ends at once, and no input is nothing to read.
+        assert j.start(shell("cat; printf end"),.Some(bytes("")),Room {},0,1) && finish(mut j).text() == .Some("end")
+        assert j.start(shell("cat; printf end"),.None,Room {},0,1) && finish(mut j).text() == .Some("end")
+        assert !j.start(std.sys.command("/nonexistent/forel-helper"),.None,Room {},0,1) && !j.running()
+        Job.end(move j)
+    }
+}
+
+test "a job that is late or writes too much is stopped" {
+    provide { std.sys.Host } {
+        let j = Job {}
+        assert j.start(shell("sleep 30"),.None,Room {},1000,5) && j.tick(1004) is .Running
+        assert j.tick(1005) is .Late && !j.running() && j.started == 0
+        assert j.start(shell("printf 123456789; sleep 30"),.None,Room { all:4,tick:64 },0,1)
+        let turn = finish(mut j)
+        assert turn is .Failed && turn.text() == .Some("")
+        // The next run starts clean, and stopping one leaves nothing behind.
+        assert j.start(shell("printf ok"),.None,Room { all:4,tick:64 },0,1) && finish(mut j).text() == .Some("ok")
+        assert j.start(shell("sleep 30"),.Some(bytes("kept")),Room {},0,1)
+        j.stop()
+        assert !j.running() && j.input.len() == 0 && j.out.len() == 0
+        Job.end(move j)
+    }
+}

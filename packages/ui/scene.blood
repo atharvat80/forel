@@ -1,0 +1,353 @@
+namespace paint
+
+pub fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+pub fn sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+// A tab takes four columns in every measurement, wrap and drawing. The text
+// itself keeps the tab, for sending and copying.
+const TAB: str = "    "
+pub fn has_tab(s: str) -> bool { std.bytes.find_byte(s,0,s.len(),'\t') < s.len() }
+pub fn width(s: str) -> u64 { ui.tokens.str_width_with(s, .Unicode)+4*std.bytes.count_byte(s,9u8) }
+
+// Like the library's fit, for text whose byte offsets still matter.
+pub fn clip(s: str,w: u64) -> str {
+    if !has_tab(s) { return ui.tokens.fit(s,w,.Right) }
+    if w == 0 { return "" }
+    let at = 0u64
+    let cols = 0u64
+    let cut = 0u64
+    while at < s.len() {
+        let next = std.text.next_grapheme(s,at)
+        cols += width(s[at..next])
+        if cols > w { return "${s[0..cut]}…" }
+        at = next
+        if cols < w { cut = at }
+    }
+    s.clone()
+}
+
+// The byte of `s` at a byte of its expanded copy. Inside a tab, `after` picks its end.
+priv fn unexpanded(s: str,at: u64,after: bool) -> u64 {
+    let seen = 0u64
+    for i in 0..s.len() {
+        if seen >= at { return i }
+        seen += if s.byte(i) == '\t' { TAB.len() } else { 1u64 }
+        if seen > at { return if after { i+1 } else { i } }
+    }
+    s.len()
+}
+
+// What is already known about the line of text being wrapped, so a long one is
+// searched once and not again for every row. Belongs to one text.
+@derive(Copy)
+pub struct Scan {
+    // The next newline and the next tab before it. Either is the end if there is none.
+    end: u64 = 0
+    tab: u64 = 0
+    // Bytes searched for them.
+    looked: u64 = 0
+    begun: bool = false
+}
+priv fn Scan.reach(mut s: Scan,text: str,from: u64) {
+    let fresh = !s.begun || from > s.end
+    if fresh {
+        s.begun = true
+        s.end = std.bytes.find_byte(text,from,text.len(),'\n')
+        s.looked += s.end-from
+    }
+    if fresh || from > s.tab {
+        s.tab = std.bytes.find_byte(text,from,s.end,'\t')
+        s.looked += s.tab-from
+    }
+}
+
+// One wrapped line from byte `at`, which moves to the start of the next.
+pub fn wrapped_line(text: str,w: u64,mut at: u64,mut scan: Scan) -> ui.tokens.TextLine {
+    let from = at
+    if from >= text.len() || w == 0 { return ui.tokens.next_wrapped_line(text,w,mut at) }
+    scan.reach(text,from)
+    let end = scan.end
+    if scan.tab == end { return ui.tokens.next_wrapped_line(text,w,mut at) }
+    // A line rarely needs more than this. Long ones are not copied for every row.
+    let size = 8*w+64
+    let stop = min(end,std.text.floor_char_boundary(text,min(text.len(),from+size)))
+    let line = expanded_line(text,from,stop,w,mut at)
+    if at < stop || stop == end { return line }
+    // Marks and joined emoji take many bytes for each column. The line and the
+    // word after it decide where it breaks, and both fit in twice the width.
+    while stop < end {
+        size *= 2
+        stop = min(end,std.text.floor_char_boundary(text,min(text.len(),from+size)))
+        scan.looked += stop-from
+        if stop < end && width(text[from..stop]) < 2*w+8 { continue }
+        at = from
+        line = expanded_line(text,from,stop,w,mut at)
+        if at < stop { break }
+    }
+    line
+}
+priv fn expanded_line(text: str,from: u64,stop: u64,w: u64,mut at: u64) -> ui.tokens.TextLine {
+    let source = text[from..stop].clone()
+    let shown = source.replace("\t",TAB)
+    let next = 0u64
+    let line = ui.tokens.next_wrapped_line(shown,w,mut next)
+    if next > shown.len() {
+        at = if stop < text.len() { stop+1 } else { text.len()+1 }
+        return ui.tokens.TextLine { start:from,end:stop,cols:line.cols }
+    }
+    at = from+unexpanded(source,next,true)
+    ui.tokens.TextLine { start:from,end:from+unexpanded(source,line.end,false),cols:line.cols }
+}
+pub fn repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+pub struct Hit {
+    action: Action = .None
+    index: u64 = 0
+    x: u64 = 0
+    y: u64 = 0
+    w: u64 = 0
+    h: u64 = 1
+    // The pointer's own row, for controls that appear on one line of a region.
+    row: u64 = 0
+}
+@derive(Copy,std.Eq)
+pub enum Decoration { Plain, Typo, Italic, Underline, Dim, Strike }
+pub struct Run {
+    x: u64, y: u64, w: u64, h: u64 = 1
+    text: str = ""
+    fg: Ink = .Text
+    bg: Ink = .Base
+    bold: bool = false
+    decoration: Decoration = .Plain
+    link: str = ""
+    tile: Tile = Tile {}
+    // Tints Panel cells already drawn, from this strength to the next, in percent.
+    wash: bool = false
+    from: u64 = 0
+    to: u64 = 0
+    // How much of the color is left over what is behind it, in percent.
+    mix: u64 = 100
+}
+pub struct Scene {
+    cols: u64, rows: u64
+    // Rows of the window above the scene, and as many below it.
+    inset: u64 = 0
+    theme: Theme = Theme {}
+    runs: Vec<Run> = []
+    hits: Vec<Hit> = []
+    spots: Vec<Spot> = []
+    hover: Hit = Hit {}
+    tracks: Vec<Track> = []
+    header_height: u64 = 1
+    modal: bool = false
+    dragging: str = ""
+}
+
+pub fn Scene.fill(mut s: Scene, x: u64, y: u64, w: u64, h: u64, bg: Ink) {
+    if x >= s.cols || y >= s.rows || w == 0 || h == 0 { return }
+    s.runs.push(Run { x, y, w: min(w, s.cols - x), h: min(h, s.rows - y), bg })
+}
+
+// Text and controls keep their colors. Only the surface behind them changes.
+pub fn Scene.wash(mut s: Scene,x: u64,y: u64,w: u64,h: u64,ink: Ink,from: u64,to: u64) {
+    if x >= s.cols || y >= s.rows || w == 0 || h == 0 { return }
+    s.runs.push(Run { x,y,w:min(w,s.cols-x),h:min(h,s.rows-y),bg:ink,wash:true,from,to })
+}
+priv fn wash_cells(mut g: terminal.Grid,r: Run,t: Theme) {
+    let panel = terminal.pack_color(color(t,.Panel)).to_u64()
+    for i in 0..r.w {
+        let strength = (r.from+(max(r.to,r.from)-r.from)*(i+1)/r.w)*2/5
+        let tint = terminal.pack_color(terminal.hex_color(blend(t.rgb(r.bg),t.rgb(.Panel),strength.to_u32()))).to_u64()
+        for y in r.y..min(r.y+r.h,g.rows) {
+            if r.x+i >= g.cols { continue }
+            let at = y*g.cols+r.x+i
+            let b = g.next_b.get(at)
+            if b >> 32 == panel { g.next_b.set(at,(b & 0xffffffff) | (tint << 32)) }
+        }
+    }
+    for y in r.y..min(r.y+r.h,g.rows) { terminal.mark_row_damaged(mut g,y) }
+}
+
+pub fn Scene.put(mut s: Scene, x: u64, y: u64, w: u64, text: str, fg: Ink = .Text, bg: Ink = .Base, bold: bool = false, decoration: Decoration = .Plain, link: str = "") {
+    if x >= s.cols || y >= s.rows || w == 0 || text.is_empty() { return }
+    let limit = min(w, s.cols - x)
+    let line = ui.tokens.fit(terminal.sanitize(if has_tab(text) { text.replace("\t",TAB) } else { text.clone() }), limit, .Right)
+    if !line.is_empty() { s.runs.push(Run { x, y, w: limit, text: move line, fg, bg, bold, decoration, link: link.clone() }) }
+}
+
+// Text that fades into the background where there are enough colors.
+pub fn Scene.glow(mut s: Scene,x: u64,y: u64,w: u64,text: str,fg: Ink,mix: u64) {
+    if x >= s.cols || y >= s.rows || w == 0 || text.is_empty() { return }
+    s.runs.push(Run { x,y,w:min(w,s.cols-x),text:text.clone(),fg,mix:min(100,mix) })
+}
+
+// Copies of an upright rule for the margins it reaches.
+priv fn rule_ends(r: Run,rows: u64,inset: u64,mut ends: Vec<Run>) {
+    if r.text != "│" && r.text != "▕" && r.text != "▏" { return }
+    for i in 0..inset {
+        if r.y == 0 { let end = r.clone(); end.y = i; ends.push(move end) }
+        if r.y+1 == rows { let end = r.clone(); end.y = rows+inset+i; ends.push(move end) }
+    }
+}
+
+// Moves what is drawn away from the edges of the window. Surfaces and rules
+// that span the scene still reach them. Hits and tracks keep their rows.
+pub fn Scene.pad(mut s: Scene,inset: u64) {
+    if inset == 0 { return }
+    s.inset = inset
+    let ends: Vec<Run> = []
+    for r in mut s.runs {
+        let plain = r.text.is_empty() && r.tile.id == 0 && !r.wash
+        if plain && r.y == 0 && r.h == s.rows { r.h += 2*inset; continue }
+        // A bar along an edge fills the margin beside it.
+        if plain && r.bg == .Panel && r.y == 0 { r.h += inset; continue }
+        if plain && r.bg == .Panel && r.y+r.h == s.rows { r.h += inset }
+        rule_ends(r,s.rows,inset,mut ends)
+        r.y += inset
+    }
+    s.runs.append_move(move ends)
+}
+
+pub fn Scene.hit(mut s: Scene, x: u64, y: u64, w: u64, action: Action, index: u64 = 0, h: u64 = 1) {
+    if x >= s.cols || y >= s.rows || w == 0 || h == 0 { return }
+    s.hits.push(Hit { x, y, w: min(w,s.cols-x), h: min(h,s.rows-y), action: action.clone(), index })
+}
+
+pub fn Scene.at(s: Scene, x: u64, y: u64) -> Hit {
+    let i = s.hits.len()
+    while i > 0 {
+        i -= 1
+        let z = s.hits[i]
+        if x >= z.x && x < z.x + z.w && y >= z.y && y < z.y + z.h { return z.clone() }
+    }
+    Hit {}
+}
+
+pub fn Scene.box_panel(mut s: Scene,x: u64,y: u64,w: u64,h: u64,edge: Ink) {
+    if w < 2 || h < 2 { return }
+    s.fill(x,y,w,h,.Panel)
+    let rule = repeat("─",w-2)
+    s.put(x,y,w,"╭$rule╮",edge,.Panel)
+    s.put(x,y+h-1,w,"╰$rule╯",edge,.Panel)
+    for n in 1..h-1 {
+        s.put(x,y+n,1,"│",edge,.Panel)
+        s.put(x+w-1,y+n,1,"│",edge,.Panel)
+    }
+}
+
+// The keys that answer an approval stand on a chip, exactly as wide as the
+// binding. With 16 colors that chip would be a hole in the panel.
+pub fn Scene.keycap(mut s: Scene,x: u64,y: u64,w: u64,key: str,fg: Ink,bg: Ink) {
+    let cap = if !s.theme.flat && (bg == .Base || bg == .Panel) { Ink.Chip } else { bg }
+    s.put(x,y,w,key,if quiet(fg) { .Text } else { fg },cap,true)
+}
+
+// One binding and its action. The key is a step brighter than a plain label
+// and shares a color that means something, such as green for Save.
+pub fn Scene.key_label(mut s: Scene,x: u64,y: u64,w: u64,label: str,fg: Ink,bg: Ink) {
+    let start = 0u64
+    while start < label.len() && label.byte(start) == ' ' { start += 1 }
+    let end = std.bytes.find_byte(label,start,label.len(),' ')
+    let first = label[start..end]
+    if end < label.len() && (first == "Ctrl-X" || first == "[" || first == "PgUp" && label[end..].starts_with(" PgDn") || first == "←" && label[end..].starts_with(" →")) {
+        end = std.bytes.find_byte(label,end+1,label.len(),' ')
+    }
+    if end == label.len() || label[end..].trim().is_empty() || width(label) > min(w,sub(s.cols,x)) {
+        s.put(x,y,w,label,fg,bg,fg == .Bright || fg == .Accent)
+        return
+    }
+    s.put(x,y,w,label,fg,bg,fg == .Bright || fg == .Green || fg == .Error)
+    let key = label[start..end].clone()
+    let n = width(key)
+    if quiet(fg) || fg == .Text { s.put(x+start,y,n,key,if fg == .Text { .Bright } else { .Text },bg) }
+}
+
+pub fn Scene.shortcut(mut s: Scene,x: u64,y: u64,label: str,action: Action,fg: Ink,bg: Ink,index: u64 = 0) {
+    s.button(x,y,label,action,fg,bg,index,true)
+}
+
+pub fn Scene.button(mut s: Scene, x: u64, y: u64, label: str, action: Action, fg: Ink, bg: Ink, index: u64 = 0,keyed: bool = false) {
+    let over = s.hover.action == action && s.hover.index == index && s.hover.y == y
+    let w = width(label)
+    let on = surface(over,bg)
+    if keyed { s.key_label(x,y,w,label,fg,on) }
+    else { s.put(x,y,w,label,fg,on,fg == .Bright || fg == .Green || fg == .Error || fg == .Accent) }
+    s.hit(x, y, w, action, index)
+}
+
+priv fn link_cells(mut g: terminal.Grid,from: u64,to: u64,y: u64,url: str) {
+    if y >= g.rows { return }
+    let slot = terminal.link_slot(mut g,url) << ui.tokens.CELL_FLAGS_SHIFT
+    for x in from..min(to,g.cols) {
+        let at = y*g.cols+x
+        g.next_a.set(at,g.next_a.get(at) | slot)
+    }
+    terminal.mark_row_damaged(mut g,y)
+}
+
+priv fn attributes(r: Run,curl: bool,mono: bool,flat: bool) -> terminal.Attr {
+    let attr = if r.bold { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }
+    attr.bits = attr.bits | match r.decoration {
+        .Typo => if curl { terminal.ATTR_UNDERCURL.bits } else { terminal.ATTR_UNDERLINE.bits }
+        .Italic => terminal.ATTR_ITALIC.bits
+        .Underline => terminal.ATTR_UNDERLINE.bits
+        .Dim => terminal.ATTR_DIM.bits
+        .Strike => terminal.ATTR_STRIKE.bits
+        .Plain => terminal.ATTR_NONE.bits
+    }
+    if !r.link.is_empty() { attr.bits = attr.bits | terminal.ATTR_UNDERLINE.bits }
+    // The host owns both colors. Reverse video keeps the caret, selection
+    // and active controls visible under either light or dark defaults.
+    if (mono || flat) && (r.bg == .AddedWord || r.bg == .RemovedWord) { attr.bits = attr.bits | terminal.ATTR_UNDERLINE.bits }
+    if (mono || flat) && r.bg == .Hover { attr.bits = attr.bits | terminal.ATTR_ITALIC.bits }
+    if mono {
+        if r.bg == .Select || r.bg == .Accent || r.fg == .Base { attr.bits = attr.bits | terminal.ATTR_REVERSE.bits }
+        else if quiet(r.fg) { attr.bits = attr.bits | terminal.ATTR_DIM.bits }
+    }
+    attr
+}
+priv fn foreground(r: Run,t: Theme,mono: bool) -> terminal.Color {
+    let word = r.bg == .AddedWord || r.bg == .RemovedWord
+    let fg = if word && (quiet(r.fg) || r.fg == .Green || r.fg == .Error) { Ink.Bright } else { r.fg }
+    if mono { return color(t,fg) }
+    let rgb = on_surface(t,fg,r.bg)
+    if r.mix < 100 && !t.flat { terminal.hex_color(blend(rgb,t.rgb(r.bg),r.mix.to_u32())) }
+    else { terminal.hex_color(rgb) }
+}
+
+pub fn draw(s: Scene, mut g: terminal.Grid,curl: bool = false,depth: terminal.ColorDepth = .Truecolor,gallery: Gallery = Gallery {}) {
+    let mono = depth == .Mono || s.theme.plain()
+    for r in s.runs {
+        if r.wash { if !mono { wash_cells(mut g,r,s.theme) }; continue }
+        if r.tile.id != 0 {
+            if gallery.pixels {
+                // The cell's color names the picture.
+                place_cells(mut g,r,terminal.style_full(terminal.hex_color(r.tile.id),color(s.theme,r.bg),terminal.ATTR_NONE))
+            } else if !mono && gallery.find(r.tile.id) is .Some(i) { half_cells(mut g,r,gallery.pictures[i],s.theme.rgb(r.bg)) }
+            continue
+        }
+        let style = terminal.style_full(foreground(r,s.theme,mono),color(s.theme, r.bg),attributes(r,curl,mono,s.theme.flat))
+        if r.text.is_empty() {
+            terminal.clear_rect(mut g, ui.tokens.Area.new(r.x.to_u16(), r.y.to_u16(), r.w.to_u16(), r.h.to_u16()), style)
+        } else {
+            let end = terminal.put_str_clipped(mut g, r.x, r.y, r.w, r.text, style)
+            // The terminal could run a file it opens, so only web links leave the app.
+            if !r.link.is_empty() && !is_file_link(r.link) { link_cells(mut g,r.x,end,r.y,r.link) }
+        }
+    }
+}
+
+pub fn render(mut rt: tui.Runtime<u32>, s: Scene, now: u64,gallery: Gallery = Gallery {}) {
+    let kind = rt.caps.kind
+    let depth = rt.caps.color
+    let curl = kind == .Ghostty || kind == .Kitty || kind == .WezTerm || kind == .ITerm2 || kind == .Foot
+    let _ = rt.render_with_canvas(now, |mut v| {
+        v.col_keyed("workspace", width: .Fill, height: .Fill) { v => v.text("") }
+    }, |_d: tui.engine.Decl, _l: tui.engine.Laid, mut g: terminal.Grid| -> () {
+        draw(s,mut g,curl,depth,gallery)
+    })
+}

@@ -1,0 +1,74 @@
+namespace desk
+
+// Links in this conversation, newest first. The runtime drops files that are
+// not there before the picker opens.
+pub fn conversation_links(w: Workspace) -> Vec<session.Choice> {
+    let out: Vec<session.Choice> = []
+    let seen: Map<str,bool> = Map.new<str,bool>()
+    let i = w.history.rows.len()
+    while i > 0 && out.len() < 200 {
+        i -= 1
+        let j = w.history.rows[i].parts.len()
+        while j > 0 {
+            j -= 1
+            let part = w.history.rows[i].parts[j]
+            if part.link.is_empty() || seen.contains(part.link) { continue }
+            seen.insert(part.link.clone(),true)
+            let place = paint.describe(part.link)
+            let root = "${w.a.project}/"
+            if root.len() > 1 && place.starts_with(root) { place = place[root.len()..].clone() }
+            let text = part.text.trim()
+            // A wrapped address shows only a piece of itself.
+            let piece = place.contains(text) && (text.contains("/") || text.contains(".") || text.contains(":"))
+            let label = if text.is_empty() || piece { place.clone() } else { "$text   $place" }
+            out.push(session.Choice { label,description:"",value:part.link.clone() })
+        }
+    }
+    out
+}
+pub fn show_links(mut w: Workspace,move links: Vec<session.Choice>) {
+    if links.is_empty() { w.a.hint = "No links in this conversation"; return }
+    open(mut w,LINKS_MENU,move links)
+}
+priv fn links_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    if (k.mods & terminal.MOD_CTRL) == 0 || k.code != 'y' && k.code != 'r' { return false }
+    if k.kind != terminal.KEY_PRESS || w.selected >= w.order.len() { return true }
+    let link = w.items[w.order[w.selected]].value.clone()
+    if k.code == 'y' { w.ask(.Copy(paint.describe(link))) }
+    else if paint.is_file_link(link) { w.ask(.Reveal(link)) }
+    else { w.a.hint = "Only files can be shown in a folder"; return true }
+    dismiss(mut w)
+    true
+}
+
+// What a desktop notification says. An interruption came from the user.
+pub fn alert(w: Workspace) -> str {
+    if w.asks(.Ring) { return "Notifications work" }
+    if !w.a.requests.is_empty() {
+        return if w.a.requests[0].questions.is_empty() { "Codex needs your approval" } else { "Codex has a question" }
+    }
+    if !w.a.inbox.is_empty() { return "Codex has a question" }
+    if w.a.info.interrupted { return "" }
+    if w.a.info.failed { "Codex stopped with a problem" } else { "Codex finished" }
+}
+
+@derive(Copy,std.Eq)
+pub enum TurnState { Idle, Working, Waiting, Failed }
+// A side chat or another open thread has a question.
+priv fn waits_elsewhere(w: Workspace) -> bool { w.background.contains("input") || w.peer.contains("needs") }
+// The turn's state, and how much of its plan is done.
+pub fn turn_state(w: Workspace) -> (TurnState,u64) {
+    let state: TurnState = if w.a.offline { .Idle } else if session.waiting(w.a) || waits_elsewhere(w) { .Waiting } else if w.a.busy { .Working }
+        else if w.a.info.completed && w.a.info.failed && !w.focused { .Failed } else { .Idle }
+    let done = 0u64
+    if state == .Working || state == .Waiting {
+        for i in w.a.turn_start..w.a.entries.len() {
+            let n = w.a.entries[i].steps.len()
+            if n == 0 { continue }
+            done = 0
+            for step in w.a.entries[i].steps { if step.status == "completed" { done += 1 } }
+            done = done*100/n
+        }
+    }
+    (state,done)
+}

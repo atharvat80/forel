@@ -1,0 +1,74 @@
+namespace session
+
+// Three questions decide what Codex may do on its own: what it can change,
+// when it stops to ask, and who answers. Every view uses these words.
+pub fn access_name(profile: str) -> str {
+    match profile {
+        ":workspace" => "This folder"
+        ":read-only" => "Nothing"
+        ":danger-full-access" => "Everything"
+        _ => if profile.starts_with(":") { profile[1..].clone() } else { profile.clone() }
+    }
+}
+pub const FULL_ACCESS: str = ":danger-full-access"
+pub fn access_about(profile: str) -> str {
+    match profile {
+        ":workspace" => "Edits files here only"
+        ":read-only" => "Reads files, changes none"
+        ":danger-full-access" => "Any file and the network"
+        _ => ""
+    }
+}
+pub fn asks_name(policy: str) -> str {
+    match policy {
+        "on-request" => "When needed"
+        "untrusted" => "Unless safe"
+        "on-failure" => "After a failure"
+        "never" => "Never"
+        "inherit" => "Keep as now"
+        "custom" => "Custom rules"
+        _ => policy.clone()
+    }
+}
+pub fn asks_about(policy: str) -> str {
+    match policy {
+        "on-request" => "To go beyond its access"
+        "untrusted" => "Before most commands"
+        "never" => "Blocked steps just fail"
+        "inherit" => "Drops the change you picked"
+        _ => ""
+    }
+}
+pub fn answers_name(reviewer: str) -> str {
+    match reviewer { "auto_review" => "Codex", "user" => "You", _ => reviewer.clone() }
+}
+
+// Codex names a profile only when one is set. Otherwise its sandbox says the same.
+pub fn access_profile(guard: Guard) -> str {
+    if !guard.profile.is_empty() { return guard.profile.clone() }
+    let sandbox = std.json.Value.parse(guard.sandbox) ?? .Null
+    let kind = sandbox.get("type") ?? .Null
+    match kind.as_str() ?? "" {
+        "workspaceWrite" => ":workspace"
+        "readOnly" => ":read-only"
+        "dangerFullAccess" => ":danger-full-access"
+        _ => ""
+    }
+}
+
+// Whether choosing this profile leaves access as it is. A sandbox that no
+// profile names can have more room, or less, than the profile of its kind.
+pub fn uses_profile(guard: Guard,profile: str) -> bool {
+    if access_profile(guard) != profile { return false }
+    if !guard.profile.is_empty() { return true }
+    let sandbox = std.json.Value.parse(guard.sandbox) ?? .Null
+    if sandbox is .Object { keys,values } {
+        for i in 0..keys.len() { if keys[i] != "type" && ((values[i].as_bool() ?? false) || values[i].is_array() && values[i].len() > 0) { return false } }
+    }
+    true
+}
+
+// The policy as Codex reported it: a name, or rules of its own.
+pub fn asks_policy(guard: Guard) -> str {
+    std.json.decode<str>(guard.policy) ?? (if guard.policy.starts_with("{") { "custom" } else { "" })
+}

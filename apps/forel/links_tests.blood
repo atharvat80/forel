@@ -1,0 +1,131 @@
+namespace forel
+
+// Where a linked file goes: into the window, or to the editor with a reason.
+priv fn linked(link: str) -> desk.Workspace {
+    let w = desk.create(prefs.defaults(),false)
+    w.a.project = "/work"
+    w.a.cols = 108
+    w.a.rows = 30
+    w.ask(.Open { link:link.clone(),editor:false })
+    w
+}
+// The file that an editor needs the terminal for, with its line and column.
+// Empty when the link was dealt with in the window or not at all.
+priv fn sent(mut w: desk.Workspace) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    match follow(mut w) { .Some(.Edit { path,line,col }) => "$path:$line:$col", _ => "" }
+}
+priv fn put_file(path: str,text: str) needs { std.sys.Fs } {
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() { bytes.push(text.byte(i)) }
+    std.sys.Fs.write(path,bytes) ?? ()
+}
+
+test "a linked text file opens in the window, and one that is gone says so" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("VISUAL","vim")
+        std.sys.Env.Test.set("HOME","/home/me")
+        std.sys.Fs.make_dir_all("/work/src")?
+        put_file("/work/src/a.ts","const a = 1\nconst b = 2\nconst c = 3\n")
+        let w = linked(paint.file_link("src/a.ts",2))
+        assert sent(mut w).is_empty()
+        assert w.a.focus == .File && w.a.hint.is_empty() && w.effects.is_empty()
+        let s = desk.frame(mut w,108,30)
+        let title = false
+        for r in s.runs { if r.text.contains("src/a.ts") { title = true } }
+        assert title
+        // Asked for from the preview, the same file goes to the editor.
+        w.ask(.Open { link:paint.file_link("src/a.ts",3),editor:true })
+        assert sent(mut w) == "/work/src/a.ts:3:0" && w.effects.is_empty() && w.a.hint.is_empty()
+        let gone = linked(paint.file_link("src/gone.ts",2))
+        assert sent(mut gone).is_empty() && gone.a.hint == "File not found" && gone.a.focus == .Chat
+    }
+}
+
+test "the setting sends every file to the editor, as before there were previews" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("VISUAL","vim")
+        std.sys.Fs.make_dir_all("/work/src")?
+        put_file("/work/src/a.ts","const a = 1\n")
+        let w = linked(paint.file_link("src/a.ts",1,4))
+        w.prefs.set(.OpenFiles,"Editor")
+        assert sent(mut w) == "/work/src/a.ts:1:4" && w.a.focus == .Chat && w.a.hint.is_empty()
+    }
+}
+
+test "a file that is too large or not text goes to the editor and says why" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("VISUAL","vim")
+        std.sys.Fs.make_dir_all("/work")?
+        let big: Vec<u8> = []
+        for _ in 0..desk.PREVIEW_LIMIT+1 { big.push('a') }
+        std.sys.Fs.write("/work/big.log",big)?
+        std.sys.Fs.write("/work/tool.bin",[127u8,69,76,70,0,1,2,3])?
+        std.sys.Fs.write("/work/latin.txt",[99u8,97,102,233,10])?
+        let w = linked(paint.file_link("big.log",7))
+        assert sent(mut w) == "/work/big.log:7:0" && w.a.focus == .Chat
+        assert w.a.hint == "Too large to preview. Opened in your editor."
+        for name in ["tool.bin","latin.txt"] {
+            let other = linked(paint.file_link(name))
+            assert sent(mut other) == "/work/$name:0:0" && other.a.focus == .Chat
+            assert other.a.hint == "Not a text file, so no preview. Opened in your editor."
+        }
+        // An editor setting that can't be read leaves nothing to open it with.
+        std.sys.Env.Test.set("VISUAL","'vim")
+        let none = linked(paint.file_link("big.log",7))
+        assert sent(mut none).is_empty() && none.effects.is_empty()
+        assert none.a.hint == "Too large to preview. No editor could be opened either."
+        // A file of exactly the limit still opens here.
+        let _ = big.pop() ?? 0u8
+        std.sys.Fs.write("/work/edge.log",big)?
+        let edge = linked(paint.file_link("edge.log"))
+        assert sent(mut edge).is_empty() && edge.a.focus == .File
+    }
+}
+
+test "the editor the user named counts before VISUAL" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("VISUAL","'broken")
+        std.sys.Fs.make_dir_all("/work")?
+        put_file("/work/a.ts","x\n")
+        let w = linked(paint.file_link("a.ts",1))
+        w.prefs.set(.OpenFiles,"Editor")
+        assert sent(mut w).is_empty() && w.a.hint == "Could not open the editor"
+        w.prefs.set(.Editor,"nvim -p")
+        w.ask(.Open { link:paint.file_link("a.ts",1),editor:false })
+        assert sent(mut w) == "/work/a.ts:1:0"
+        // The file can't be the program.
+        w.prefs.set(.Editor,"{file}")
+        w.a.hint = ""
+        w.ask(.Open { link:paint.file_link("a.ts",1),editor:false })
+        assert sent(mut w).is_empty() && w.a.hint.starts_with("Could not open the editor. Check Editor command")
+    }
+}
+
+test "a link is followed in every conversation, whichever has the keyboard" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("VISUAL","vim")
+        std.sys.Env.Test.set("HOME","/home/me")
+        std.sys.Fs.make_dir_all("/work/src")?
+        put_file("/work/src/a.ts","const a = 1\nconst b = 2\n")
+        // Chosen in the main conversation while a side chat has the keyboard.
+        let w = linked(paint.file_link("src/a.ts",2))
+        let sides = desk.Sides { visible:true,focused:true }
+        let chat = desk.create(prefs.defaults(),false)
+        chat.a.side.serial = 1
+        sides.chats.push(move chat)
+        follow_link(mut w,mut sides)
+        assert w.a.focus == .File && w.effects.is_empty() && !w.external
+        // Chosen in the side chat while the main conversation has it.
+        sides.focused = false
+        sides.chats[0].a.project = "/work"
+        sides.chats[0].ask(.Open { link:paint.file_link("src/a.ts",1),editor:true })
+        follow_link(mut w,mut sides)
+        assert sides.chats[0].effects.is_empty() && w.external
+        assert w.take_edit() is .Some(.Edit { path,line,.. }) && path == "/work/src/a.ts" && line == 1
+        // One left on a conversation that went behind is dropped, not kept for later.
+        let behind = linked(paint.file_link("src/a.ts",2))
+        sides.mains.push(move behind)
+        follow_link(mut w,mut sides)
+        assert sides.mains[0].effects.is_empty() && sides.mains[0].a.focus == .Chat
+    }
+}

@@ -1,0 +1,419 @@
+namespace desk
+
+// A draft whose words have been checked. Each issue is a word to find in it.
+priv fn checked_bench(text: str,wrong: Vec<str>,guess: str = "fixed") -> Bench {
+    let b = quiet_bench(100,24)
+    b.w.prompt.set_text(text.clone())
+    schedule_spelling(mut b.w,b.now)
+    b.answer(wrong,guess)
+    b
+}
+pub fn Bench.answer(mut b: Bench,wrong: Vec<str>,guess: str = "fixed") {
+    let text = b.w.prompt.text()
+    let report = session.Spelling { source:"AppKit" }
+    let from = 0u64
+    for word in wrong {
+        let at = text.find_from(word,from) ?? { continue }
+        from = at+word.len()
+        report.issues.push(session.Typo { word:word.clone(),offset:at,guesses:if guess.is_empty() { [] } else { [guess.clone()] },ready:!guess.is_empty() })
+    }
+    receive_spelling(mut b.w,b.w.spell.generation,report)
+}
+priv fn marked(b: Bench) -> str {
+    let out = ""
+    let text = b.w.prompt.text()
+    for one in b.w.spell.issues {
+        assert text[one.offset..one.offset+one.word.len()] == one.word
+        out.push("${one.word} ")
+    }
+    out.trim().clone()
+}
+priv fn underlined(s: paint.Scene) -> str {
+    let out = ""
+    for r in s.runs { if r.decoration == .Typo { out.push("${r.text} ") } }
+    out.trim().clone()
+}
+priv fn edit_draft(mut b: Bench,from: u64,to: u64,text: str) {
+    let _ = b.w.prompt.replace_range(from,to,text)
+    schedule_spelling(mut b.w,b.now)
+}
+priv fn pick(mut b: Bench,label: str) {
+    let rows = fix_rows(b.w)
+    for j in 0..rows.len() { if rows[j].label == label { b.w.spell.choice = j; b.tap(terminal.KEY_ENTER); return } }
+    assert "no row $label" == labels(b)
+}
+priv fn labels(b: Bench) -> str {
+    let out = ""
+    for row in fix_rows(b.w) { out.push("${row.label}|") }
+    out
+}
+// The word that the list is about, and how far the review is.
+priv fn at_word(mut b: Bench) -> str {
+    let s = b.draw()
+    if !fixing(b.w) { return "" }
+    let place = ""
+    for r in s.runs { if r.text.contains(" of ") && r.fg == .Muted && r.bg == .Panel { place = r.text.clone() } }
+    "${b.w.spell.issues[b.w.spell.selected].word} $place".trim().clone()
+}
+priv fn review(mut b: Bench,at: u64 = 0) {
+    composer.place(mut b.w.prompt,at)
+    b.w.spelling = true
+    schedule_spelling(mut b.w,b.now)
+}
+test "underlines stay with their words while the text around them changes" {
+    let b = checked_bench("one teh two cna three",["teh","cna"])
+    assert marked(b) == "teh cna"
+    edit_draft(mut b,0,0,"Now, ")
+    assert marked(b) == "teh cna" && b.w.spell.issues[0].offset == 9 && b.w.spell.source.is_empty()
+    // Between the two, after both and a deletion in front.
+    edit_draft(mut b,13,16,"")
+    assert marked(b) == "teh cna"
+    edit_draft(mut b,b.w.prompt.text().len(),b.w.prompt.text().len()," 🚀 café")
+    edit_draft(mut b,0,5,"")
+    assert marked(b) == "teh cna"
+    // A space after a word leaves it alone. A letter makes it another word.
+    let end = b.w.spell.issues[0].offset+3
+    edit_draft(mut b,end,end," ")
+    assert marked(b) == "teh cna"
+    edit_draft(mut b,end,end,"n")
+    assert marked(b) == "cna"
+    edit_draft(mut b,b.w.spell.issues[0].offset+1,b.w.spell.issues[0].offset+2,"a")
+    assert marked(b).is_empty()
+    // A different draft keeps nothing.
+    let c = checked_bench("teh end",["teh"])
+    edit_draft(mut c,0,7,"")
+    assert c.w.spell.issues.is_empty() && c.w.spell.due == 0
+}
+
+test "a word is not marked while it is being typed" {
+    let b = checked_bench("a cna teh",["cna","teh"])
+    composer.place(mut b.w.prompt,9)
+    assert underlined(b.draw()) == "cna"
+    assert !settle_spelling(mut b.w,b.now+900_000_000)
+    assert settle_spelling(mut b.w,b.now+1_000_000_000) && spelling_deadline(b.w) == 0
+    assert underlined(b.draw()) == "cna teh"
+}
+
+test "a review goes from one issue to the next and counts them" {
+    let b = checked_bench("teh one cna two adn",["teh","cna","adn"])
+    review(mut b)
+    assert at_word(mut b) == "teh 1 of 3" && b.w.menu.is_empty()
+    pick(mut b,"fixed")
+    assert b.w.prompt.text() == "fixed one cna two adn" && at_word(mut b) == "cna 2 of 3"
+    b.tap(terminal.KEY_TAB)
+    assert at_word(mut b) == "adn 3 of 3"
+    // The next check finds the skipped word again. It stays skipped, also
+    // after the text before it has moved, and the list keeps its issue.
+    schedule_spelling(mut b.w,b.now)
+    b.answer(["cna","adn"])
+    assert at_word(mut b) == "adn 3 of 3" && marked(b) == "adn"
+    // Shift-Tab brings it back, and only once.
+    b.tap(terminal.KEY_TAB,terminal.MOD_SHIFT)
+    b.tap(terminal.KEY_TAB,terminal.MOD_SHIFT)
+    assert at_word(mut b) == "cna 2 of 3" && marked(b) == "cna adn" && b.w.spell.skipped.is_empty() && !b.w.a.planning
+    b.tap(terminal.KEY_TAB)
+    pick(mut b,"Ignore…")
+    pick(mut b,"This session")
+    assert !b.w.spell.open && b.w.a.hint == "Checked everything" && b.w.prompt.text() == "fixed one cna two adn"
+    edit_draft(mut b,0,0,"So ")
+    b.answer(["cna","adn"])
+    assert marked(b).is_empty()
+    // An edit inside the skipped word makes it a new one.
+    edit_draft(mut b,14,14,"x")
+    edit_draft(mut b,14,15,"")
+    b.answer(["cna"])
+    assert marked(b) == "cna"
+}
+
+test "a review that begins in the middle goes around" {
+    let b = checked_bench("teh one cna two",["teh","cna"])
+    review(mut b,8)
+    assert at_word(mut b) == "cna 1 of 2"
+    pick(mut b,"fixed")
+    assert at_word(mut b) == "teh 2 of 2"
+}
+
+test "one mistake can be changed everywhere, in one undo step" {
+    let text = "teh a cna teh b teh c"
+    let b = checked_bench(text,["teh","cna","teh","teh"],"the")
+    review(mut b)
+    pick(mut b,"Fix all 3")
+    assert b.w.prompt.text() == "the a cna the b the c"
+    assert marked(b) == "cna" && at_word(mut b) == "cna 4 of 4"
+    b.tap(terminal.KEY_ESCAPE)
+    b.tap('z',terminal.MOD_CTRL)
+    assert b.w.prompt.text() == text
+}
+
+test "a second Enter waits for the suggestions" {
+    let b = checked_bench("a teh b",["teh"],"")
+    let turns = b.w.a.outbox.len()
+    suggest(mut b.w,0)
+    assert b.w.spell.wanted && spelling_deadline(b.w) == 1 && reads(b.draw(),"Finding suggestions…")
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.spell.open && b.w.prompt.text() == "a teh b" && b.w.a.outbox.len() == turns
+    // An answer about another word is not for this list.
+    receive_guesses(mut b.w,b.w.spell.generation,session.Spelling { source:"AppKit",issues:[session.Typo { word:"cna",offset:0,guesses:["can"],ready:true }] })
+    assert b.w.spell.wanted
+    receive_guesses(mut b.w,b.w.spell.generation,session.Spelling { source:"AppKit",issues:[session.Typo { word:"teh",offset:2,guesses:["the","tea"],ready:true }] })
+    assert !b.w.spell.wanted && b.w.spell.choice == 0 && labels(b) == "the|tea|Ignore…|"
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.prompt.text() == "a the b" && !b.w.spell.open
+    // No answer at all still leaves the other choices.
+    let c = checked_bench("a teh b",["teh"],"")
+    suggest(mut c.w,0)
+    receive_guesses(mut c.w,c.w.spell.generation,session.Spelling { source:"Unavailable" })
+    assert reads(c.draw(),"No suggestions") && labels(c) == "Ignore…|"
+}
+
+test "a word can be kept for everyone or one project" {
+    let b = checked_bench("Zorp and zorp",["Zorp","zorp"])
+    b.w.a.project = "/work/app"
+    suggest(mut b.w,0)
+    pick(mut b,"Ignore…")
+    assert labels(b) == "This session|This project|Add to dictionary|" && reads(b.draw(),"Ignore Zorp")
+    pick(mut b,"This project")
+    assert b.w.spell.keep == "Zorp" && b.w.spell.keep_here && b.w.spell.issues.is_empty()
+    let c = checked_bench("Zorp and zorp",["Zorp","zorp"])
+    suggest(mut c.w,0)
+    pick(mut c,"Ignore…")
+    pick(mut c,"Add to dictionary")
+    assert c.w.spell.keep == "Zorp" && !c.w.spell.keep_here
+    let d = quiet_bench(100,24)
+    d.w.spell.saved = ["zorp"]
+    d.w.prompt.set_text("Zorp teh")
+    schedule_spelling(mut d.w,d.now)
+    d.answer(["Zorp","teh"])
+    assert marked(d) == "teh"
+}
+
+test "the writing language is a dictionary name or left to the text" {
+    let b = quiet_bench(100,24)
+    assert writing_language(b.w).is_empty()
+    open_languages(mut b.w)
+    assert b.w.spell.list_languages && reads(b.draw(),"Loading languages…")
+    receive_languages(mut b.w,session.Spelling { source:"AppKit",languages:[session.Language { code:"en_GB",name:"English (United Kingdom)" },session.Language { code:"de",name:"German" }] })
+    assert b.w.items[b.w.order[b.w.selected]].label == "Automatic"
+    for j in 0..b.w.order.len() { if b.w.items[b.w.order[j]].label == "English (United Kingdom)" { b.w.selected = j } }
+    b.tap(terminal.KEY_ENTER)
+    assert writing_language(b.w) == "en_GB"
+    let again = prefs.load(prefs.serialize(b.w.prefs))
+    assert again.value(.Language) == "English (United Kingdom) (en_GB)"
+}
+
+priv fn guesses(mut b: Bench,list: Vec<str>) { for one in mut b.w.spell.issues { one.guesses = list.clone(); one.ready = true } }
+// Where the list and the marked word are.
+priv fn list_and_word(s: paint.Scene) -> (paint.Hit,paint.Run) {
+    let list = hit_of(s,.Spell(.List))
+    for r in s.runs { if r.decoration == .Typo && r.bg == .Select && r.bold { return (list,r.clone()) } }
+    assert false
+    (list,paint.Run { x:0,y:0,w:0 })
+}
+
+test "the list stands beside the word and leaves the draft in view" {
+    for size in [(36u64,13u64),(48,16),(80,24),(100,24),(160,48)] {
+        for text in ["this is a chek the see","chek","one\ntwo\nthree chek","a line that is long enough to reach the far end of a small window and wrap before the chek"] {
+            let b = checked_bench(text,["chek"])
+            guesses(mut b,["check","chef","chew","cheek","chez"])
+            b.cols = size.0
+            b.rows = size.1
+            suggest(mut b.w,0)
+            assert labels(b) == "check|chef|chew|Ignore…|"
+            let s = b.draw()
+            let (list,word) = list_and_word(s)
+            assert !s.modal && word.text == "chek" && reads(s,"check") && reads(s,"Ignore…") && reads(s,"↵ Fix")
+            assert list.x >= 1 && list.x+list.w < size.0 && list.y >= 1 && list.y+list.h < size.1
+            // Above the first line of the draft, so nothing of it is hidden.
+            assert list.y+list.h <= b.w.prompt.y
+            // Hits stay local to the column. A dock moves only what is drawn.
+            let x = word.x-b.d.panes.dock_left
+            if size.0 >= 48 && size.1 >= 18 { assert x >= list.x && x < list.x+list.w }
+        }
+    }
+}
+
+test "the draft scrolls to the word and back to the caret" {
+    let text = "chek first"
+    for i in 0..30 { text.push("\nline $i") }
+    let b = checked_bench(text,["chek"])
+    composer.place(mut b.w.prompt,text.len())
+    let _ = b.draw()
+    assert b.w.prompt.top > 20
+    suggest(mut b.w,0)
+    let s = b.draw()
+    assert b.w.prompt.top == 0 && list_and_word(s).1.text == "chek" && b.w.prompt.caret() == text.len()
+    b.tap(terminal.KEY_ESCAPE)
+    assert !b.w.spell.open && b.w.prompt.caret() == text.len()
+    b.tap('x')
+    assert b.w.prompt.text() == "${text}x" && b.w.prompt.top > 20
+}
+
+test "a word that wraps is marked on both lines" {
+    let word = paint.repeat("wrong",30)
+    let b = checked_bench("a $word b",[word.clone()])
+    suggest(mut b.w,0)
+    let seen = ""
+    for r in b.draw().runs { if r.decoration == .Typo && r.bg == .Select && r.bold { seen.push(r.text) } }
+    assert seen == word
+}
+
+test "any other key closes the list and corrects the word by hand" {
+    let b = checked_bench("a chek b",["chek"])
+    composer.place(mut b.w.prompt,8)
+    suggest(mut b.w,0)
+    b.tap('s')
+    assert !b.w.spell.open && b.w.prompt.text() == "a cheks b" && b.w.prompt.caret() == 7
+    let c = checked_bench("a chek b",["chek"])
+    suggest(mut c.w,0)
+    c.tap(terminal.KEY_BACKSPACE)
+    assert !c.w.spell.open && c.w.prompt.text() == "a che b"
+    let d = checked_bench("a chek b",["chek"])
+    suggest(mut d.w,0)
+    d.paste("ed")
+    assert !d.w.spell.open && d.w.prompt.text() == "a cheked b"
+    // Ctrl-C closes the list and keeps the draft. Other commands go on.
+    let e = checked_bench("a chek b",["chek"])
+    suggest(mut e.w,0)
+    e.tap('c',terminal.MOD_CTRL)
+    assert !e.w.spell.open && e.w.prompt.text() == "a chek b"
+    suggest(mut e.w,0)
+    e.tap('p',terminal.MOD_CTRL)
+    assert !e.w.spell.open && e.w.menu == COMMANDS_MENU
+    // Letting go of a key is not a key.
+    let f = checked_bench("a chek b",["chek"])
+    suggest(mut f.w,0)
+    key(mut f.w,tui.KeyEvent { code:'x',kind:terminal.KEY_RELEASE })
+    assert f.w.spell.open
+}
+
+test "Esc leaves the ways to ignore first, then the list" {
+    let b = checked_bench("a chek b",["chek"])
+    suggest(mut b.w,0)
+    pick(mut b,"Ignore…")
+    assert b.w.spell.more && reads(b.draw(),"Esc Back")
+    b.tap(terminal.KEY_ESCAPE)
+    assert b.w.spell.open && !b.w.spell.more && chosen_fix(b.w) == "more"
+    b.tap(terminal.KEY_ESCAPE)
+    assert !b.w.spell.open && marked(b) == "chek"
+    // Nothing is left behind that would keep the runtime awake.
+    b.w.spell.quiet = 0
+    assert spelling_deadline(b.w) == 0
+}
+
+test "an Enter or Tab meant for the last correction does not reach the draft" {
+    for code in [terminal.KEY_ENTER,terminal.KEY_TAB] {
+        let b = checked_bench("a teh b",["teh"],"the")
+        let turns = b.w.a.outbox.len()
+        suggest(mut b.w,0)
+        b.tap(terminal.KEY_ENTER)
+        b.wait(200)
+        b.tap(code)
+        assert b.w.prompt.text() == "a the b" && b.w.a.outbox.len() == turns
+        // Held down, it never gets through.
+        for _ in 0..5 { b.wait(150); let _ = b.draw(); key(mut b.w,tui.KeyEvent { code,kind:terminal.KEY_REPEAT }) }
+        assert b.w.prompt.text() == "a the b" && b.w.a.outbox.len() == turns
+        b.wait(500)
+        if code == terminal.KEY_ENTER { b.tap(code); assert b.w.prompt.is_empty() && b.w.a.outbox.len() > turns }
+    }
+    // Typing on is never held back.
+    let c = checked_bench("a teh",["teh"],"the")
+    suggest(mut c.w,0)
+    c.tap(terminal.KEY_ENTER)
+    c.tap('!')
+    assert c.w.prompt.text() == "a the!"
+}
+
+test "the mouse works on the rows, the keys below them and the rest of the window" {
+    let b = checked_bench("teh one cna two",["teh","cna"])
+    guesses(mut b,["the","can"])
+    review(mut b)
+    b.click(.Spell(.Skip))
+    assert at_word(mut b) == "cna 2 of 2"
+    let s = b.draw()
+    let row = for h in s.hits { if h.action == .Spell(.Row) && h.index == 1 { break h.clone() } } else { paint.Hit {} }
+    mouse(mut b.w,s,terminal.MOUSE_PRESS,0,row.x,row.y)
+    assert b.w.prompt.text() == "teh one can two" && !b.w.spell.open
+    // The empty part of the list does nothing. The draft closes it.
+    let c = checked_bench("a teh b",["teh"])
+    suggest(mut c.w,0)
+    let t = c.draw()
+    let list = hit_of(t,.Spell(.List))
+    mouse(mut c.w,t,terminal.MOUSE_PRESS,0,list.x+list.w-1,list.y+list.h-1)
+    assert c.w.spell.open
+    mouse(mut c.w,t,terminal.MOUSE_PRESS,0,c.w.prompt.x,c.w.prompt.y)
+    assert !c.w.spell.open && c.w.prompt.caret() == 0
+}
+
+test "a plan has the list next to the word" {
+    let b = quiet_bench(100,30)
+    b.w.a.focus = .Editing
+    b.w.a.entries.push(session.Entry { role:.Plan,text:"x",key:"p" })
+    b.w.draft.set_text("first line\nsecond teh line\nthird")
+    schedule_spelling(mut b.w,b.now)
+    receive_spelling(mut b.w,b.w.spell.generation,session.Spelling { source:"AppKit",issues:[session.Typo { word:"teh",offset:18,guesses:["the"],ready:true }] })
+    suggest(mut b.w,0)
+    let (list,word) = list_and_word(b.draw())
+    // No room above the second line, so it stands below.
+    assert word.text == "teh" && list.y == word.y+1
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.draft.text() == "first line\nsecond the line\nthird"
+}
+
+test "a list without colors has a frame" {
+    let b = checked_bench("a teh b",["teh"])
+    b.w.prefs.set(.Theme,"Plain")
+    suggest(mut b.w,0)
+    let s = b.draw()
+    if s.theme.framed() { assert reads(s,"╭") && reads(s,"╰") }
+    s.theme.flat = true
+    fix_list(mut s,b.w,b.w.prompt,b.w.prompt.y)
+    assert reads(s,"╭") && reads(s,"╰")
+}
+
+priv fn teh(at: u64) -> session.Spelling { session.Spelling { source:"AppKit",issues:[session.Typo { word:"teh",offset:at,guesses:["the"],ready:true }] } }
+test "a comment has the list next to the word, beside the plan and alone" {
+    for cols in [100u64,160] {
+        let b = doc_bench(cols)
+        page(mut b)
+        b.w.view.cursor = 3
+        b.tap('c')
+        b.write("fix teh code")
+        schedule_spelling(mut b.w,b.now)
+        assert b.w.spell.note
+        receive_spelling(mut b.w,b.w.spell.generation,teh(4))
+        suggest(mut b.w,0)
+        let s = b.draw()
+        let (list,word) = list_and_word(s)
+        assert word.text == "teh" && (list.y == word.y+1 || list.y+list.h == word.y)
+        assert word.x-b.d.panes.dock_left >= list.x && word.x-b.d.panes.dock_left < list.x+list.w
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.note.text() == "fix the code" && b.w.feedback.writing == "Comment"
+        // The second Enter does not save the comment yet.
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.feedback.writing == "Comment"
+        b.wait(500)
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.feedback.writing.is_empty()
+    }
+}
+
+test "a side chat has its own list" {
+    for cols in [100u64,170] {
+        let b = quiet_bench(cols,30)
+        let chat = other_thread("side")
+        chat.a.side.serial = 1
+        chat.a.side.parent = "t"
+        b.d.chats.push(move chat)
+        b.d.visible = true
+        b.d.focused = true
+        let _ = b.draw()
+        b.w.prompt.set_text("main")
+        b.d.chats[0].prompt.set_text("a teh b")
+        schedule_spelling(mut b.d.chats[0],b.now)
+        receive_spelling(mut b.d.chats[0],b.d.chats[0].spell.generation,teh(2))
+        suggest(mut b.d.chats[0],0)
+        assert reads(b.draw(),"Tab Skip") && list_and_word(b.draw()).1.text == "teh"
+        b.tap(terminal.KEY_ENTER)
+        assert b.d.chats[0].prompt.text() == "a the b" && b.w.prompt.text() == "main"
+    }
+}

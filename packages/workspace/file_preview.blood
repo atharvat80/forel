@@ -1,0 +1,246 @@
+namespace desk
+
+// A linked file, shown where a diff would be. Nothing here writes to it, and
+// the editor is one key away. The runtime reads the file, because only it may.
+
+// The largest file that opens here. Anything larger goes to the editor. A file
+// of this size is laid out again in about 30 ms at worst, which a window that
+// is being resized does on every frame, and its rows take tens of megabytes.
+pub const PREVIEW_LIMIT: u64 = 524288
+// A NUL this early means that the file is not text.
+const SNIFF: u64 = 8192
+// The editor is whatever VISUAL or EDITOR names until the user names one here.
+const EDITOR_DEFAULT: str = "Automatic"
+const EDITOR_TIP: str = "Empty uses VISUAL or EDITOR.  {file} {line} {column} are filled in."
+
+// A file to show: the path as its link gave it, where that is on disk, the
+// name to show for it, and the line and column the link points at, or 0.
+pub struct Linked { link: str, path: str, label: str, line: u64 = 0, col: u64 = 0 }
+priv struct FilePage {
+    // The path as the link gave it, and where that is on disk.
+    link: str = ""
+    path: str = ""
+    // The line and column the link points at, or 0.
+    line: u64 = 0
+    col: u64 = 0
+    count: u64 = 0
+    // The row each line starts on, and the line each row is part of.
+    starts: Vec<u64> = []
+    lines: Vec<u64> = []
+    // The first frame brings the linked line into view.
+    placed: bool = false
+    // What was open before, to go back to.
+    back: View = View {}
+    back_focus: session.Focus = .Chat
+}
+
+// Whether a linked file opens here instead of in the editor.
+pub fn previews(w: Workspace) -> bool { w.prefs.value(.OpenFiles) != "Editor" }
+// The editor that the user named, or nothing to leave it to VISUAL and EDITOR.
+pub fn editor_command(w: Workspace) -> str {
+    let named = w.prefs.value(.Editor)
+    if named == EDITOR_DEFAULT { "" } else { named.trim().clone() }
+}
+
+// Asks for the editor by name. What is set now is there to change.
+priv fn ask_editor(mut w: Workspace) {
+    let now = editor_command(w)
+    open(mut w,EDITOR_MENU,[])
+    w.query.set_text(now)
+}
+// Nothing typed gives the choice back to VISUAL and EDITOR.
+priv fn name_editor(mut w: Workspace,typed: str) {
+    let old = w.prefs.clone()
+    leave_picker(mut w)
+    w.prefs.set(.Editor,if typed.is_empty() { EDITOR_DEFAULT.clone() } else { typed.clone() })
+    prefs_changed(mut w,old)
+}
+
+// The text of a file, or nothing when it is not text. Lines end in \n only.
+pub fn file_text(bytes: std.bytes.Bytes) -> Option<str> {
+    let n = bytes.len()
+    let head = paint.min(n,SNIFF)
+    if std.bytes.find_byte(bytes.view_of(),0,head,0) < head { return .None }
+    let text = bytes.to_str_range(0,n) ?? { return .None }
+    .Some(if text.contains("\r") { text.replace("\r\n","\n") } else { text })
+}
+
+// The name to show for a file: inside the project without its folder, and
+// below the home folder with ~.
+pub fn file_label(path: str,project: str,home: str) -> str {
+    if !project.is_empty() && path.starts_with("$project/") { return path[project.len()+1..].clone() }
+    if !home.is_empty() && path.starts_with("$home/") { return "~${path[home.len()..]}" }
+    path.clone()
+}
+
+// What colors the file, by the end of its name.
+priv fn file_language(path: str) -> str {
+    let name = if path.contains("/") { path[(path.rfind("/") ?? 0)+1..].clone() } else { path.clone() }
+    let dot = name.rfind(".") ?? { return "" }
+    let kind = std.text.lower(name[dot+1..])
+    match kind {
+        "hh" | "inl" => "cpp"
+        "jsonl" | "ndjson" => "json"
+        "bashrc" | "zshrc" | "profile" | "zprofile" | "bash_profile" | "zshenv" => "sh"
+        _ => kind
+    }
+}
+
+priv fn count_lines(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let n = 1u64
+    let at = std.bytes.find_byte(text,0,text.len(),'\n')
+    while at < text.len() {
+        n += 1
+        at = std.bytes.find_byte(text,at+1,text.len(),'\n')
+    }
+    n
+}
+
+// Shows a file that was read just now. False when this window has something
+// open that must not lose the keyboard, so the file still goes to the editor.
+pub fn show_file(mut w: Workspace,file: Linked,text: str) -> bool {
+    if w.passive || w.a.focus == .Editing || w.a.focus == .Confirm || !w.a.requests.is_empty() || !w.feedback.writing.is_empty() { return false }
+    // A second file leads back to where the first one was opened from.
+    let again = w.view.kind == .File
+    let expanded = w.view.expanded
+    let back_focus = if again { w.file.back_focus } else { w.a.focus }
+    let back = if again { std.mem.replace(mut w.file.back,View {}) } else { std.mem.replace(mut w.view,View {}) }
+    let body = if text.ends_with("\n") { text[0..text.len()-1].clone() } else { text.clone() }
+    w.file = FilePage { link:file.link.clone(),path:file.path.clone(),line:file.line,col:file.col,count:count_lines(body),back:move back,back_focus }
+    w.view = View { kind:.File,expanded,key:"file/${file.path}",title:file.label.clone(),text:move body }
+    w.feedback.open = false
+    w.inline_menu = .None
+    w.doc_select.selected = false
+    w.select.selecting = false
+    // The link that was under the pointer is gone from the screen.
+    w.hover_link = ""
+    w.a.focus = .File
+    if beside(w) { w.find.open = false }
+    true
+}
+
+// Back to what was open before, as it was left.
+priv fn close_file(mut w: Workspace) {
+    let page = std.mem.replace(mut w.file,FilePage {})
+    w.doc_select.selected = false
+    w.select.selecting = false
+    w.view = move page.back
+    w.a.focus = if w.view.kind == .Chat { .Chat } else { page.back_focus }
+    completion(mut w)
+}
+
+// The line of the file that a row shows, from 1. Zero in an empty file.
+priv fn file_line(w: Workspace,row: u64) -> u64 {
+    if w.file.count == 0 || row >= w.file.lines.len() { 0 } else { w.file.lines[row] }
+}
+priv fn line_row(w: Workspace,line: u64) -> u64 {
+    if w.file.starts.is_empty() { return 0 }
+    w.file.starts[paint.min(paint.max(line,1),w.file.starts.len())-1]
+}
+
+// Lays the file out for a width. The lines at the top and under the cursor
+// stay where they are when the width changes.
+priv fn lay_file(mut w: Workspace,width: u64) {
+    if w.view.doc.key == w.view.key && w.view.doc.width == width { return }
+    let had = w.view.doc.key == w.view.key && !w.file.lines.is_empty()
+    let cursor = file_line(w,w.view.cursor)
+    let top = file_line(w,w.view.top)
+    let rows: Vec<paint.Row> = []
+    if w.file.count == 0 { rows.push(paint.line("This file is empty",.Muted)) }
+    else { transcript.source(mut rows,w.view.text,file_language(w.file.path),width,.Base) }
+    w.file.starts.clear()
+    w.file.lines.clear()
+    for i in 0..rows.len() {
+        if !rows[i].wrapped { w.file.starts.push(i) }
+        w.file.lines.push(w.file.starts.len())
+    }
+    w.view.doc = review.Document { key:w.view.key.clone(),width,rows:move rows }
+    w.doc_select.selected = false
+    w.select.selecting = false
+    if had {
+        w.view.cursor = line_row(w,cursor)
+        w.view.top = line_row(w,top)
+    }
+}
+
+// Opens the file in the editor at the line the cursor is on. The column of the
+// link only means something on its own line.
+priv fn edit_file(mut w: Workspace) {
+    if w.view.kind != .File { return }
+    let line = file_line(w,w.view.cursor)
+    w.ask(.Open { link:paint.file_link(w.file.link,line,if line == w.file.line { w.file.col } else { 0u64 }),editor:true })
+}
+
+priv fn file_key(mut w: Workspace,c: u32) {
+    // A key can arrive before the first frame, or before one at a new width.
+    let n = doc_width(w)
+    lay_file(mut w,n)
+    if doc_move(mut w,c) { w.file.placed = true; return }
+    if c == terminal.KEY_ESCAPE || c == 'q' { close_doc(mut w) }
+    else if c == 'e' || c == terminal.KEY_ENTER { edit_file(mut w) }
+    else if c == 'g' && w.file.line > 0 { w.file.placed = false }
+    else if c == 'z' { expand_view(mut w) }
+    else if c == 'y' { copy(mut w) }
+    else if c == terminal.KEY_TAB { let _ = tab_doc(mut w) }
+}
+
+priv fn file_actions(mut s: paint.Scene,w: Workspace,y: u64) {
+    s.action_bar(y)
+    let open = if s.cols < 52 { " e Editor " } else { " e Open in editor " }
+    s.shortcut(1,y,open,.EditFile,.Text,.Panel)
+    let at = 2+paint.width(open)+1
+    let back = if w.file.line > 0 { "g Line ${w.file.line}" } else { "" }
+    for hint in [if beside(w) { "Tab Reply" } else { "" },back,"y Copy","Esc Back"] {
+        if hint.is_empty() || at+paint.width(hint)+2 > s.cols { continue }
+        s.key_label(at,y,paint.width(hint),hint,.Muted,.Panel)
+        at += paint.width(hint)+3
+    }
+}
+
+priv fn file_screen(mut s: paint.Scene,mut w: Workspace,bottom: u64) {
+    let digits = paint.max(3,paint.width("${w.file.count}"))
+    // The numbers stand where a diff has its gutter, so the text begins at the
+    // same column as the selection expects.
+    let margin = digits-1
+    let width = paint.max(8,paint.sub(s.cols,7+margin))
+    let h = bottom-4
+    w.view.width = width
+    w.view.margin = margin
+    w.view.height = h
+    w.doc_left = margin
+    lay_file(mut w,width)
+    let n = w.view.doc.rows.len()
+    w.view.cursor = paint.min(w.view.cursor,paint.sub(n,1))
+    if !w.file.placed {
+        w.file.placed = true
+        if w.file.line > 0 {
+            w.view.cursor = line_row(w,w.file.line)
+            // A little of what comes before it helps to see where it is.
+            w.view.top = paint.sub(w.view.cursor,h/3)
+        }
+    }
+    scroll_page(mut w,w.view.cursor,false)
+    let end = doc_end(w)
+    let x = 4+margin
+    doc_title(mut s,w,ui.tokens.fit(w.view.title,paint.sub(s.cols,30),.Left),if w.file.count == 0 { "" } else { "${file_line(w,w.view.cursor)} / ${w.file.count}" })
+    s.hit(x,2,width,.DocSelect,0,h)
+    paint.scrollbar(mut s,"document",x+width,2,h,end+h,w.view.top,.Base)
+    let typing = reading_focus(w)
+    for j in 0..paint.min(h,n-w.view.top) {
+        let i = w.view.top+j
+        let line = file_line(w,i)
+        let linked = line > 0 && line == w.file.line
+        let surface: paint.Ink = if linked { .Panel } else { .Base }
+        if linked { s.fill(1,j+2,x+width-1,1,.Panel) }
+        paint.row(mut s,w.view.doc.rows[i],x,j+2,width,surface)
+        if line > 0 && !w.view.doc.rows[i].wrapped {
+            let number = "$line"
+            s.put(2+digits-paint.width(number),j+2,paint.width(number),number,if linked { .Accent } else { .Muted },surface,linked)
+        }
+        if i == w.view.cursor { s.put(0,j+2,1,paint.FOCUS,if typing { .Bright } else { .Edge },if typing { .Select } else { .Base },true) }
+    }
+    if w.doc_select.selected { draw_doc_selection(mut s,w,width) }
+    if !w.a.hint.is_empty() { hint_bar(mut s,bottom-2,w.a.hint) }
+    file_actions(mut s,w,bottom-1)
+}

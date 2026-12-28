@@ -1,0 +1,340 @@
+namespace desk
+
+priv fn texts(p: Panel) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in p.lines { out.push(if r.visual.parts.is_empty() { r.label.clone() } else { paint.row_text(r.visual) }) }
+    out
+}
+priv fn shows(p: Panel,text: str) -> bool { for t in texts(p) { if t.contains(text) { return true } }; false }
+
+test "the sessions pane names the project once and keeps Settings in reach" {
+    let w = fixture()
+    let d = Sides {}
+    let s = windows(mut w,mut d,172,36)
+    let projects = 0u64
+    for r in s.runs { if r.text == "relay" { projects += 1 } }
+    assert projects == 1 && has(s,"fix/reconnect") && has(s,"Shortcuts")
+    let _ = panel_mouse(mut w,mut d,s,terminal.MOUSE_PRESS,0,4,35)
+    assert w.menu == SETTINGS_MENU
+    dismiss(mut w)
+    let narrow = windows(mut w,mut d,90,30)
+    click(mut w,hit_of(narrow,.Settings),0)
+    assert w.menu == SETTINGS_MENU
+}
+
+test "recent sessions are grouped by local day" {
+    let w = create(prefs.defaults(),false)
+    let day = 86400u64
+    w.a.midnight = 1000*day*1000
+    w.a.now_ms = w.a.midnight+36000000
+    for (id,at) in [("a",1000*day+60),("b",1000*day-60),("c",997*day),("d",900*day)] {
+        w.a.info.recent.push(session.Choice { label:"Chat $id",description:"",value:id.clone(),updated:at })
+    }
+    let d = Sides {}
+    let p = sessions_panel(w,d,32)
+    let order: Vec<str> = []
+    for t in texts(p) { if t == "Today" || t == "Yesterday" || t == "Last 7 days" || t == "Older" { order.push(t.clone()) } }
+    assert std.text.join(order,",") == "Today,Yesterday,Last 7 days,Older"
+    // Group labels are never a stop for the keyboard.
+    for i in 0..p.lines.len() { assert !p.lines[pane_cursor(p,i,false)].title && !p.lines[pane_cursor(p,i,true)].title }
+}
+
+// Where each section that is always there stands.
+priv fn fixed_rows(p: Panel) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for key in ["tokens","agents","access","details"] { out.push(pane_row(p,"section",key)) }
+    out
+}
+
+test "the session's folder keeps whole names from its end" {
+    assert short_folder("/work/relay",19) == "/work/relay"
+    assert short_folder("/Users/someone/Working/forel-studio",19) == "…/forel-studio"
+    assert short_folder("/Users/someone/Working/forel-studio",22) == "…/Working/forel-studio"
+    assert paint.width(short_folder("/work/a-folder-with-a-very-long-name",19)) <= 19
+}
+
+test "Agents follow Context, and Session names each of its rows" {
+    let w = fixture()
+    let d = Sides {}
+    let _ = windows(mut w,mut d,160,54)
+    let rows = fixed_rows(d.panes.right)
+    for i in 1..rows.len() { assert rows[i-1] < rows[i] }
+    let folder = d.panes.right.lines[pane_row(d.panes.right,"copy-path")].clone()
+    assert folder.label.starts_with("Folder") && folder.label.ends_with(w.a.project)
+    let thread = d.panes.right.lines[pane_row(d.panes.right,"thread-actions")].clone()
+    assert thread.label.starts_with("Thread") && thread.label.ends_with("Actions ${paint.FOCUS}")
+    activate(mut w,mut d,folder)
+    assert w.copying() == w.a.project
+}
+
+test "a command that starts, prints and ends moves nothing in the panes" {
+    let b = quiet_bench(160,48)
+    b.d.mains.push(other_thread("two",false))
+    b.w.a.busy = true
+    b.w.a.turn_id = "u"
+    let _ = b.draw()
+    let left = texts(b.d.panes.left).len()
+    let right = texts(b.d.panes.right)
+    let command = session.Entry { role:.Tool,title:"make test",kind:.CommandExecution,running:true }
+    b.w.a.entries.push(command.clone())
+    b.w.a.version += 1
+    b.d.mains[0].a.busy = true
+    b.d.mains[0].a.entries.push(move command)
+    for text in ["","one\ntwo\n"] {
+        b.w.a.entries[0].text = text.clone()
+        b.d.mains[0].a.entries[b.d.mains[0].a.entries.len()-1].text = text.clone()
+        b.w.a.version += 1
+        let _ = b.draw()
+        assert texts(b.d.panes.left).len() == left && texts(b.d.panes.right) == right
+        for p in [b.d.panes.left.clone(),b.d.panes.right.clone()] { assert !shows(p,"make test") && !shows(p,"two\n") }
+    }
+    b.w.a.entries[0].running = false
+    b.d.mains[0].a.busy = false
+    b.w.a.version += 1
+    let _ = b.draw()
+    assert texts(b.d.panes.left).len() == left && texts(b.d.panes.right) == right
+}
+
+test "sections that come and go stay below the ones that are always there" {
+    let b = quiet_bench(160,48)
+    b.w.a.busy = true
+    b.w.a.turn_id = "u"
+    let _ = b.draw()
+    let before = fixed_rows(b.d.panes.right)
+    for i in 1..before.len() { assert before[i] > before[i-1] }
+    b.w.a.entries.push(session.Entry { role:.Progress,text:"steps",steps:[session.ProgressStep { step:"Fix the parser",status:"inProgress" }] })
+    b.w.a.entries.push(session.Entry { role:.Changes,text:"changes",changes:[session.FileChange { path:"src/one.ts",added:1 }] })
+    b.w.a.queued.push(session.Queued { text:"Then ship it",kind:.Code })
+    b.w.a.version += 1
+    for paused in [false,true] {
+        b.w.a.queue_paused = paused
+        let _ = b.draw()
+        let p = b.d.panes.right
+        assert fixed_rows(p) == before
+        let last = before[3]
+        for key in ["progress","files","queue"] { let at = pane_row(p,"section",key); assert at > last && at < p.lines.len(); last = at }
+    }
+    // The first reply and a compaction fill in rows that were there already.
+    b.w.a.usage = session.Usage { context:.Some(5000),capacity:.Some(20000),total:.Some(5000) }
+    let _ = b.draw()
+    assert fixed_rows(b.d.panes.right) == before && shows(b.d.panes.right,"5k of 20k")
+    b.w.a.usage.context = .None
+    let _ = b.draw()
+    assert fixed_rows(b.d.panes.right) == before && shows(b.d.panes.right,"Updating…")
+}
+
+test "limits show on the page, and in the pane once one runs low and forget a window that has reset" {
+    let w = live_composer()
+    w.a.now_ms = 1000000
+    w.a.ledger.signin = "chatgpt"
+    let p = Panel { collapsed:["tokens"] }
+    usage_panel(mut p,w,30)
+    assert p.lines.len() == 1
+    engine.receive(mut w.a,"{\"method\":\"account/rateLimits/updated\",\"params\":{\"rateLimits\":{\"primary\":{\"usedPercent\":42.4,\"windowDurationMins\":300,\"resetsAt\":4600},\"secondary\":{\"usedPercent\":91,\"windowDurationMins\":10080,\"resetsAt\":200000}}}}")
+    p.lines.clear()
+    usage_panel(mut p,w,30)
+    assert p.lines.len() == 2 && shows(p,"Weekly limit") && shows(p,"91%, 2d") && !shows(p,"5h")
+    let page = row_texts(usage_rows(w,80))
+    assert page.contains("5h ") && page.contains("42%") && page.contains("resets in 1h") && page.contains("91%") && page.contains("resets in 2d")
+    engine.receive(mut w.a,"{\"method\":\"account/rateLimits/updated\",\"params\":{\"rateLimits\":{\"primary\":{\"usedPercent\":50,\"windowDurationMins\":300,\"resetsAt\":4600},\"secondary\":null}}}")
+    assert w.a.limits.len() == 2 && w.a.limits[0].used == 50
+    w.a.now_ms = 5000000
+    let later = row_texts(usage_rows(w,80))
+    assert later.contains(" 0%") && !later.contains("50%")
+    for t in texts(p) { assert paint.width(t) <= 30 }
+}
+
+test "context growth records each turn and marks the change" {
+    let w = live_composer()
+    for size in [100u64,300] {
+        w.a.busy = true
+        w.a.turn_id = "u$size"
+        w.a.usage.context = .Some(size)
+        engine.receive(mut w.a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"${w.a.thread_id}\",\"turn\":{\"id\":\"u$size\",\"status\":\"completed\"}}}")
+    }
+    assert w.a.growth.len() == 2
+    let rows = usage_rows(w,30)
+    assert row_texts(rows).contains("█") && row_texts(rows).contains("latest +200")
+    for r in rows { assert paint.width(paint.row_text(r)) <= 30 }
+    w.a.growth = [900,100]
+    assert row_texts(usage_rows(w,60)).contains("latest −800")
+}
+
+test "tall windows open quiet sections until the user folds them" {
+    let w = fixture()
+    let d = Sides {}
+    let _ = windows(mut w,mut d,172,34)
+    assert d.panes.right.collapsed.contains("details")
+    let s = windows(mut w,mut d,172,60)
+    assert !d.panes.right.collapsed.contains("details") && has(s,"Codex defaults") && !has(s,"inherited")
+    let _ = windows(mut w,mut d,172,34)
+    assert d.panes.right.collapsed.contains("details")
+    for i in 0..d.panes.right.lines.len() { if d.panes.right.lines[i].value == "details" { d.panes.focus = "right"; let row = d.panes.right.lines[i].clone(); activate(mut w,mut d,row); break } }
+    let _ = windows(mut w,mut d,172,60)
+    let _ = windows(mut w,mut d,172,34)
+    assert !d.panes.right.collapsed.contains("details")
+}
+
+test "every pane row fits its pane at every width" {
+    for cols in [140u64,160,200,240] {
+        for rows in [20u64,44,60] {
+            let w = fixture()
+            let d = Sides {}
+            let _ = windows(mut w,mut d,cols,rows)
+            let room = d.panes.dock_right-1-4
+            for t in texts(d.panes.right) { assert paint.width(t) <= room }
+        }
+    }
+}
+
+test "a long session name stays inside its pane and reads in full on the bottom line" {
+    let w = live_composer()
+    let name = "Rewrite the importer so that every malformed row is reported once"
+    w.a.info.recent.push(session.Choice { label:name.clone(),description:"",value:"old",updated:5 })
+    let d = Sides {}
+    let _ = windows(mut w,mut d,150,36)
+    let edge = d.panes.dock_left
+    let row = for i in 0..d.panes.left.lines.len() { if d.panes.left.lines[i].value == "old" { break i } } else { 0u64 }
+    assert edge > 0 && row > 0
+    let plain = windows(mut w,mut d,150,36)
+    assert !has(plain,name)
+    d.panes.left.hover = row+1
+    let s = windows(mut w,mut d,150,36)
+    let shown = 0u64
+    for r in s.runs {
+        if r.text == name { assert r.x >= edge && r.y == 35; shown += 1 }
+        else if r.x < edge && r.text.contains("Rewrite") { assert r.x+r.w <= edge }
+    }
+    assert shown == 1
+    // The keyboard's marker shows it too.
+    d.panes.left.hover = 0
+    d.panes.focus = "left"
+    d.panes.left.cursor = row
+    assert has(windows(mut w,mut d,150,36),name)
+}
+
+test "a session title covers the footer controls across both chats" {
+    for split in [false,true] {
+        let b = quiet_bench(if split { 170u64 } else { 108 },26)
+        b.w.a.tag = "Investigate the flaky websocket reconnect test"
+        if split {
+            let chat = live_composer()
+            chat.a.thread_id = "side"
+            chat.a.side.serial = 1
+            chat.a.side.parent = "t"
+            chat.a.side.phase = .Open
+            b.d.chats.push(move chat)
+            b.d.current = 0
+            b.d.visible = true
+            b.w.a.busy = true
+        }
+        let _ = b.draw()
+        let row = pane_row(b.d.panes.left,"thread","t")
+        let edge = b.d.panes.dock_left
+        assert edge > 0 && (!split || b.d.divider > 0)
+        for keyboard in [false,true] {
+            if keyboard { b.d.panes.focus = "left"; b.d.panes.left.cursor = row }
+            else { b.d.panes.left.hover = row+1 }
+            let s = b.draw()
+            let y = s.rows-1
+            for x in edge..b.cols-b.d.panes.dock_right {
+                assert s.at(x-edge,y).action == .SessionName
+                for kind in [terminal.MOUSE_PRESS,terminal.MOUSE_RELEASE] {
+                    let ev = terminal.Event.Mouse { kind,button:0,col:x.to_u32(),row:y.to_u32(),mods:0,sub_x:0,sub_y:0 }
+                    dispatch(mut b.w,mut b.d,s,ev,std.bytes.Bytes.new())
+                }
+                assert !b.w.a.planning && b.w.menu.is_empty() && !b.w.a.stopping && !b.d.focused
+            }
+        }
+        let s = b.draw()
+        let _ = panel_mouse(mut b.w,mut b.d,s,terminal.MOUSE_PRESS,0,4,s.rows-1)
+        assert b.w.menu == SETTINGS_MENU
+    }
+}
+
+test "headers identify the thread on both sides of the Sessions dock threshold" {
+    for cols in [36u64,80,104,105] {
+        let b = quiet_bench(cols,24)
+        b.w.project = "a long project name"
+        b.w.a.branch = "long-work-in-progress-branch"
+        b.w.a.tag = "Thread B"
+        let s = b.draw()
+        let title = hit_of(s,.ThreadActions)
+        assert title.w > 0 && reads(s,"Thread B")
+        assert s.at(title.x,title.y).action == .ThreadActions
+    }
+}
+
+test "a drawer uses both edges and defers hidden transcript layout" {
+    for cols in [79u64,80,104] {
+        let b = quiet_bench(cols,24)
+        chord(mut b,'i')
+        let layouts = b.w.history.layout
+        b.w.a.entries.push(session.Entry { role:.Assistant,text:"While the drawer is open" })
+        b.w.a.version += 1
+        let s = b.draw()
+        assert b.d.panes.drawer && b.w.history.layout == layouts
+        assert panel_at(b.d.panes,cols,0) == "right" && panel_at(b.d.panes,cols,cols-1) == "right"
+        let _ = panel_mouse(mut b.w,mut b.d,s,terminal.MOUSE_PRESS,0,cols-4,0)
+        assert reads(b.draw(),"While the drawer is open") && !b.d.panes.drawer
+    }
+}
+
+test "narrow commands explain the selection and prefix hints name hidden panes" {
+    let b = quiet_bench(48,14)
+    palette(mut b.w)
+    b.write("goal")
+    let s = b.draw()
+    assert reads(s,"View or set the current goal") && reads(s,"pause|resume|clear") && reads(s,"Tab Insert")
+    let w = fixture()
+    let hint = prefix_hint(w,80)
+    assert hint.contains("b Sessions") && hint.contains("i Inspector") && hint.contains("Esc Cancel")
+}
+
+test "an approval behind a drawer starts its guard only when visible" {
+    let b = bench(80,24)
+    chord(mut b,'i')
+    b.ask(RUN)
+    b.wait(1500)
+    let s = b.draw()
+    assert b.d.panes.drawer && !b.w.guard.drawn && !ready(b.w)
+    assert reads(s,"Needs input") && requests_deadline(b.w,b.d) == 0
+    b.tap(terminal.KEY_ESCAPE)
+    assert b.w.guard.drawn && !ready(b.w) && requests_deadline(b.w,b.d) == b.now+SECOND
+}
+
+test "the open session's name goes on to a second row that acts as the first" {
+    let w = fixture()
+    let d = Sides {}
+    let s = windows(mut w,mut d,108,26)
+    let row = pane_row(d.panes.left,"thread",w.a.thread_id)
+    let lines = texts(d.panes.left)
+    let room = d.panes.dock_left-1-4
+    assert d.panes.dock_left > 0 && lines[row].ends_with("Fix reconnect") && lines[row+1].trim() == "handling"
+    assert paint.width(lines[row]) <= room && paint.width(lines[row+1]) <= room
+    // All of it shows, so the bottom line has nothing to add.
+    assert d.panes.left.lines[row+1].continuation && d.panes.left.lines[row].full.is_empty()
+    // Both rows are one thing to point at and to choose.
+    let y = s.header_height+1+row-d.panes.left.top
+    for dy in [0u64,1] {
+        let _ = panel_mouse(mut w,mut d,s,terminal.MOUSE_MOVE,0,4,y+dy)
+        assert d.panes.left.hover == row+1
+    }
+    d.panes.focus = "left"
+    d.panes.left.cursor = row
+    let _ = panel_key(mut w,mut d,tui.KeyEvent { code:terminal.KEY_DOWN },10)
+    assert d.panes.left.cursor > row+1
+    // A name too long for two rows is cut on the second, and still reads in full below.
+    w.a.tag = "Investigate the flaky websocket reconnect test"
+    d.panes.focus = ""
+    let _ = windows(mut w,mut d,108,26)
+    let long = texts(d.panes.left)
+    assert long[row].ends_with("Investigate the") && long[row+1].ends_with("…") && paint.width(long[row+1]) <= room
+    assert d.panes.left.lines[row].full == w.a.tag
+    // Other sessions keep one row each, and so does this one in a short window.
+    let rows = d.panes.left.lines.len()
+    let _ = windows(mut w,mut d,108,19)
+    let short = texts(d.panes.left)
+    let at = pane_row(d.panes.left,"thread",w.a.thread_id)
+    assert short[at].ends_with("…") && !d.panes.left.lines[at+1].continuation && rows > 0
+}

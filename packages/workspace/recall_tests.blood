@@ -1,0 +1,159 @@
+namespace desk
+
+priv fn long_talk(n: u64) -> Workspace {
+    let w = live_composer()
+    w.a.entries.clear()
+    for i in 0..n { say_next(mut w,"question $i") }
+    w
+}
+priv fn say_next(mut w: Workspace,text: str) {
+    w.a.entries.push(session.Entry { role:.User,text:text.clone(),turn:"t${w.a.entries.len()}" })
+    w.a.entries.push(session.Entry { role:.Assistant,text:"answer" })
+    w.a.version += 1
+}
+// Another conversation opened from the one in front, which it replaces.
+priv fn open_next(mut w: Workspace,mut d: Sides) {
+    let next = long_talk(0)
+    hand_down(mut w,mut next)
+    std.mem.swap(mut w,mut next)
+    d.mains.push(move next)
+}
+
+test "walking through prompts reads the conversation once, until it changes" {
+    let w = long_talk(500)
+    for _ in 0..100 { press(mut w,terminal.KEY_UP) }
+    assert w.prompt.text() == "question 400" && w.prompts.reads == 1
+    for _ in 0..50 { press(mut w,terminal.KEY_DOWN) }
+    assert w.prompt.text() == "question 450" && w.prompts.reads == 1
+    // A new prompt joins at the end of the same walk.
+    say_next(mut w,"the newest")
+    for _ in 0..50 { press(mut w,terminal.KEY_DOWN) }
+    assert w.prompt.text() == "the newest" && w.prompts.reads == 2
+    press(mut w,terminal.KEY_DOWN)
+    assert w.prompt.is_empty()
+}
+
+test "tabs opened from a long conversation share its prompts" {
+    let w = long_talk(300)
+    let d = Sides {}
+    for i in 0..10 {
+        open_next(mut w,mut d)
+        assert past(mut w).len() == 300 && prompt_at(w,0) == "question 0"
+        // Every other one is opened from the tab before, not from the first.
+        if i%2 == 0 { switch_open(mut w,mut d,0) }
+    }
+    let kept = w.log.pieces.len()
+    for piece in w.log.pieces { kept += piece.list.len() }
+    assert kept == 301
+    for other in d.mains { assert other.log.pieces.is_empty() }
+}
+
+test "each tab recalls its own past, whatever the others do later" {
+    let w = long_talk(2)
+    let d = Sides {}
+    open_next(mut w,mut d)
+    // The same words twice in a row are one entry, across tabs as well.
+    say_next(mut w,"question 1")
+    say_next(mut w,"/help me")
+    say_next(mut w,"!not a command")
+    w.a.entries.push(session.Entry { role:.Tool,shell:true,original:"ls -a",text:"" })
+    say_next(mut w,"last")
+    let mine: Vec<str> = ["question 0","question 1","//help me"," !not a command","!ls -a","last"]
+    assert past(mut w) == mine
+    open_next(mut w,mut d)
+    assert past(mut w) == mine
+    // The middle one goes back a step and on from there.
+    switch_open(mut w,mut d,1)
+    assert past(mut w) == mine
+    let _ = w.a.entries.pop()?
+    let _ = w.a.entries.pop()?
+    w.a.version += 1
+    assert past(mut w).len() == 5
+    open_next(mut w,mut d)
+    assert past(mut w).len() == 5
+    switch_open(mut w,mut d,d.mains.len()-1)
+    say_next(mut w,"another way")
+    open_next(mut w,mut d)
+    let list = past(mut w)
+    assert list.len() == 6 && list[5] == "another way"
+    for i in 0..d.mains.len() {
+        switch_open(mut w,mut d,i)
+        let n = past(mut w).len()
+        assert n == 2 || n == 5 || n == 6
+        if n == 6 { let last = prompt_at(w,5); assert last == "last" || last == "another way" }
+    }
+}
+
+test "the list of earlier messages has each one once, the newest first" {
+    let w = long_talk(3)
+    say_next(mut w,"question 1")
+    prompt_history(mut w)
+    let names: Vec<str> = []
+    for item in w.items { names.push(item.value.clone()) }
+    assert names == ["question 1","question 2","question 0"]
+}
+
+priv fn sent_with(mut w: Workspace,text: str,image: str,skill: str) {
+    say_next(mut w,text)
+    let i = w.a.entries.len()-2
+    w.a.entries[i].images = [image.clone()]
+    if !skill.is_empty() { w.a.entries[i].skills = [session.Choice { label:"check",description:"",value:skill.clone() }] }
+}
+
+test "an earlier prompt comes with its own pictures and skills, and undo returns the draft" {
+    let w = long_talk(0)
+    sent_with(mut w,"use $$check here","/a.png","/a/SKILL.md")
+    sent_with(mut w,"look","/b.png","")
+    w.a.attachments = ["/draft.png"]
+    press(mut w,terminal.KEY_UP)
+    assert w.prompt.text() == "look" && w.a.attachments == ["/b.png"]
+    press(mut w,terminal.KEY_UP)
+    assert w.a.attachments == ["/a.png"] && w.a.mentioned.len() == 1 && w.a.mentioned[0].value == "/a/SKILL.md"
+    press(mut w,terminal.KEY_DOWN)
+    assert w.prompt.text() == "look" && w.a.attachments == ["/b.png"] && w.a.mentioned.is_empty()
+    // The end of the walk is where it began.
+    press(mut w,terminal.KEY_DOWN)
+    assert w.prompt.is_empty() && w.a.attachments == ["/draft.png"]
+    // From the list, over a draft that has text.
+    w.prompt.set_text("half a thought")
+    use_prompt(mut w,"use $$check here")
+    assert w.a.attachments == ["/a.png"] && w.a.mentioned.len() == 1
+    press(mut w,'z',terminal.MOD_CTRL)
+    reconcile_skills(mut w)
+    assert w.prompt.text() == "half a thought" && w.a.attachments == ["/draft.png"] && w.a.mentioned.is_empty()
+    press(mut w,'y',terminal.MOD_CTRL)
+    reconcile_skills(mut w)
+    assert w.prompt.text() == "use $$check here" && w.a.attachments == ["/a.png"] && w.a.mentioned.len() == 1
+}
+
+test "undo keeps apart two skills of one name" {
+    let w = long_talk(0)
+    sent_with(mut w,"use $$check here","/a.png","/a/SKILL.md")
+    w.prompt.set_text("try $$check")
+    w.a.mentioned = [session.Choice { label:"check",description:"",value:"/b/SKILL.md" }]
+    use_prompt(mut w,"use $$check here")
+    assert w.a.mentioned.len() == 1 && w.a.mentioned[0].value == "/a/SKILL.md"
+    press(mut w,'z',terminal.MOD_CTRL)
+    reconcile_skills(mut w)
+    assert w.prompt.text() == "try $$check" && w.a.mentioned.len() == 1 && w.a.mentioned[0].value == "/b/SKILL.md"
+}
+
+test "a later conversation recalls pictures too, but none without a file" {
+    let w = long_talk(0)
+    let d = Sides {}
+    sent_with(mut w,"look[attachment]","/b.png","")
+    sent_with(mut w,"inline","blob:1/2","")
+    open_next(mut w,mut d)
+    press(mut w,terminal.KEY_UP)
+    assert w.prompt.text() == "inline" && w.a.attachments.is_empty()
+    press(mut w,terminal.KEY_UP)
+    assert w.prompt.text() == "look" && w.a.attachments == ["/b.png"]
+}
+
+test "an export holds the plan Codex wrote until your changes are sent" {
+    let w = live_composer()
+    w.a.entries = [session.Entry { role:.Plan,key:"plan/1",original:"Recorded",text:"Unsent",edited:true,status:.Completed }]
+    assert as_markdown(w).contains("Recorded") && !as_markdown(w).contains("Unsent")
+    w.a.entries[0].submitted = true
+    assert as_markdown(w).contains("Unsent")
+}

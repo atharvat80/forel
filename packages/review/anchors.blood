@@ -1,0 +1,137 @@
+namespace review
+
+pub fn target(d: Document,at: u64,left: bool) -> session.Comment {
+    let c = session.Comment { key: d.key.clone(),version: d.version }
+    if at >= d.rows.len() { return c }
+    if d.key.starts_with("plan/") {
+        let r = d.rows[at]
+        if r.end > r.start && r.end <= d.text.len() {
+            c.position = r.start
+            c.quote = d.text[r.start..r.end].clone()
+            c.side = "plan"
+            c.revision = d.revision
+        }
+    } else if at < d.lines.len() {
+        let line = d.lines[d.lines[at].head]
+        if line.old == 0 && line.new_line == 0 { return c }
+        let before = line.new_line == 0 || left && line.old > 0
+        c.path = if before { line.old_path.clone() } else { line.path.clone() }
+        c.comparison = line.comparison.clone()
+        c.context = line.context.clone()
+        c.side = if before { "old" } else { "new" }
+        c.position = if before { line.old } else { line.new_line }
+        c.quote = if before { line.left.clone() } else { line.right.clone() }
+    }
+    c
+}
+
+pub fn matches(c: session.Comment,d: Document,i: u64) -> bool {
+    if c.key != d.key || c.outdated || c.resolved { return false }
+    if c.side == "plan" {
+        if i >= d.rows.len() { return false }
+        let r = d.rows[i]
+        return c.revision == d.revision && r.start == c.position && r.end > r.start && r.end <= d.text.len() && d.text[r.start..r.end] == c.quote
+    }
+    if i >= d.lines.len() { return false }
+    let line = d.lines[d.lines[i].head]
+    if !same_file(c,line) { return false }
+    if c.side == "old" { line.old == c.position && line.left == c.quote }
+    else { line.new_line == c.position && line.right == c.quote }
+}
+
+// Comments out of sight because the file on this row is folded.
+pub fn hidden(d: Document,k: u64,comments: Vec<session.Comment>) -> u64 {
+    if k >= d.files.len() || !d.shut[k] { return 0 }
+    let count = 0u64
+    for c in comments { if c.key == d.key && !c.outdated && !c.resolved && same_file(c,d.lines[d.files[k]]) { count += 1 } }
+    count
+}
+
+priv fn same_file(c: session.Comment,line: Line) -> bool {
+    c.comparison == line.comparison && (if c.side == "old" { line.old_path == c.path } else { line.path == c.path })
+}
+
+pub fn locate(c: session.Comment,d: Document) -> Option<u64> {
+    for i in 0..d.lines.len() {
+        if d.lines[i].head == i && c.context == d.lines[i].context && matches(c,d,i) { return .Some(i) }
+    }
+    .None
+}
+
+// The position that a comment would have on this row, if the row holds its quote.
+priv fn quoted_at(c: session.Comment,d: Document,i: u64) -> Option<u64> {
+    if c.side == "plan" {
+        let r = d.rows[i]
+        return if r.end <= r.start || r.end > d.text.len() || d.text[r.start..r.end] != c.quote { .None } else { .Some(r.start) }
+    }
+    let line = d.lines[i]
+    // The rows of a wrapped line are one line, not several alike.
+    if line.head != i || line.old == 0 && line.new_line == 0 || !same_file(c,line) { return .None }
+    if c.side == "old" && line.left == c.quote { .Some(line.old) }
+    else if c.side == "new" && line.right == c.quote { .Some(line.new_line) }
+    else { .None }
+}
+// A moved quote is safe to reattach only if there is one matching block
+// or patch line. Duplicate matches remain visible for manual review.
+pub fn reconcile(mut c: session.Comment,d: Document) {
+    let found = false
+    let pos = 0u64
+    let context = ""
+    let count = if c.side == "plan" { d.rows.len() } else { d.lines.len() }
+    for i in 0..count {
+        let at = quoted_at(c,d,i) ?? { continue }
+        if c.side == "plan" && found && pos == at { continue }
+        pos = at
+        if c.side != "plan" { context = d.lines[i].context.clone() }
+        if c.version == d.version && pos == c.position { found = true; break }
+        if found { c.outdated = true; c.checked = false; return }
+        found = true
+    }
+    c.outdated = !found
+    if found {
+        c.version = d.version
+        c.position = pos
+        c.context = move context
+    } else { c.checked = false }
+}
+
+// Keep the block's full range for comment reconciliation and a separate
+// source position for the editor. Continuation rows may begin after Markdown
+// syntax, or have no literal source (e.g. a rendered diagram).
+priv fn plan_offsets(mut d: Document) {
+    let block = 0u64
+    let at = 0u64
+    for r in d.rows {
+        if r.spacer || r.end <= r.start || r.end > d.text.len() {
+            d.offsets.push(at)
+            continue
+        }
+        if r.start != block || d.offsets.is_empty() {
+            block = r.start
+            at = block
+        } else if at < r.end {
+            let rendered = paint.row_text(r).trim()
+            let first = rendered.find(" ") ?? rendered.len()
+            if first > 0 {
+                let source = d.text[at..r.end]
+                let delta = source.find(rendered) ?? (source.find(rendered[0..first]) ?? 0)
+                at += delta
+            }
+        }
+        d.offsets.push(at)
+        if at < r.end { at = std.text.next_grapheme(d.text,at) }
+    }
+}
+
+pub fn offset(d: Document,i: u64) -> u64 {
+    if i < d.offsets.len() { d.offsets[i] } else { 0u64 }
+}
+
+pub fn row_for(d: Document,at: u64) -> u64 {
+    let row = 0u64
+    for i in 0..d.offsets.len() {
+        if d.offsets[i] > at { break }
+        if !d.rows[i].spacer { row = i }
+    }
+    row
+}

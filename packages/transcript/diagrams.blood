@@ -1,0 +1,112 @@
+namespace transcript
+
+pub struct Chart {
+    source: str
+    preview: Vec<str>
+}
+pub struct DiagramView { owner: str,offset: u64,chart: u64,raw: bool = false }
+pub struct Diagrams {
+    images: Images = Images {}
+    views: Vec<DiagramView> = []
+    viewer_raw: bool = false
+    height: u64 = 1
+    charts: Vec<Chart> = []
+    // Sources that are no flowchart, so they are not tried again on each reflow.
+    // They take no room from the charts. The oldest gives way.
+    failed: Vec<str> = []
+    oldest: u64 = 0
+    expanded: u64 = 0
+    scroll: u64 = 0
+    pan: u64 = 0
+    widest: u64 = 0
+    lines: u64 = 0
+}
+const MOST_CHARTS: u64 = 128
+const MOST_FAILED: u64 = 128
+
+priv fn closed_fence(text: str,span: md.Span) -> bool {
+    if span.end > text.len() || span.start >= span.end { return false }
+    let raw = text[span.start..span.end].trim()
+    let last = raw.rfind("\n") ?? 0
+    if last == 0 { return false }
+    let close = raw[last+1..].clone().replace(">","").trim()
+    if close.len() < 3 { return false }
+    let c = close.byte(0)
+    if c != '`' && c != '~' { return false }
+    for i in 0..close.len() { if close.byte(i) != c { return false } }
+    let first = raw.find("\n") ?? 0
+    let start = std.bytes.find_byte(raw,0,first,c)
+    let end = start
+    while end < first && raw.byte(end) == c { end += 1 }
+    end-start >= 3 && close.len() >= end-start
+}
+
+// The chart for a source, unless it has none or every place is in use.
+priv fn chart_for(mut book: Diagrams,source: str) -> Option<u64> {
+    for i in 0..book.charts.len() { if book.charts[i].source == source { return .Some(i) } }
+    for old in book.failed { if old == source { return .None } }
+    let place = if book.charts.len() < MOST_CHARTS { book.charts.len() } else { unused(book) ?? { return .None } }
+    let chart = Chart { source:source.clone(),preview:diagrams.render(source) }
+    if chart.preview.is_empty() {
+        if book.failed.len() < MOST_FAILED { book.failed.push(source.clone()) }
+        else { book.failed[book.oldest] = source.clone(); book.oldest = (book.oldest+1)%MOST_FAILED }
+        return .None
+    }
+    if place == book.charts.len() { book.charts.push(move chart) } else { book.charts[place] = move chart }
+    .Some(place)
+}
+// A chart that no view shows any more. Views stay where they are, because rows
+// and the open viewer know them by number.
+priv fn unused(book: Diagrams) -> Option<u64> {
+    let used = Vec.filled(book.charts.len(),false)
+    for view in book.views { used[view.chart] = true }
+    for i in 0..used.len() { if !used[i] { return .Some(i) } }
+    .None
+}
+
+priv fn diagram(mut out: Vec<paint.Row>,source: str,w: u64,mut book: Diagrams,owner: str,offset: u64,end: u64 = 0) {
+    if source.len() > diagrams.MAX_SOURCE { code(mut out,source,"mermaid",w,end); return }
+    let index = chart_for(mut book,source) ?? { code(mut out,source,"mermaid",w,end); return }
+    let chart = book.charts[index]
+    let too_wide = for line in chart.preview { if paint.width(line) > w { break true } } else { false }
+    let view = for i in 0..book.views.len() {
+        if book.views[i].owner == owner && book.views[i].offset == offset { break i }
+    } else { book.views.len() }
+    if view == book.views.len() { book.views.push(DiagramView { owner:owner.clone(),offset,chart:index }) }
+    else { book.views[view].chart = index }
+    let raw = book.views[view].raw
+    let r = paint.Row { surface: .Panel, action: .Diagram, index:view, source:raw, overflow: too_wide }
+    r.add("  Mermaid",.Muted)
+    out.push(move r)
+    if raw || too_wide { code(mut out,source,"",w,end) }
+    else {
+        for line in chart.preview { out.push(paint.line(line,.Blue,.Panel)) }
+    }
+}
+
+pub fn expanded(mut book: Diagrams,width: u64,height: u64) -> Vec<paint.Row> {
+    let rows: Vec<paint.Row> = []
+    if book.expanded == 0 || book.expanded > book.views.len() { return rows }
+    book.height = height
+    let chart = book.charts[book.views[book.expanded-1].chart]
+    if book.viewer_raw { code(mut rows,chart.source,"",width) }
+    else {
+        book.widest = 0
+        for line in chart.preview { book.widest = paint.max(book.widest,paint.width(line)) }
+        book.pan = paint.min(book.pan,paint.sub(book.widest,width))
+        for line in chart.preview {
+            let start = 0u64
+            let x = 0u64
+            while start < line.len() && x < book.pan {
+                let next = std.text.next_grapheme(line,start)
+                x += paint.width(line[start..next])
+                start = next
+            }
+            let shown = line[start..].clone()
+            rows.push(paint.line(shown,.Blue,.Panel))
+        }
+    }
+    book.lines = rows.len()
+    book.scroll = paint.min(book.scroll,paint.sub(rows.len(),height))
+    rows
+}

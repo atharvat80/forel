@@ -1,0 +1,379 @@
+namespace engine
+
+// Codex lists the decisions valid for each request. Offer only those, and
+// name the whole rule so a broad approval is never hidden behind a short key.
+const CANCEL: str = "{\"decision\":\"cancel\"}"
+
+// As it would be typed, so it is clear where one argument ends. A rule with
+// several lines is not offered, as in Codex.
+priv fn shell_words(words: std.json.Value) -> Option<str> {
+    let safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_@%+=:,./-"
+    let out: Vec<str> = []
+    for i in 0..words.len() {
+        let word = (words.at(i) ?? .Null).as_str() ?? { return .None }
+        if word.contains("\n") || word.contains("\r") { return .None }
+        let plain = !word.is_empty()
+        for k in 0..word.len() { if word.byte(k) > 127 || std.bytes.find_byte(safe,0,safe.len(),word.byte(k)) == safe.len() { plain = false } }
+        out.push(if plain { word.clone() } else { "'${word.replace("'","'\\''")}'" })
+    }
+    if out.is_empty() || out[0] == "''" { .None } else { .Some(std.text.join(out," ")) }
+}
+// Each rule keeps a key and a name of its own, and with them its own answer.
+priv fn lasting_rule(mut pending: session.Pending,label: str,about: str,result: str) {
+    let n = 1u64
+    for choice in pending.choices { if choice.name.starts_with("prefix") { n += 1 } }
+    if n > 9 { return }
+    pending.fields.push(session.ApprovalField { label:if n == 1 { "Always rule" } else { "Rule $n" },value:about.clone() })
+    pending.choices.push(session.Decision { key:if n == 1 { "p" } else { "$n" },name:if n == 1 { "prefix" } else { "prefix/$n" },
+        label:if n == 1 { label.clone() } else { "Always allow rule $n" },result:"{\"decision\":$result}" })
+    if n != 2 { return }
+    for field in mut pending.fields { if field.label == "Always rule" { field.label = "Rule 1" } }
+    for choice in mut pending.choices { if choice.name == "prefix" { choice.label = "Always allow rule 1" } }
+}
+// An answer that also covers later requests.
+priv fn offer_rule(mut pending: session.Pending,option: std.json.Value) {
+    if option.get_view("acceptWithExecpolicyAmendment") is .Some(rule) {
+        let words = rule.get("execpolicy_amendment") ?? .Null
+        if shell_words(words) is .Some(prefix) { lasting_rule(mut pending,"Always allow this prefix","Commands starting with: $prefix",option.encode()) }
+        return
+    }
+    if option.get_view("applyNetworkPolicyAmendment") is .Some(rule) {
+        let change = rule.get("network_policy_amendment") ?? .Null
+        let host = field(change,"host")
+        let action = field(change,"action")
+        if host.is_empty() { return }
+        if action == "allow" { lasting_rule(mut pending,"Always allow this host","Network access to: $host",option.encode()) }
+        else if action == "deny" && !offers(pending,"block") {
+            pending.fields.push(session.ApprovalField { label:"Block rule",value:"No network access to: $host" })
+            pending.choices.push(session.Decision { key:"b",name:"block",label:"Always block this host",result:"{\"decision\":${option.encode()}}",refuses:true })
+        }
+    }
+}
+priv fn approval_choices(mut pending: session.Pending,params: std.json.Value,file: bool) {
+    if file {
+        // As in Codex, refusing an edit stops the turn so the user can redirect it.
+        pending.decline = CANCEL
+        pending.choices.push(session.Decision { key:"a",name:"session",label:"Allow these files this session",
+            result:"{\"decision\":\"acceptForSession\"}" })
+        return
+    }
+    let offered = params.get("availableDecisions") ?? .Null
+    if !offered.is_array() { return }
+    let once = false
+    let decline = false
+    let stop = false
+    for i in 0..offered.len() {
+        let option = offered.at(i) ?? .Null
+        let name = option.as_str() ?? ""
+        if name == "accept" { once = true; continue }
+        if name == "decline" { decline = true; continue }
+        if name == "cancel" { stop = true; continue }
+        if name == "acceptForSession" {
+            pending.choices.push(session.Decision { key:"a",name:"session",label:"Allow this session",
+                result:"{\"decision\":\"acceptForSession\"}" })
+            continue
+        }
+        offer_rule(mut pending,option)
+    }
+    if !once { pending.accept = "" }
+    if stop && !decline { pending.decline = CANCEL }
+    else if stop { pending.choices.push(session.Decision { key:"c",name:"cancel",label:"Decline and stop",result:CANCEL,once:true,refuses:true }) }
+}
+pub fn offers(q: session.Pending,name: str) -> bool { for choice in q.choices { if choice.name == name { return true } }; false }
+
+// Grant exactly what was requested, for this turn or this session.
+priv fn permission_grant(mut pending: session.Pending,params: std.json.Value) -> bool {
+    let wanted = params.get("permissions") ?? .Null
+    if !wanted.is_object() || wanted.len() == 0 { return false }
+    let parts: Vec<str> = []
+    for key in ["network","fileSystem"] {
+        let value = wanted.get(key) ?? .Null
+        if !value.is_null() { parts.push("\"$key\":${value.encode()}") }
+    }
+    if parts.is_empty() { return false }
+    let granted = "{${std.text.join(parts,",")}}"
+    pending.details = field(params,"reason")
+    if pending.details.is_empty() { pending.details = "Codex needs access outside its sandbox" }
+    pending.accept = "{\"permissions\":$granted,\"scope\":\"turn\"}"
+    pending.allows = "Allow this turn"
+    pending.decline = "{\"permissions\":{},\"scope\":\"turn\"}"
+    pending.choices.push(session.Decision { key:"s",name:"strict",label:"This turn, Codex reviews each use",
+        result:"{\"permissions\":$granted,\"scope\":\"turn\",\"strictAutoReview\":true}",once:true })
+    pending.choices.push(session.Decision { key:"a",name:"session",label:"Allow this session",
+        result:"{\"permissions\":$granted,\"scope\":\"session\"}" })
+    true
+}
+
+// What a plain field may say about itself, as in Codex. A field that says
+// anything else, such as that it is a password, is not one we can show.
+priv fn plain_field(schema: std.json.Value) -> bool {
+    let known = "type title description default format minLength maxLength minimum maximum enum enumNames oneOf".split(" ")
+    let formats = "email uri date date-time".split(" ")
+    if schema.get_view("format") is .Some(format) { if !formats.contains(format.as_str() ?? "") { return false } }
+    if schema is .Object { keys,values } {
+        for i in 0..keys.len() { if !known.contains(keys[i]) { return false } }
+        return true
+    }
+    false
+}
+
+// A limit as the number it was written as, "" without one, or nothing when it
+// is not a limit that can be checked.
+priv fn limit(schema: std.json.Value,key: str,length: bool) -> Option<str> {
+    if schema.get_view(key) is .None { return .Some("") }
+    let value = schema.get(key) ?? .Null
+    let whole = value.as_u64() is .Some(_)
+    let finite = value.as_f64() is .Some(_) && (value.as_f64() ?? 0.0).is_finite()
+    if value is .Number { value:n } { if if length { whole } else { finite } { return .Some(n.text.clone()) } }
+    .None
+}
+priv fn form_field(name: str,schema: std.json.Value,required: bool) -> Option<session.FormField> {
+    let kind = field(schema,"type")
+    let f = session.FormField { name:name.clone(),kind:kind.clone(),optional:!required }
+    if kind == "string" {
+        f.low = limit(schema,"minLength",true) ?? { return .None }
+        f.high = limit(schema,"maxLength",true) ?? { return .None }
+        // An empty answer cannot be sent, and a choice has no length of its own.
+        if required && f.high == "0" { return .None }
+        if !(f.low.is_empty() && f.high.is_empty()) && (schema.get_view("enum") is .Some(_) || schema.get_view("oneOf") is .Some(_)) { return .None }
+    } else if kind == "number" || kind == "integer" {
+        f.low = limit(schema,"minimum",false) ?? { return .None }
+        f.high = limit(schema,"maximum",false) ?? { return .None }
+    }
+    if !f.low.is_empty() && !f.high.is_empty() && below(f.high,f.low) { return .None }
+    .Some(move f)
+}
+// Integers are compared exactly. A float cannot tell the largest ones apart.
+priv fn below(a: str,b: str) -> bool {
+    let i: Option<i64> = try std.json.decode<i64>(a)
+    let j: Option<i64> = try std.json.decode<i64>(b)
+    if i is .Some(x) && j is .Some(y) { return x < y }
+    let m: Option<u64> = try std.json.decode<u64>(a)
+    let n: Option<u64> = try std.json.decode<u64>(b)
+    if m is .Some(x) && n is .Some(y) { return x < y }
+    (std.json.decode<f64>(a) ?? 0.0) < (std.json.decode<f64>(b) ?? 0.0)
+}
+priv fn lengthy(n: str) -> str { if n == "1" { "1 character" } else { "$n characters" } }
+// What the user has to know before typing. Anything typed has a character.
+priv fn limit_note(f: session.FormField) -> str {
+    let length = f.kind == "string"
+    let low = if length && (f.low == "0" || f.low == "1") { "" } else { f.low.clone() }
+    let high = if length && !f.high.is_empty() { lengthy(f.high) } else { f.high.clone() }
+    if !low.is_empty() && !high.is_empty() { return if f.low == f.high { "Exactly $high" } else { "From $low to $high" } }
+    if !low.is_empty() { return "At least ${if length { lengthy(low) } else { low.clone() }}" }
+    if high.is_empty() { "" } else { "At most $high" }
+}
+// Why this value cannot be sent, or "". Length is counted in characters, as
+// JSON Schema does.
+priv fn limit_issue(f: session.FormField,text: str) -> str {
+    let length = f.kind == "string"
+    let n = if length { "${characters(text)}" } else { text.clone() }
+    let short = !f.low.is_empty() && below(n,f.low)
+    if !short && (f.high.is_empty() || !below(f.high,n)) { return "" }
+    let edge = if short { f.low.clone() } else { f.high.clone() }
+    let word = if short { "At least" } else { "At most" }
+    if length { "$word ${lengthy(edge)}, not $n" } else { "$word $edge" }
+}
+
+priv fn form_question(name: str,schema: std.json.Value,required: bool) -> Option<session.Question> {
+    if !plain_field(schema) { return .None }
+    let limits = limit_note(form_field(name,schema,required) ?? { return .None })
+    let title = field(schema,"title")
+    let note = field(schema,"description")
+    let text = if title.is_empty() { name.clone() } else { move title }
+    if !note.is_empty() { text.push("\n$note") }
+    if !limits.is_empty() { text.push("\n$limits") }
+    if !required { text.push("\nOptional") }
+    let choices: Vec<session.Choice> = []
+    let kind = field(schema,"type")
+    if kind == "boolean" {
+        choices.push(session.Choice { label:"Yes",description:"" })
+        choices.push(session.Choice { label:"No",description:"" })
+    } else if kind == "string" {
+        let list = schema.get("enum") ?? .Null
+        for i in 0..list.len() {
+            let value = list.at(i) ?? .Null
+            choices.push(session.Choice { label:value.as_str() ?? "",description:"" })
+        }
+        let named = schema.get("oneOf") ?? .Null
+        for i in 0..named.len() {
+            let value = named.at(i) ?? .Null
+            choices.push(session.Choice { label:field(value,"const"),description:field(value,"title") })
+        }
+        // Without a value to pick, the field could take anything typed.
+        if choices.is_empty() && (schema.get_view("enum") is .Some(_) || schema.get_view("oneOf") is .Some(_)) { return .None }
+        for choice in choices { if choice.label.trim().is_empty() { return .None } }
+    } else if kind != "number" && kind != "integer" { return .None }
+    .Some(session.Question { id:name.clone(),question:move text,isSecret:.None,options:if choices.is_empty() { .None } else { .Some(move choices) } })
+}
+
+// What tells one tool call from another. A server can name the parameters that
+// are fit to show, and those take the place of the raw ones.
+priv const SHOWN: u64 = 8
+priv fn tool_fields(mut pending: session.Pending,meta: std.json.Value) {
+    let rows: Vec<session.ApprovalField> = []
+    let named = meta.get("tool_params_display") ?? .Null
+    for i in 0..named.len() {
+        let one = named.at(i) ?? .Null
+        let name = field(one,"name").trim().clone()
+        let label = field(one,"display_name").trim().clone()
+        if name.is_empty() || one.get_view("value") is .None { continue }
+        rows.push(session.ApprovalField { label:if label.is_empty() { name } else { label },value:tool_value(one.get("value") ?? .Null) })
+    }
+    let raw = meta.get("tool_params") ?? .Null
+    if rows.is_empty() && raw is .Object { keys,values } {
+        for i in 0..keys.len() { rows.push(session.ApprovalField { label:keys[i].clone(),value:tool_value(values[i]) }) }
+    }
+    let left = if rows.len() > SHOWN { rows.len()-SHOWN } else { 0u64 }
+    rows.truncate(SHOWN)
+    for row in mut rows { row.label = shortened(row.label,60); pending.fields.push(row.clone()) }
+    if left > 0 { pending.fields.push(session.ApprovalField { label:"Not shown",value:"$left more in the raw request" }) }
+}
+priv fn tool_value(value: std.json.Value) -> str { shortened(value.as_str() ?? value.encode(),200) }
+priv fn shortened(text: str,limit: u64) -> str {
+    let words: Vec<str> = []
+    for word in text.replace("\n"," ").replace("\r"," ").replace("\t"," ").split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    let line = std.text.join(words," ")
+    if characters(line) <= limit { line } else { "${first_characters(line,limit-1)}…" }
+}
+priv fn keeps(meta: std.json.Value,scope: str) -> bool {
+    let list = meta.get("persist") ?? .Null
+    if list.as_str() is .Some(one) { return one == scope }
+    for i in 0..list.len() { if ((list.at(i) ?? .Null).as_str() ?? "") == scope { return true } }
+    false
+}
+priv fn may_cancel(mut pending: session.Pending,meta: str = "null") {
+    pending.choices.push(session.Decision { key:"c",name:"cancel",label:"Cancel this request",result:"{\"action\":\"cancel\",\"content\":null,\"_meta\":$meta}",once:true,refuses:true })
+}
+
+// A page is only opened over https, and by a name that shows whose it is. One
+// from Codex's own apps has to be a page of ChatGPT.
+priv fn page_host(url: str) -> str {
+    if !std.text.lower(url).starts_with("https://") || url.len() > 4096 { return "" }
+    for i in 0..url.len() { if url.byte(i) <= ' ' || url.byte(i) == 127 || url.byte(i) == '\\' { return "" } }
+    let end = 8u64
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    let host = std.text.lower(url[8..end])
+    // A name in another script can pass for a familiar one.
+    for i in 0..host.len() { if host.byte(i) > 127 || host.byte(i) == '@' { return "" } }
+    let port = host.rfind(":") ?? host.len()
+    if host.starts_with("[") { host } else { host[0..port].clone() }
+}
+priv fn may_visit(server: str,environment: str,url: str) -> bool {
+    let host = page_host(url)
+    if server != "codex_apps" || !environment.is_empty() { return !host.is_empty() }
+    for own in ["chatgpt.com","chatgpt-staging.com"] { if host == own || host.ends_with(".$own") { return true } }
+    false
+}
+
+// Turns the fields of a form into questions. False when it has one that cannot
+// be asked here, or that it needs and does not describe.
+priv fn read_form(mut pending: session.Pending,fields: std.json.Value,required: std.json.Value,asks: str) -> bool {
+    let .Object { keys,values } = fields else { return false }
+    let needed: Vec<str> = []
+    for i in 0..required.len() { let name = required.at(i) ?? .Null; needed.push((name.as_str() ?? "").clone()) }
+    // It would be sent without a value it says it cannot do without.
+    for name in needed { if fields.get_view(name) is .None { return false } }
+    for i in 0..keys.len() {
+        let q = form_question(keys[i],values[i],needed.contains(keys[i])) ?? { return false }
+        if i == 0 { q.question = "$asks\n\n${q.question}" }
+        pending.form.push(form_field(keys[i],values[i],needed.contains(keys[i])) ?? { return false })
+        pending.questions.push(move q)
+    }
+    true
+}
+
+// An MCP server may ask for a plain confirmation, a few simple values or a
+// visit to a page. A request that cannot be answered here is still shown, so
+// that it is the user who turns it down.
+// `pending` says who asks. The rest of it is filled in here.
+priv fn on_elicitation(mut a: session.App,params: std.json.Value,line: str,move pending: session.Pending) {
+    let mode = field(params,"mode")
+    let schema = params.get("requestedSchema") ?? .Null
+    let server = field(params,"serverName")
+    let message = field(params,"message")
+    let meta = params.get("_meta") ?? .Null
+    let environment = field(params,"environmentId")
+    let decline = "{\"action\":\"decline\",\"content\":null,\"_meta\":null}"
+    pending.title = "Allow $server?"
+    pending.details = message.clone()
+    pending.raw = std.json.format_pretty(line) ?? line.clone()
+    pending.accept = "{\"action\":\"accept\",\"content\":{},\"_meta\":null}"
+    pending.decline = decline.clone()
+    if !environment.is_empty() { pending.fields.push(session.ApprovalField { label:"Environment",value:environment.clone() }) }
+    let visit = mode == "url" && may_visit(server,environment,field(params,"url"))
+    if visit || mode == "openai/userVerification" { ask_elsewhere(mut a,params,server,visit,move pending); return }
+    // Codex's own terminal declines the OpenAI kinds of form too.
+    if mode != "form" {
+        a.outbox.push("{\"id\":${pending.id},\"result\":$decline}")
+        session.notice(mut a,if mode == "url" { "Declined a link from $server that is not safe to open." } else { "Declined a request from $server that needs the Codex TUI. Use /codex to answer it." })
+        return
+    }
+    let asks = "$server${if environment.is_empty() { "" } else { " in $environment" }}: $message"
+    let required = schema.get("required") ?? .Null
+    let valid = read_form(mut pending,schema.get("properties") ?? .Null,required,asks)
+    if pending.details.is_empty() { pending.details = "The server gave no reason" }
+    if !valid {
+        without_form(mut pending,required.len() > 0)
+    } else if pending.questions.is_empty() {
+        let call = field(meta,"codex_approval_kind") == "mcp_tool_call"
+        if call { tool_fields(mut pending,meta) }
+        if keeps(meta,"session") { pending.choices.push(session.Decision { key:"a",name:"session",label:"Allow this session",result:accepted("session") }) }
+        if keeps(meta,"always") { pending.choices.push(session.Decision { key:"p",name:"prefix",label:if call { "Always allow this tool" } else { "Always allow" },result:accepted("always") }) }
+        may_cancel(mut pending,if call { "{\"codex_approval_cancellation_reason\":\"user\"}" } else { "null" })
+    }
+    ask_user(mut a,pending)
+}
+// As in Codex, it can go without the fields that nothing here can show.
+priv fn without_form(mut pending: session.Pending,needed: bool) {
+    pending.questions.clear()
+    pending.form.clear()
+    if needed { pending.accept = "" }
+    pending.allows = "Accept without optional fields"
+    pending.fields.push(session.ApprovalField { label:"Its form",value:if needed { "Asks for something Forel cannot show, and cannot go without it. Decline here to answer it in stock Codex with /codex." }
+        else { "Has optional fields that Forel cannot show. Stock Codex may, with /codex." } })
+    may_cancel(mut pending)
+}
+// The answer is on a page to open, or not something that Forel can give.
+priv fn ask_elsewhere(mut a: session.App,params: std.json.Value,server: str,visit: bool,move pending: session.Pending) {
+    pending.accept = ""
+    may_cancel(mut pending)
+    if visit {
+        pending.title = "$server wants you to open a page"
+        pending.link = field(params,"url")
+        pending.fields.push(session.ApprovalField { label:"Link",value:pending.link.clone() })
+        pending.choices.push(session.Decision { key:"o",name:"open",label:"Open the page",result:"open",once:true })
+    } else {
+        pending.title = "$server wants to verify that it is you"
+        pending.details = "${field(params,"title")}\n${field(params,"description")}".trim().clone()
+        pending.fields.push(session.ApprovalField { label:"Not possible",value:"Only stock Codex can verify you. Decline here, open it with /codex and ask again." })
+    }
+    if pending.details.is_empty() { pending.details = "The server gave no reason" }
+    ask_user(mut a,pending)
+}
+priv fn accepted(scope: str) -> str { "{\"action\":\"accept\",\"content\":{},\"_meta\":{\"persist\":\"$scope\"}}" }
+priv fn ask_user(mut a: session.App,move pending: session.Pending) {
+    defer_question(mut a)
+    if !pending.questions.is_empty() {
+        let turn = pending.approval_turn.clone()
+        session.record_questions(mut a,mut pending,turn)
+    }
+    a.requests.push(move pending)
+    a.bell = true
+    a.prefix = false
+}
+
+priv fn form_result(q: session.Pending,answers: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..q.form.len() {
+        let text = if i < answers.len() { answers[i].trim().clone() } else { "" }
+        let kind = q.form[i].kind
+        if text.is_empty() && q.form[i].optional { continue }
+        if kind == "string" && q.questions[i].options is .Some(options) && option_index(q.questions[i],text) is .Some(j) { text = options[j].label.clone() }
+        let value = if kind == "boolean" { if std.text.lower(text) == "yes" { "true" } else { "false" } }
+            else if kind == "number" || kind == "integer" { text.clone() }
+            else { std.json.encode(text) }
+        parts.push("${std.json.encode(q.form[i].name)}:$value")
+    }
+    "{\"action\":\"accept\",\"content\":{${std.text.join(parts,",")}},\"_meta\":null}"
+}

@@ -1,0 +1,43 @@
+namespace desk
+
+test "only a pet with a place on screen is wanted" {
+    let w = detailed()
+    let d = Sides {}
+    w.pets.bundled.clear()
+    let _ = windows(mut w,mut d,60,16,1)
+    assert wanted_bundled(w).is_empty()
+    let _ = windows(mut w,mut d,80,24,2)
+    assert wanted_bundled(w) == "Codex"
+    // The list shows the selected one, and the one beside the composer waits.
+    pet_picker(mut w)
+    let _ = windows(mut w,mut d,80,24,3)
+    assert w.pet.placed.len() == 1 && w.pet.placed[0] == w.items[w.order[w.selected]].value
+    press(mut w,terminal.KEY_DOWN)
+    let _ = windows(mut w,mut d,80,24,3)
+    assert w.pet.placed.len() == 1 && w.pet.placed[0] != "Codex"
+    press(mut w,terminal.KEY_ESCAPE)
+    // Without real pictures the list has one only in a tall window.
+    w.pets.pixels = false
+    pet_picker(mut w)
+    let _ = windows(mut w,mut d,80,24,4)
+    assert w.pet.placed.is_empty()
+    let _ = windows(mut w,mut d,80,40,5)
+    assert !w.pet.placed.is_empty()
+}
+
+test "a custom pet is decoded only where it can be seen" {
+    let w = detailed()
+    let d = Sides {}
+    w.pets.custom = [CustomPet { id:"mochi",name:"Mochi",tracks:[Track { frames:[0],ms:[1000] }] }]
+    w.prefs = prefs.load("",["mochi"])
+    w.prefs.set(.Pet,"custom:mochi")
+    let _ = windows(mut w,mut d,60,16,1)
+    assert wanted_pets(w).is_empty()
+    let _ = windows(mut w,mut d,80,24,2)
+    assert wanted_pets(w) == [0u64]
+    // A drawer covers the whole conversation.
+    d.panes.drawer = true
+    d.panes.focus = "left"
+    let _ = windows(mut w,mut d,60,24,3)
+    assert wanted_pets(w).is_empty()
+}

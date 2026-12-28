@@ -1,0 +1,572 @@
+namespace engine
+
+priv fn value_or_empty(s: Option<str>) -> str {
+    if s is .Some(v) { v.clone() } else { "" }
+}
+
+// Codex sends whole contents for a new or deleted file and hunks for an
+// update. Write all three as one unified diff.
+priv fn unified(change: Change) -> str {
+    let detail = change.kind ?? .Null
+    let kind = field(detail,"type")
+    let moved = field(detail,"move_path")
+    let path = change.path
+    let target = if moved.is_empty() { path.clone() } else { move moved }
+    let out = "diff --git a/$path b/$target\n"
+    if (kind == "add" || kind == "delete") && !change.diff.starts_with("@@") {
+        let lines = change.diff.split("\n")
+        if !lines.is_empty() && lines[lines.len()-1].is_empty() { lines.truncate(lines.len()-1) }
+        let n = lines.len()
+        out.push(if kind == "add" { "--- /dev/null\n+++ b/$path\n@@ -0,0 +1,$n @@\n" } else { "--- a/$path\n+++ /dev/null\n@@ -1,$n +0,0 @@\n" })
+        let sign = if kind == "add" { "+" } else { "-" }
+        for line in lines { out.push("$sign$line\n") }
+        return out
+    }
+    if !change.diff.starts_with("--- ") { out.push("--- a/$path\n+++ b/$target\n") }
+    out.push(change.diff)
+    if !out.ends_with("\n") { out.push("\n") }
+    out
+}
+
+priv fn patch_text(changes: Vec<Change>) -> str {
+    let s = ""
+    for change in changes { s.push(unified(change)) }
+    s
+}
+
+priv fn stamp(mut a: session.App,i: u64,ms: u64) {
+    if ms > 0 && ms != a.entries[i].started {
+        a.entries[i].started = ms
+        a.entries[i].time = ""
+    }
+}
+
+// MCP and dynamic tools can mix text with large inline images and audio.
+// Show readable content and media markers, keeping transport metadata out.
+priv fn tool_text(item: Item) -> str {
+    if item.error is .Some(err) { return err.message.clone() }
+    let result = item.result ?? .Null
+    let parts = item.contentItems ?? result.get("content") ?? .Null
+    let text = content_text(parts)
+    if text.is_empty() {
+        let structured = result.get("structuredContent") ?? .Null
+        if !structured.is_null() { return structured.encode() }
+    }
+    text
+}
+
+priv fn content_text(parts: std.json.Value) -> str {
+    let text = ""
+    for i in 0..parts.len() {
+        let part = parts.at(i) ?? .Null
+        let line = field(part,"text")
+        if line.is_empty() {
+            let kind = field(part,"type")
+            if kind == "image" || kind == "inputImage" || kind == "input_image" { line = "[image]" }
+            else if kind == "audio" || kind == "inputAudio" || kind == "input_audio" { line = "[audio]" }
+            else if kind == "resource" || kind == "resource_link" { line = "[resource]" }
+            else { line = part.as_str() ?? "" }
+        }
+        if line.is_empty() { continue }
+        if !text.is_empty() { text.push("\n") }
+        text.push(line)
+    }
+    text
+}
+
+// Images in tool results or messages. Remote ones are left alone, so opening
+// an old conversation never contacts a server.
+priv fn content_images(parts: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        if out.len() == 16 { break }
+        let part = parts.at(i) ?? .Null
+        let kind = field(part,"type")
+        if kind == "localImage" {
+            let path = field(part,"path")
+            if !path.is_empty() { out.push(path.clone()) }
+        } else if kind == "image" || kind == "inputImage" || kind == "input_image" {
+            let data = field(part,"data")
+            let url = field(part,"url")
+            if url.is_empty() { url = field(part,"imageUrl") }
+            if url.is_empty() { url = field(part,"image_url") }
+            if !data.is_empty() { out.push("data:,$data") }
+            else if url.starts_with("data:image/") && url.contains(";base64,") { out.push(url.clone()) }
+        }
+    }
+    out
+}
+
+priv fn content_skills(parts: std.json.Value) -> Vec<session.Choice> {
+    let out: Vec<session.Choice> = []
+    for i in 0..parts.len() {
+        let part = parts.at(i) ?? .Null
+        if field(part,"type") == "skill" && !field(part,"path").is_empty() { out.push(session.Choice { label:field(part,"name"),description:"",value:field(part,"path") }) }
+    }
+    out
+}
+
+priv fn question_titles(mut text: str,list: Vec<AsyncQuestion>) {
+    for q in list {
+        if !text.contains(q.title) {
+            if !text.is_empty() { text.push("\n\n") }
+            text.push(q.title)
+        }
+    }
+}
+
+// A time that Codex gave wins over one that is only our guess.
+priv fn stamp_known(mut a: session.App,i: u64,ms: u64,at: u64) { if ms > 0 || a.entries[i].started == 0 { stamp(mut a,i,at) } }
+priv fn on_item(mut a: session.App, item: Item, done: bool,start: u64 = 0,end: u64 = 0, fallback: u64 = 0) {
+    let ms = item.startedAtMs ?? start
+    let at = if ms > 0 { ms } else { fallback }
+    match item.r#type {
+        "subAgentActivity" => {
+            let agent = value_or_empty(item.agentThreadId)
+            if (item.kind ?? "") == "started" && !agent.is_empty() { agent_group(mut a,agent) }
+            agent_item(mut a,item,a.entries.len())
+        }
+        "reasoning" => {
+            let text = reasoning_text(item)
+            // An empty completion can close an already streamed summary.
+            let i = if text.is_empty() { session.find_entry(a,item.id,.Reasoning) ?? { return } }
+                else { session.entry_index(mut a,item.id,.Reasoning) }
+            stamp_known(mut a,i,ms,at)
+            if !text.is_empty() { a.entries[i].text = move text }
+            a.entries[i].running = !done
+            if done { a.entries[i].ended = item.completedAtMs ?? end }
+        }
+        "contextCompaction" => on_compaction(mut a,item.id,done,at)
+        "userMessage" => {
+            if item.clientId is .Some(client) && !client.is_empty() { return }
+            spoken_turn(mut a,item)
+            if a.turn_start < a.entries.len() && a.entries[a.turn_start].role == .User && ms > 0 { stamp(mut a,a.turn_start,ms) }
+        }
+        "agentMessage" => {
+            let i = session.entry_index(mut a, item.id, .Assistant)
+            stamp_known(mut a,i,ms,at)
+            fill_message(mut a,i,item,done)
+        }
+        "plan" => {
+            session.update_proposal(mut a, item.id, value_or_empty(item.text), done)
+            let i = session.entry_index(mut a,item.id,.Plan)
+            stamp_known(mut a,i,ms,at)
+        }
+        _ => {
+            if item.r#type == "exitedReviewMode" && done {
+                a.entries.push(session.Entry { role: .Assistant, id: item.id.clone(), started: at, text: value_or_empty(item.review) })
+            } else { on_tool(mut a,item,done,ms,end) }
+        }
+    }
+}
+priv fn fill_message(mut a: session.App,i: u64,item: Item,done: bool) {
+    if done && !a.entries[i].question_seen && (item.delivery ?? "") == "async" && item.questions is .Some(questions) {
+        a.entries[i].question_seen = !questions.is_empty()
+        if !questions.is_empty() { receive_questions(mut a,item.id,questions) }
+    }
+    // Unknown for older models, which then read as answers throughout.
+    if item.phase is .Some(phase) { a.entries[i].aside = phase == "commentary" }
+    if item.text is .Some(text) {
+        if done || a.entries[i].text.is_empty() { a.entries[i].text = text.clone() }
+    }
+    if a.entries[i].question_seen && item.questions is .Some(list) {
+        a.entries[i].text = without_questions(a.entries[i].text,list)
+    }
+}
+priv fn on_tool(mut a: session.App,item: Item,done: bool,ms: u64,end: u64) {
+    let title = tool_title(item) ?? { return }
+    let delegates = item.r#type == "collabAgentToolCall"
+    if delegates && (item.tool ?? "") == "spawnAgent" && (item.status ?? "") != "failed" {
+        // The receiver is known only once the spawn completes.
+        let ids = item.receiverThreadIds ?? []
+        for id in ids { if !id.is_empty() && id != a.thread_id { agent_group(mut a,id) } }
+        agent_item(mut a,item,a.entries.len())
+        return
+    }
+    let i = session.entry_index(mut a, item.id, .Tool)
+    if delegates { agent_item(mut a,item,i+1) }
+    project_tool(mut a.entries[i],item,move title,done,ms,end)
+    session.stash(mut a.blobs,mut a.entries[i])
+}
+
+// Shared presentation fields for live items and read-only history. Neither
+// helper knows about the active thread, agent ownership or pending questions.
+priv fn tool_title(item: Item) -> Option<str> {
+    let kind = item.r#type
+    let title = ""
+    if kind == "commandExecution" {
+        title = value_or_empty(item.command)
+    } else if kind == "fileChange" {
+        title = "File changes"
+    } else if kind == "mcpToolCall" || kind == "dynamicToolCall" {
+        title = value_or_empty(item.server)
+        if !title.is_empty() { title.push(" / ") }
+        title.push(value_or_empty(item.tool))
+    } else if kind == "collabAgentToolCall" {
+        title = "Agent  "
+        title.push(value_or_empty(item.tool))
+    } else if kind == "webSearch" {
+        title = "Search  "
+        title.push(value_or_empty(item.query))
+    } else if kind == "imageView" {
+        title = "Viewed  "
+        title.push(value_or_empty(item.path))
+    } else if kind == "imageGeneration" {
+        title = "Generated image"
+    } else {
+        return .None
+    }
+    .Some(move title)
+}
+
+// Codex's words for the state and the type of an item are read here and
+// nowhere else. One that this program does not know is kept as it came.
+pub fn entry_status(word: str) -> session.Status {
+    match word {
+        "" => .None
+        "completed" => .Completed
+        "inProgress" => .InProgress
+        "failed" => .Failed
+        "declined" => .Declined
+        "interrupted" => .Interrupted
+        "cancelled" => .Cancelled
+        "running" => .Running
+        "partial" => .Partial
+        "sending" => .Sending
+        "accepted" => .Accepted
+        "sealed" => .Sealed
+        "unconfirmed" => .Unconfirmed
+        _ => .Other(word.clone())
+    }
+}
+pub fn entry_kind(word: str) -> session.Kind {
+    match word {
+        "" => .None
+        "commandExecution" => .CommandExecution
+        "fileChange" => .FileChange
+        "mcpToolCall" => .McpToolCall
+        "dynamicToolCall" => .DynamicToolCall
+        "collabAgentToolCall" => .CollabAgentToolCall
+        "webSearch" => .WebSearch
+        "imageView" => .ImageView
+        "imageGeneration" => .ImageGeneration
+        "contextCompaction" => .ContextCompaction
+        "recap" => .Recap
+        _ => .Other(word.clone())
+    }
+}
+
+priv fn project_tool(mut entry: session.Entry,item: Item,move title: str,done: bool,ms: u64,end: u64) {
+    let kind = item.r#type
+    if ms > 0 { entry.started = ms }
+    entry.ended = item.completedAtMs ?? end
+    entry.running = !done
+    if kind != "fileChange" { entry.changes.clear() }
+    entry.kind = entry_kind(kind)
+    entry.actions = parse_actions(item)
+    let summary = if kind == "collabAgentToolCall" { collab_label(value_or_empty(item.tool),!done) } else { activity_summary(item) }
+    if !summary.is_empty() { entry.summary = move summary }
+    else if kind == "commandExecution" && entry.summary.is_empty() {
+        entry.summary = read_summary(title)
+        if entry.actions.is_empty() && !entry.summary.is_empty() { entry.actions.push(session.Action { kind:"read",text:entry.summary[5..].clone() }) }
+    }
+    if !title.is_empty() { entry.title = move title }
+    entry.status = entry_status(value_or_empty(item.status))
+    if done && entry.status == .None { entry.status = .Completed }
+    project_output(mut entry,item,done)
+    if value_or_empty(item.source) == "userShell" { entry.shell = true; entry.summary = ""; entry.actions.clear() }
+}
+priv fn project_output(mut entry: session.Entry,item: Item,done: bool) {
+    let kind = item.r#type
+    if done && (kind == "mcpToolCall" || kind == "dynamicToolCall") {
+        entry.text = tool_text(item)
+        let result = item.result ?? .Null
+        entry.images = content_images(item.contentItems ?? result.get("content") ?? .Null)
+    }
+    if kind == "imageView" && item.path is .Some(path) && !path.is_empty() { entry.images = [path.clone()] }
+    if kind == "imageGeneration" {
+        entry.text = value_or_empty(item.revisedPrompt)
+        if done {
+            // The saved file is on this machine unless Codex runs elsewhere.
+            if item.savedPath is .Some(path) && !path.is_empty() { entry.images = [path.clone()] }
+            else if (item.result ?? .Null).as_str() is .Some(data) && !data.is_empty() { entry.images = ["data:,$data"] }
+        }
+    }
+    if kind == "collabAgentToolCall" && item.prompt is .Some(prompt) { entry.text = prompt.clone() }
+    if item.aggregatedOutput is .Some(output) {
+        if done || entry.text.is_empty() { entry.changes.clear(); entry.text = output.clone() }
+    }
+    if item.changes is .Some(changes) { session.set_edit(mut entry,patch_text(changes)) }
+}
+
+priv fn on_notification(mut a: session.App, method: str, p: Params, line: str) -> bool {
+    if !a.ready || p.threadId != a.thread_id { return false }
+    if on_thread(mut a,method,p,line) { return true }
+    if shell_event(mut a,method,p) { a.version += 1; return true }
+    // This can still come after its turn was stopped.
+    if p.item is .Some(item) && item.r#type == "userMessage" && message_read(mut a,value_or_empty(item.clientId)) {
+        a.version += 1
+        return true
+    }
+    if !a.busy {
+        if method == "turn/started" && p.turn is .Some(started) { adopt_turn(mut a,started.id); a.version += 1; return true }
+        return false
+    }
+    if a.reviewing && method == "turn/started" && p.turn is .Some(started) {
+        a.delegate_id = started.id.clone()
+        if a.stopping { send_interrupt(mut a) }
+        return true
+    }
+    let changed = false
+    if p.turnId is .Some(id) {
+        if !current_turn(a,id) { return false }
+        if a.turn_id.is_empty() && !a.reviewing { on_turn_id(mut a,id); changed = true }
+    }
+    if p.turn is .Some(turn) {
+        if on_turn(mut a,method,turn) { changed = true }
+    } else {
+        if method != "error" && !a.retrying.is_empty() { a.retrying = ""; changed = true }
+        if on_progress(mut a,method,p) {
+            if !changed && method == "item/agentMessage/delta" && p.itemId is .Some(id) && !a.entries.is_empty() {
+                let last = a.entries[a.entries.len()-1]
+                if last.role == .Assistant && last.id == id { a.deltas.extend(a.version) }
+            }
+            changed = true
+        }
+    }
+    if changed { a.version += 1 }
+    changed
+}
+// What concerns the conversation, whether or not a turn runs. False when it
+// is about something else.
+priv fn on_thread(mut a: session.App,method: str,p: Params,line: str) -> bool {
+    if method == "thread/settings/updated" {
+        apply_settings(mut a,event_params(line).get("threadSettings") ?? .Null)
+        return true
+    }
+    if thread_event(mut a,method,line) { return true }
+    match method {
+        "serverRequest/resolved" => {
+            a.version += 1
+            let id = resolution_id(line)
+            if asking(a) && a.requests[0].id == id { a.requests[0].expired = true }
+            else { remove_request(mut a,id) }
+        }
+        "thread/tokenUsage/updated" => {
+            a.usage = if p.tokenUsage is .Some(usage) { usage_snapshot(usage) } else { usage_snapshot(.Null) }
+            a.token_count = a.usage.total ?? 0
+        }
+        "thread/compacted" => a.usage.context = .None
+        "thread/goal/updated" | "thread/goal/cleared" => {
+            cancel_read(mut a,"goal")
+            record_goal(mut a,event_params(line).get("goal") ?? .Null)
+        }
+        _ => return false
+    }
+    true
+}
+priv fn event_params(line: str) -> std.json.Value {
+    let message = std.json.Value.parse(line) ?? .Null
+    message.get("params") ?? .Null
+}
+priv fn on_turn(mut a: session.App,method: str,turn: Turn) -> bool {
+    if !current_turn(a,turn.id) { return false }
+    if a.reviewing && !a.turn_id.is_empty() && turn.id != a.turn_id { return false }
+    if method == "turn/started" {
+        session.accept_plan(mut a,turn.id)
+        on_turn_id(mut a, turn.id)
+        if turn.startedAt is .Some(seconds) && seconds < 9223372036 && a.turn_start < a.entries.len() {
+            stamp(mut a,a.turn_start,seconds*1000)
+        }
+    } else if method == "turn/completed" { on_turn_end(mut a,turn) }
+    else { return false }
+    true
+}
+priv fn on_turn_end(mut a: session.App,turn: Turn) {
+    if turn.status == "interrupted" { if !a.resend { session.pause_queue(mut a,"Interrupted") } }
+    else if turn.status != "completed" || turn.error is .Some(_) { session.pause_queue(mut a,"Turn failed") }
+    if turn.error is .Some(problem) {
+        if problem.message != a.problem { session.notice(mut a, problem.message) }
+    } else if turn.status == "interrupted" {
+        session.notice(mut a, "Interrupted.")
+    }
+    if a.usage.context is .Some(size) {
+        a.growth.push(size)
+        if a.growth.len() > 40 { let _ = a.growth.remove(0) ?? 0 }
+    }
+    session.count_turn(mut a,turn.status == "completed")
+    session.complete_turn(mut a,turn.status == "completed" && !(turn.error is .Some(_)))
+    a.info.completed = true
+    a.info.failed = turn.status != "completed" && turn.status != "interrupted" || turn.error is .Some(_)
+    a.info.interrupted = turn.status == "interrupted"
+    a.bell = true
+    if !a.answer_start.is_empty() { finish_answer_start(mut a,true) }
+    settle_steers(mut a,turn.id,turn.status == "completed")
+    session.finish_turn(mut a)
+    send_returned(mut a)
+}
+priv fn on_progress(mut a: session.App,method: str,p: Params) -> bool {
+    match method {
+        "turn/plan/updated" => {
+            let steps = p.plan ?? { return false }
+            let i = session.entry_index(mut a,"progress",.Progress)
+            session.update_progress(mut a.entries[i],steps)
+        }
+        "turn/diff/updated" => session.patch(mut a,value_or_empty(p.diff))
+        "item/started" | "item/completed" => {
+            let item = p.item ?? { return false }
+            let done = method == "item/completed"
+            // Only live, routed events change activity. Restoring history also
+            // calls on_item, but cannot start or end live reasoning.
+            if item.r#type == "reasoning" {
+                if !done { a.reasoning_id = item.id.clone() }
+                else if a.reasoning_id == item.id { a.reasoning_id = "" }
+            } else if !done && item.r#type != "userMessage" && item.r#type != "subAgentActivity" {
+                a.reasoning_id = ""
+            }
+            if a.reviewing && item.r#type == "enteredReviewMode" && p.turnId is .Some(parent) { on_turn_id(mut a,parent) }
+            let now = a.now_ms
+            if done && item.r#type == "userMessage" { name_later(mut a,content_text(item.content ?? .Null)) }
+            on_item(mut a, item, done,p.startedAtMs ?? 0,p.completedAtMs ?? 0,now)
+        }
+        "error" => {
+            let problem = p.error ?? { return false }
+            if p.willRetry ?? false { a.retrying = problem.message.clone() }
+            else { a.problem = problem.message.clone(); session.notice(mut a, problem.message) }
+        }
+        _ => {
+            let id = p.itemId ?? { return false }
+            return on_part(mut a,method,id,p)
+        }
+    }
+    true
+}
+// A piece of an item that is still on its way.
+priv fn on_part(mut a: session.App,method: str,id: str,p: Params) -> bool {
+    if method == "item/reasoning/summaryPartAdded" || method == "item/reasoning/textDelta" {
+        // The signal is enough. Never put raw reasoning in the transcript.
+        let changed = a.reasoning_id != id
+        if changed { a.reasoning_id = id.clone() }
+        if method == "item/reasoning/textDelta" { return changed }
+        if session.find_entry(a,id,.Reasoning) is .Some(i) && !a.entries[i].text.is_empty() {
+            a.entries[i].text.push("\n\n")
+        }
+        return true
+    }
+    if method == "item/fileChange/patchUpdated" {
+        let changes = p.changes ?? { return false }
+        let i = session.entry_index(mut a, id, .Tool)
+        session.set_edit(mut a.entries[i],patch_text(changes))
+        return true
+    }
+    let delta = p.delta ?? { return false }
+    match method {
+        "item/plan/delta" => {
+            a.reasoning_id = ""
+            session.update_proposal(mut a, id, delta, false)
+            let i = session.entry_index(mut a,id,.Plan)
+            if a.entries[i].started == 0 { a.entries[i].started = a.now_ms }
+        }
+        "item/reasoning/summaryTextDelta" => {
+            if a.reasoning_id != id { a.reasoning_id = id.clone() }
+            if delta.is_empty() { return true }
+            let i = reasoning_part(mut a,id)
+            a.entries[i].text.push(delta)
+        }
+        "item/agentMessage/delta" => {
+            a.reasoning_id = ""
+            let i = session.entry_index(mut a, id, .Assistant)
+            if a.entries[i].started == 0 { a.entries[i].started = a.now_ms }
+            a.entries[i].text.push(delta)
+        }
+        "item/commandExecution/outputDelta" => {
+            let i = session.entry_index(mut a, id, .Tool)
+            a.entries[i].text.push(delta)
+        }
+        _ => return false
+    }
+    true
+}
+priv fn reasoning_part(mut a: session.App,id: str) -> u64 {
+    let i = session.entry_index(mut a,id,.Reasoning)
+    if a.entries[i].started == 0 { a.entries[i].started = a.now_ms }
+    a.entries[i].running = true
+    i
+}
+
+pub fn receive(mut a: session.App, line: str) {
+    let _ = receive_routed(mut a,line,destination(line))
+}
+
+// False only when this packet needs neither workspace effects nor a redraw.
+// Buffered history pages may still queue another request on the wire.
+pub fn receive_routed(mut a: session.App,line: str,target: Destination) -> bool {
+    let changed = take_in(mut a,line,target)
+    // A late reply must not make a thread usable that is gone.
+    if !a.away.is_empty() && a.ready { a.ready = false; return true }
+    changed
+}
+priv fn take_in(mut a: session.App,line: str,target: Destination) -> bool {
+    if target.reply {
+        if target.id.is_empty() { return false }
+        if panel_reply(mut a,target) { return true }
+        return on_response(mut a,target,line)
+    }
+    if recovering_event(mut a,target,line) is .Some(changed) { return changed }
+    if target.id.is_empty() && on_server(mut a,target,line) { return true }
+    if target.event is .Some(p) { return route_event(mut a,target.id,target.method,p,line) }
+    // Params that did not decode with the packet are not expected to decode
+    // alone. Trying costs one pass on a line that is rare.
+    let payload = try std.json.decode<Event>(line)
+    if payload is .Ok(event) { return route_event(mut a,target.id,target.method,event.params,line) }
+    if !target.id.is_empty() { unsupported(mut a,target.id,target.method); return true }
+    if target.method == "item/fileChange/patchUpdated" { lose_patch(mut a,line); return true }
+    false
+}
+// News about threads, the account and voice, which need not be about this
+// conversation. False when it is about something else.
+priv fn on_server(mut a: session.App,target: Destination,line: str) -> bool {
+    let method = target.method
+    let source = target.thread
+    if method == "thread/started" || method == "thread/status/changed" || method == "thread/closed" || method == "thread/tokenUsage/updated" {
+        // A new thread names itself. The others are about this one or an agent.
+        if method == "thread/started" || source != a.thread_id {
+            if typed_usage(target) { observe_routed(mut a,target,.Null) } else { observe_routed(mut a,target,event_params(line)) }
+            return true
+        }
+    }
+    if method == "thread/archived" || method == "thread/unarchived" || method == "thread/deleted" {
+        away_event(mut a,method,field(event_params(line),"threadId"))
+        a.version += 1
+        return true
+    }
+    if method == "account/updated" { forget_models(mut a); forget_usage(mut a); forget_sessions(mut a); return true }
+    if method == "account/rateLimits/updated" { read_limits(mut a,event_params(line).get("rateLimits") ?? .Null); return true }
+    if method == "mcpServer/oauthLogin/completed" {
+        let params = event_params(line)
+        let thread = field(params,"threadId")
+        if thread.is_empty() || thread == a.thread_id { login_completed(mut a,params); a.version += 1 }
+        return true
+    }
+    if method.starts_with("thread/realtime/") { voice_event(mut a,method[16..].clone(),line); return true }
+    if on_denial(mut a,method,line) || on_warning(mut a,method,line) { a.version += 1; return true }
+    false
+}
+// Hands an event or a request to the thread that it names.
+priv fn route_event(mut a: session.App,id: str,method: str,p: Params,line: str) -> bool {
+    if id.is_empty() && p.threadId != a.thread_id && owns(a,p.threadId) { return agent_event(mut a,method,p,line) }
+    if a.recap.running && !a.recap.thread.is_empty() && p.threadId == a.recap.thread {
+        if !id.is_empty() { unsupported(mut a,id,method) }
+        else { recap_event(mut a,method,p) }
+        return true
+    }
+    if a.naming.running && !a.naming.thread.is_empty() && p.threadId == a.naming.thread {
+        if !id.is_empty() { unsupported(mut a,id,method) }
+        else { naming_event(mut a,method,p) }
+        return true
+    }
+    if id.is_empty() { return on_notification(mut a,method,p,line) }
+    a.version += 1
+    on_request(mut a,id,method,p,line)
+    true
+}

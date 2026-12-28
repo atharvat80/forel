@@ -1,0 +1,63 @@
+namespace engine
+
+// Only one new objective is on its way at a time. Another would take its place
+// between two steps, and one of them would be gone.
+pub fn goal_pending(a: session.App) -> bool { !session.pending_goal(a).is_empty() }
+
+// A new goal starts from nothing. Codex would otherwise keep the state and the
+// usage of the goal before it, so that one is looked up and cleared first.
+pub fn new_goal(mut a: session.App,objective: str) {
+    take_goal(mut a,objective)
+    hold(mut a,session.Held { method:"thread/goal/get",params:"{\"threadId\":${std.json.encode(a.thread_id)}}",context:"new",goal:objective.clone() })
+}
+
+// Its state and usage stay.
+pub fn edit_goal(mut a: session.App,objective: str) {
+    take_goal(mut a,objective)
+    if !goal_waits(mut a,"edit") { send_edit(mut a) }
+}
+priv fn send_edit(mut a: session.App) {
+    let objective = std.mem.take(mut a.goal.next)
+    let params = "{\"threadId\":${std.json.encode(a.thread_id)},\"origin\":\"user\",\"objective\":${std.json.encode(goal_wire(a,objective))}}"
+    hold(mut a,session.Held { method:"thread/goal/set",params,context:"new/$objective",goal:objective.clone() })
+}
+
+// Its pictures belong to it now and no longer to the next message.
+priv fn take_goal(mut a: session.App,objective: str) {
+    drop_goal_files(mut a)
+    a.goal.next = objective.clone()
+    a.goal.images = std.mem.take(mut a.attachments)
+}
+
+// Codex goes on with it at once.
+pub fn resume_goal(mut a: session.App) {
+    hold(mut a,session.Held { method:"thread/goal/set",params:"{\"threadId\":${std.json.encode(a.thread_id)},\"origin\":\"user\",\"status\":\"active\"}" })
+}
+
+// Also after you agreed to give up an unfinished one.
+pub fn replace_goal(mut a: session.App,objective: str) {
+    a.goal.next = objective.clone()
+    if goal_waits(mut a,"replace") { return }
+    request(mut a,"thread/goal/clear","{\"threadId\":${std.json.encode(a.thread_id)},\"origin\":\"user\"}","replace")
+}
+
+priv fn start_goal(mut a: session.App) {
+    if a.goal.next.is_empty() || goal_waits(mut a,"start") { return }
+    let objective = std.mem.take(mut a.goal.next)
+    let params = "{\"threadId\":${std.json.encode(a.thread_id)},\"origin\":\"user\",\"objective\":${std.json.encode(goal_wire(a,objective))},\"status\":\"active\"}"
+    hold(mut a,session.Held { method:"thread/goal/set",params,context:"new/$objective",goal:objective.clone() })
+}
+
+priv fn goal_found(mut a: session.App,goal: std.json.Value) {
+    let old = field(goal,"objective")
+    if old.is_empty() { start_goal(mut a) }
+    else if field(goal,"status") == "complete" { let next = a.goal.next.clone(); replace_goal(mut a,next) }
+    else { a.goal.ask = true }
+}
+
+// Nothing you wrote is lost when Codex refuses.
+priv fn goal_refused(mut a: session.App,context: str) {
+    let objective = if context.starts_with("new/") { context[4..].clone() } else if context == "new" || context == "replace" { a.goal.next.clone() } else { "" }
+    a.goal.next = ""
+    if !objective.is_empty() { a.goal.draft = "/goal $objective"; drop_goal_files(mut a) }
+}

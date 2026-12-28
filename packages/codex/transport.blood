@@ -1,0 +1,156 @@
+namespace engine
+
+pub fn connect() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("codex")
+    cmd.args = ["app-server","--stdio"]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null,
+        own_group: true, reset_sigpipe: true })?
+}
+
+pub fn close(move child: std.sys.IoChild) needs { std.sys.Process } {
+    child.close_stdin()
+    if (child.wait_within(250_000_000) ?? .None) is .Some(_) {
+        let _ = std.sys.IoChild.wait(move child) ?? .Unknown
+    } else {
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+const OVERSIZED_LINE: u64 = 33_554_432
+
+// The two pipes to one app server, which every conversation shares. A line cut
+// short, in either direction, belongs to its pipe and not to the conversation
+// in front, so switching tabs cannot lose or repeat a byte.
+pub struct Wire {
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    // How much of the input is known to hold no complete line.
+    searched: u64 = 0
+    // The rest of an oversized line is still arriving.
+    discarding: bool = false
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    // Codex takes no more input. What it wrote before that can still be here.
+    deaf: bool = false
+    ended: bool = false
+    // Rounds in a row that moved nothing with a line unfinished.
+    stalls: u64 = 0
+}
+
+// What one round brought, oldest first. Deliver it before acting on the end.
+pub struct Arrival { lines: Vec<str> = [], skipped: u64 = 0, ended: bool = false }
+
+pub fn send(mut wire: Wire,mut a: session.App) {
+    for line in a.outbox {
+        wire.output.push_str(line)
+        wire.output.push_byte('\n')
+    }
+    a.outbox.clear()
+}
+
+priv fn unsent(wire: Wire) -> bool { !wire.deaf && wire.sent < wire.output.len() }
+
+// The pipe holds far less than a long paste. Write only what it takes now,
+// because Codex can stop reading and the keyboard has to work regardless.
+priv fn flush(mut child: std.sys.IoChild,mut wire: Wire) -> bool {
+    let moved = false
+    for _ in 0..16 {
+        if !unsent(wire) { break }
+        let n: u64 = try { child.write_some(wire.output.view_range(wire.sent,wire.output.len()))? } catch {
+            e => {
+                if e.kind != std.sys.IoKind.WouldBlock { wire.deaf = true }
+                0u64
+            }
+        }
+        if n == 0 { break }
+        wire.sent += n
+        moved = true
+    }
+    if wire.sent == wire.output.len() { wire.output.clear(); wire.sent = 0 }
+    else if wire.sent > 1_048_576 && wire.sent > wire.output.len()/2 { wire.output.consume(wire.sent); wire.sent = 0 }
+    moved
+}
+
+// Keep a split UTF-8 scalar in the byte buffer until the complete JSON line arrives.
+priv fn split(mut wire: Wire,mut got: Arrival) {
+    let off = 0u64
+    let search = wire.searched
+    while off < wire.input.len() {
+        let end = std.bytes.find_byte(wire.input.view_of(),search,wire.input.len(),'\n')
+        if !wire.discarding && end-off > OVERSIZED_LINE {
+            let error = oversized(wire.input,off)
+            if error.is_empty() { got.skipped += 1 } else { got.lines.push(move error) }
+            wire.discarding = true
+        }
+        if end == wire.input.len() {
+            if wire.discarding { off = end }
+            break
+        }
+        if wire.discarding { wire.discarding = false }
+        else {
+            let line = wire.input.to_str_range(off,end) ?? ""
+            if !line.is_empty() { got.lines.push(move line) }
+        }
+        off = end+1
+        search = off
+    }
+    if off > 0 { wire.input.consume(off) }
+    wire.searched = wire.input.len()
+}
+
+priv fn unfinished(wire: Wire) -> bool {
+    !wire.ended && (unsent(wire) || wire.deaf || wire.input.len() > 0 || wire.discarding)
+}
+
+// Limit each pump so a noisy tool cannot starve input.
+pub fn pump(mut child: std.sys.IoChild,mut wire: Wire) -> Arrival {
+    let got = Arrival {}
+    if wire.ended { return got }
+    let moved = flush(mut child,mut wire)
+    if wire.searched < wire.input.len() { split(mut wire,mut got) }
+    for _ in 0..16 {
+        // A long reply arrives in pipe-sized pieces. Wait briefly for the next one,
+        // because a frame's sleep after each piece takes seconds in total.
+        let partial = wire.input.len() > 0 || wire.discarding
+        let wait = if partial && wire.stalls == 0 { 2_000_000u64 } else { 0u64 }
+        let quiet = false
+        let n: u64 = try { child.read_stdout_within(mut wire.input,wait)? } catch {
+            e => {
+                quiet = e.kind is std.sys.IoKind.TimedOut
+                0u64
+            }
+        }
+        if n == 0 {
+            wire.ended = !quiet || wire.deaf
+            break
+        }
+        moved = true
+        split(mut wire,mut got)
+    }
+    wire.stalls = if moved || !unfinished(wire) { 0 } else { wire.stalls+1 }
+    got.ended = wire.ended
+    got
+}
+
+// When to look again because of an unfinished line, or zero without one. While
+// bytes move that is at once. A side that stopped is asked ever less often.
+pub fn due(wire: Wire,now: u64) -> u64 {
+    if !unfinished(wire) { return 0 }
+    if wire.stalls == 0 { return 1 }
+    now+(if wire.stalls > 4 { 16_000_000u64 } else { 1_000_000u64 << wire.stalls })
+}
+
+// Before the app stops looking at the pipes for a while, give Codex a moment
+// to take the rest. Read meanwhile, since it may be waiting to write.
+pub fn send_rest(mut child: std.sys.IoChild,mut wire: Wire) {
+    for _ in 0..50 {
+        let _ = flush(mut child,mut wire)
+        if wire.ended || !unsent(wire) { return }
+        let n: u64 = try { child.read_stdout_within(mut wire.input,5_000_000)? } catch {
+            e => {
+                if !(e.kind is std.sys.IoKind.TimedOut) { return }
+                1u64
+            }
+        }
+        if n == 0 { return }
+    }
+}

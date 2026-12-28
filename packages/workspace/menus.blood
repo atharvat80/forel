@@ -1,0 +1,92 @@
+namespace desk
+
+// The names of the dialogs and pickers, which `Workspace.menu` holds while one
+// is open. A name is also the title on screen, and for a list that Codex
+// fills it is the context of that request, so these stay text. The ones the
+// engine asks for itself are in `engine`: MODEL_MENU, EFFORT_MENU,
+// RESUME_MENU, PERMISSIONS and TASK_APPROVALS. The Settings rows that open a
+// menu name it in `prefs.defaults`.
+
+const SETTINGS_MENU: str = "Settings"
+const COMMANDS_MENU: str = "Commands"
+pub const FILES_MENU: str = "Files"
+const PETS_MENU: str = "Pets"
+const QUIT_MENU: str = "Quit workspace?"
+const QUEUE_MENU: str = "Queue"
+const ATTACH_MENU: str = "Attach image"
+const VIEW_SOURCE_MENU: str = "View source"
+const REVIEW_MENU: str = "Review instructions?"
+const RENAME_MENU: str = "Rename thread"
+const LINKS_MENU: str = "Links"
+const SHORTCUTS_MENU: str = "Keyboard shortcuts"
+const DISCARD_MENU: str = "Discard edits?"
+const THREAD_MENU: str = "Thread actions"
+const THEME_MENU: str = "Theme"
+const VOICE_MENU: str = "Voice"
+const REWIND_MENU: str = "Rewind conversation?"
+const PLUGINS_MENU: str = "Plugins"
+const EDIT_EARLIER_MENU: str = "Edit an earlier message"
+const EARLIER_MENU: str = "Earlier messages"
+const ATTACHMENTS_MENU: str = "Attachments"
+const ARCHIVE_MENU: str = "Archive thread?"
+const SPEAKER_MENU: str = "Voice speaker"
+const STOP_TERMINALS_MENU: str = "Stop background terminals?"
+const STOP_ALL_MENU: str = "Stop all conversations?"
+const DIFF_LAYOUT_MENU: str = "Diff layout"
+const DELETE_COMMENT_MENU: str = "Delete comment?"
+const CLOSE_THREAD_MENU: str = "Close thread?"
+const CLEAR_GOAL_MENU: str = "Clear thread goal?"
+const MICROPHONE_MENU: str = "Voice microphone"
+const TITLE_MENU: str = "Terminal title"
+const STATUS_LINE_MENU: str = "Status line"
+const SKILLS_MENU: str = "Skills"
+const SIDE_CHATS_MENU: str = "Side chats"
+const VERSIONS_MENU: str = "Plan versions"
+const MESSAGE_SOURCE_MENU: str = "Message source"
+const SERVERS_MENU: str = "MCP servers"
+const DIAGRAMS_MENU: str = "Diagrams"
+const COPY_CODE_MENU: str = "Copy code"
+const COPY_MENU: str = "Copy to clipboard"
+const CLOSE_SIDE_MENU: str = "Close side chat?"
+const CHANGED_FILES_MENU: str = "Changed files"
+const TERMINALS_MENU: str = "Background terminals"
+const PROVIDER_MENU: str = "New thread with provider"
+const COPY_LINK_MENU: str = "Copy link"
+const APPS_MENU: str = "Apps"
+
+const NOTES_FIRST: str = "Implement without your comments?"
+// After a model, as in Codex. /effort is for the model in use.
+const LEVELS: str = "Reasoning level"
+const DIAGNOSTICS: str = "Codex diagnostics"
+// The menu and a typed profile name both end up here.
+const ALL_ACCESS: str = "Allow full access?"
+const NEW_GOAL: str = "Replace goal?"
+const FOLDERS: str = "Which folder should Codex work in?"
+const TRUST: str = "Trust this folder?"
+const UNTRUSTED: str = "Open this untrusted folder?"
+const DELETE: str = "Delete this conversation?"
+const AWAY: str = "Go on from here"
+const TREES: str = "Worktrees"
+const TREE: str = "Worktree"
+const DROP_TREE: str = "Delete this worktree?"
+const EDITOR_MENU: str = "Editor command"
+const LANGUAGES: str = "Writing language"
+const PLUGIN: str = "Change this plugin?"
+const HOOKS: str = "Hooks"
+const HOOK: str = "Change this hook?"
+const KEYS: str = "Change keys"
+const KEY: str = "Change this key"
+const NEW_KEY: str = "Press the new key"
+const TARGETS: str = "What should Codex review?"
+const BRANCHES: str = "Base branch"
+const COMMITS: str = "Commit to review"
+const EXPORT: str = "Export conversation"
+const SAVE_AS: str = "Save conversation"
+const TAKEN: str = "File already exists"
+const DENIALS: str = "Refused by automatic review"
+const RETRY: str = "Approve one retry?"
+
+// What the composer suggests while a word is typed: commands after "/", files
+// after "@" and skills after "$".
+@derive(Copy,std.Eq)
+pub enum Inline { None, Commands, Arguments, Files, Skills }

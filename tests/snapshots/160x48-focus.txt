@@ -1,0 +1,48 @@
+
+  relay  fix/reconnect  Fix reconnect handling                                                                                                        Settings
+                › The activity list sometimes duplicates a command when I wake my Mac. Can you reproduce that in the reconnect test, keep the…
+
+                ▌
+                ▌ ✓ Reproduce the dropped event
+                ▌ □ Compare output byte for byte
+                ▌ □ Run the integration suite
+                ▌
+                ▌ Implement plan   Edit   Comment   Versions
+                ▌
+
+                ▸ Steps  2 of 4 done  Preserve the event cursor
+
+                  ▸ Thought for 8s  Tracing the retry path
+                  ▸ Edited src/client.ts  +2  −1
+                  ▸ Ran 1 command  1 failed
+
+                ◐ Main  3 agents  1 working, 1 failed, 1 done                                                                                   ▌
+                  ├ ● Atlas  Explorer  Inspecting the event cursor                                                           42s   18.2k   Open ▌
+                  ├ ✓ Nova   Tester    All three regression tests passed.                                                 1m 04s   22.4k   Open ▌
+                  └ ✗ Vega   Worker    The websocket suite needs a free port.                                                38s     31k   Open ▌
+                                                                                                                                                ▌
+                  The retry path reopened the stream at event 40 after the view had already rendered 41. I moved the                            ▌
+                  cursor outside the retry loop and added a guard before publish.                                                               ▌
+                                                                                                                                                ▌
+                    ts                                                                                                                          ▌
+                    if (event.id <= cursor) continue                                                                                            ▌
+                    cursor = event.id                                                                                                           ▌
+                    publish(event)                                                                                                              ▌
+                                                                                                                                                ▌
+                  Scenario          Before         After                                                                                        ▌
+                  ──────────────────────────────────────                                                                                        ▌
+                  Wake from sleep   2 duplicates   Clean                                                                                        ▌
+                  New session       Clean          Clean                                                                                        ▌
+                                                                                                                                                ▌
+                  The three reconnect tests pass. I still need to run the full integration suite.                                               ▌
+                                                                                                                                                ▌
+                ▪ Changed 2 files  +6  −2                                                                                             View diff ▌
+                    src/client.ts      ■■■■■  +4  −2                                                                                            ▌
+                    test/reconnect.ts  ■■■■■  +2                                                                                                ▌
+
+
+                › Ask Codex or type / for commands
+
+
+  Code   ▷ Replay   OpenAI gpt-5.4 high   10% context   14.7k tokens                                                          Shift-Tab mode   Ctrl-P commands
+

@@ -1,0 +1,32 @@
+
+  relay                       Fix reconnect handling                                                                               Inspector
+
+
+                                        ╭─ Commands    1 / 60 ───────────────────────────────────────────────────── ✕ ─╮
+                                        │                                                                              │
+                                        │   Type to filter…                                                            │
+                                        │                                                                              │
+                                        │   Chat                                                                     ▌ │
+                                        │ › /side             [question]  Open a side conversation                   ▌ │
+                                        │   /voice            Talk with Codex                                        ▌ │
+                                        │   /find             Find in this conversation                              ▌ │
+                                        │   /copy             Copy selection, all or part of the latest reply          │
+                                        │   /export           Save or copy the conversation as Markdown                │
+                                        │   /mention          Insert a workspace file                                  │
+                                        │   /attach           Attach a local image to the next turn                    │
+                                        │   /detach           Remove all pending images                                │
+                                        │   /queue            Edit a queued prompt                                     │
+                                        │   /interrupt        Interrupt turn or review                                 │
+                                        │   /questions        Answer pending questions                                 │
+                                        │   /compact          Ask Codex to compact the context                         │
+                                        │   /recap            Summarize this conversation so far                       │
+                                        │   /last             Last reply (local)                                       │
+                                        │   /links            Open, copy or reveal a link from this conversation       │
+                                        │   /spell            Check spelling and grammar                               │
+                                        │                                                                              │
+                                        │ ↑↓ Choose    ↵ Run    Tab Insert    Esc Close                                │
+                                        ╰───────────────────────────────────────────────────────────────── ↓ 44 more ──╯
+
+
+  Settings   Shortcuts        Code   ▷ Replay   OpenAI gpt-5.4 high                           Shift-Tab mode   Ctrl-P commands
+

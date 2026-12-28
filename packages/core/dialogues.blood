@@ -1,0 +1,69 @@
+namespace session
+
+// Codex replays assistant messages, but omits tool input RPCs from its
+// thread items. Keep only completed, non-secret exchanges with the review.
+@derive(std.Json)
+pub struct Dialogue {
+    turn: str = ""
+    position: u64 = 0
+    questions: Vec<str> = []
+    answers: Vec<str> = []
+    // Short names, where Codex gave them.
+    headers: Vec<str> = []
+    // What a later answer calls each question. Only for questions that came
+    // with a message, whose answers are messages too.
+    ids: Vec<str> = []
+    skipped: bool = false
+}
+
+pub fn record_questions(mut a: App,mut pending: Pending,turn: str) {
+    let log = Dialogue { turn:turn.clone(),position:a.entries.len()-a.turn_start }
+    for q in pending.questions { log.questions.push(q.question.clone()); log.headers.push(q.header.clone() ?? "") }
+    if !pending.message_turn.is_empty() { for q in pending.questions { log.ids.push(q.id.clone()) } }
+    pending.entry = .Some(a.entries.len())
+    a.entries.push(Entry { role:.Questions,turn:turn.clone(),dialogue:move log,question_key:pending.id.clone(),title:pending.agent.clone() })
+    a.version += 1
+}
+
+pub const UNSAVED: str = "Answered. Forel does not save answers to MCP servers."
+pub fn record_answers(mut a: App,skip: bool) {
+    let i = a.requests[0].entry ?? { return }
+    if i >= a.entries.len() || a.entries[i].role != .Questions || a.entries[i].question_key != a.requests[0].id { return }
+    a.entries[i].dialogue.skipped = skip
+    if !skip {
+        a.entries[i].dialogue.answers = a.answers.clone()
+        for answer in mut a.entries[i].dialogue.answers { if answer.is_empty() { answer = "Left blank" } }
+    }
+    a.entries[i].question_key = ""
+    a.version += 1
+    if !a.requests[0].thread.is_empty() || a.demo || a.ephemeral || a.side.serial != 0 || a.thread_id.is_empty() { return }
+    let kept = a.entries[i].dialogue.clone()
+    // An MCP server may have asked for anything. Its answers stay in memory.
+    if !a.requests[0].form.is_empty() { for answer in mut kept.answers { answer = UNSAVED } }
+    a.book.dialogues.push(move kept)
+    a.dirty = true
+}
+
+// Fill in the record of questions that arrived with a message. Codex keeps
+// those answers itself, so nothing is stored here.
+pub fn answer_record(mut a: App,i: u64,answers: Vec<str>,skipped: bool) -> bool {
+    if i >= a.entries.len() || a.entries[i].role != .Questions { return false }
+    a.entries[i].dialogue.answers = answers.clone()
+    a.entries[i].dialogue.skipped = skipped
+    a.entries[i].question_key = ""
+    a.version += 1
+    a.refresh_history = true
+    true
+}
+
+priv fn restore_dialogues(mut a: App) {
+    for log in a.book.dialogues {
+        if log.turn.is_empty() || log.questions.is_empty() || (!log.skipped && log.answers.len() != log.questions.len()) { continue }
+        let start = for i in 0..a.entries.len() { if a.entries[i].turn == log.turn { break i } } else { continue }
+        let index = start
+        while index < a.entries.len() && index-start < log.position && a.entries[index].turn == log.turn { index += 1 }
+        a.entries.insert(index,Entry { role:.Questions,turn:log.turn.clone(),dialogue:log.clone() }) ?? { continue }
+        if index <= a.turn_start { a.turn_start += 1 }
+        for agent in mut a.info.agents { if agent.source > index { agent.source += 1 } }
+    }
+}

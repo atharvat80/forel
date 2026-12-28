@@ -1,0 +1,112 @@
+namespace desk
+
+// Build only self-contained rows before the thread's notes, media, and
+// approvals are installed. A width/change of day or a retry discards them.
+priv struct RecoveryLayout {
+    batch: str = ""
+    count: u64 = 0
+    day: str = ""
+    stopped: bool = false
+    cache: transcript.Cache = transcript.Cache {}
+}
+pub fn prepare_recovery(mut w: Workspace) {
+    let stage = w.a.pages.staged
+    if stage.batch.is_empty() || w.a.cols < 36 { return }
+    let width = w.a.cols-4
+    if w.preparing.batch != stage.batch {
+        w.preparing = RecoveryLayout { batch:stage.batch.clone(),day:w.a.today.clone() }
+    }
+    if w.preparing.stopped || stage.entries.len() == w.preparing.count { return }
+    let layout = transcript.Layout { collapsed:w.prefs.folded(),times:w.prefs.on(.Timestamps),metrics:paint.metrics(w.prefs.value(.Density),w.a.rows) }
+    if w.preparing.count > 0 && !w.preparing.cache.fits(width,layout,w.a.activity) || w.preparing.day != w.a.today ||
+        stage.entries.len()-w.preparing.cache.tail > 512 {
+        w.preparing.stopped = true
+        return
+    }
+    let bytes = 0u64
+    for i in w.preparing.cache.tail..stage.entries.len() {
+        let e = stage.entries[i]
+        bytes += e.text.len()
+        if e.role != .User && e.role != .Assistant || !e.images.is_empty() || bytes > 262144 ||
+            layout.times && e.started != 0 && e.time.is_empty() {
+            w.preparing.stopped = true
+            return
+        }
+    }
+    w.preparing.count = stage.entries.len()
+    let work = session.App { activity:w.a.activity,version:w.preparing.count,entries:std.mem.take(mut w.a.pages.staged.entries) }
+    let book = transcript.Diagrams {}
+    transcript.refresh(mut w.preparing.cache,work,width,layout,mut book)
+    w.a.pages.staged.entries = std.mem.take(mut work.entries)
+    if !book.images.shots.is_empty() || !book.charts.is_empty() {
+        w.preparing.cache = transcript.Cache {}
+        w.preparing.stopped = true
+    }
+}
+priv fn install_prepared(mut w: Workspace,width: u64,layout: transcript.Layout) {
+    if !w.a.pages.thread.is_empty() || w.preparing.batch.is_empty() { return }
+    let ready = std.mem.replace(mut w.preparing,RecoveryLayout {})
+    if ready.batch != w.a.recovered_batch || ready.day != w.a.today || ready.cache.tail == 0 ||
+        ready.count > w.a.entries.len() || !ready.cache.fits(width,layout,w.a.activity) { return }
+    let previous = w.history.layout
+    w.history = std.mem.replace(mut ready.cache,transcript.Cache {})
+    w.history.layout = previous
+    // Force the normal rewind of the final unsealed turn.
+    w.history.version = w.a.version+1
+    w.find.nearest = true
+}
+
+priv struct RecoveryPlace { thread: str,turn: str,id: str,role: session.Role,offset: u64 }
+
+// These rows have no commands, document targets or links. Keep their indices
+// separate from real entries, including the conversation we're leaving.
+priv fn lay_preview(mut w: Workspace,width: u64) {
+    let p = w.a.pages
+    let fresh = w.preview_thread != p.thread
+    if fresh || w.history.width != width {
+        let top = w.a.scroll
+        let (item,offset) = if top < w.history.rows.len() { (w.history.rows[top].anchor,w.history.rows[top].offset) } else { (0u64,0u64) }
+        w.history = transcript.Cache { width,layout:w.history.layout+1 }
+        w.preview_thread = p.thread.clone()
+        w.select.selection = false
+        w.select.selecting = false
+        if fresh { w.a.following = true; w.find.open = false }
+        for i in 0..p.preview.len() {
+            let e = p.preview[i]
+            if i > 0 { w.history.rows.push(paint.Row { spacer:true,anchor:i }) }
+            let start = w.history.rows.len()
+            paint.block(mut w.history.rows,e.text,paint.max(1,paint.sub(width,paint.GUTTER)))
+            if e.role == .User { w.history.rows[start].mark = paint.FOCUS }
+            let at = 0u64
+            for j in start..w.history.rows.len() {
+                w.history.rows[j].anchor = i
+                w.history.rows[j].offset = at
+                w.history.rows[j].indent = paint.GUTTER
+                at += paint.row_text(w.history.rows[j]).len()+1
+            }
+        }
+        if !fresh { w.a.scroll = reading_row(w.history.rows,item,offset) }
+    }
+    let end = paint.sub(w.history.rows.len(),w.chat_height)
+    w.a.scroll = if w.a.following { end } else { paint.min(end,w.a.scroll) }
+}
+priv fn remember_recovery(mut w: Workspace,entries: Vec<session.Entry>) {
+    w.recovery_place = .None
+    if w.a.following || w.a.scroll >= w.history.rows.len() { return }
+    let r = w.history.rows[w.a.scroll]
+    if r.anchor >= entries.len() { return }
+    let e = entries[r.anchor]
+    w.recovery_place = .Some(RecoveryPlace { thread:w.a.pages.thread.clone(),turn:e.turn.clone(),id:e.id.clone(),role:e.role,offset:r.offset })
+}
+priv fn recovered_position(mut w: Workspace,end: u64) {
+    let pos = std.mem.take(mut w.recovery_place) ?? { return }
+    if w.a.thread_id != pos.thread { return }
+    for i in 0..w.a.entries.len() {
+        let e = w.a.entries[i]
+        if e.turn == pos.turn && e.id == pos.id && e.role == pos.role {
+            w.a.following = false
+            w.a.scroll = paint.min(end,reading_row(w.history.rows,i,pos.offset))
+            return
+        }
+    }
+}

@@ -1,0 +1,289 @@
+namespace desk
+
+// The agent tree in the conversation while the keyboard is on it: which agent
+// is selected, a stop that waits for its second key, and a message being written.
+struct Team {
+    open: bool = false
+    // The message that started the agent, and the agent. One can appear twice.
+    entry: u64 = 0
+    id: str = ""
+    // Bring the selected row into view on the next frame.
+    reveal: bool = false
+    // Where the conversation was, for Esc.
+    scroll: u64 = 0
+    following: bool = true
+    // Asked for before Codex said which agents there are.
+    pending: bool = false
+    confirm: str = ""
+    writing: bool = false
+    message: tui.TextInputState = tui.TextInputState.single_line()
+}
+
+// Every agent row of the conversation from the top, as its entry and agent.
+priv fn team_rows(a: session.App) -> Vec<(u64,u64)> {
+    let out: Vec<(u64,u64)> = []
+    for i in 0..a.entries.len() {
+        if a.entries[i].role != .Agents { continue }
+        for m in transcript.members(a,a.entries[i].agents) { if m.agent < a.info.agents.len() { out.push((i,m.agent)) } }
+    }
+    out
+}
+priv fn team_place(w: Workspace,rows: Vec<(u64,u64)>) -> u64 {
+    for j in 0..rows.len() { if rows[j].0 == w.team.entry && w.a.info.agents[rows[j].1].id == w.team.id { return j } }
+    rows.len()
+}
+// Its row in the rendered conversation.
+priv fn team_row(w: Workspace) -> u64 {
+    for j in 0..w.history.rows.len() { if on_team(w,w.history.rows[j]) { return j } }
+    w.history.rows.len()
+}
+priv fn on_team(w: Workspace,r: paint.Row) -> bool {
+    r.action == .ShowAgent && r.anchor == w.team.entry && r.index < w.a.info.agents.len() && w.a.info.agents[r.index].id == w.team.id
+}
+
+// Move the keyboard to the tree. An agent that needs you comes first, then
+// one that works, each time the latest of them.
+priv fn open_team(mut w: Workspace) {
+    // A message left in a transcript belongs to its agent, not to the next one.
+    if w.team.writing && !w.team.open { close_team(mut w) }
+    let ask = !w.team.pending
+    let target = w.agent_target.clone()
+    w.agent_target = ""
+    w.team.pending = false
+    if ask && !w.a.demo { engine.discover(mut w.a) }
+    let _ = engine.list_agents(mut w.a)
+    let rows = team_rows(w.a)
+    if rows.is_empty() {
+        w.team.pending = finding(w.a)
+        w.a.hint = if w.team.pending { "Looking for agents…" } else { "No agents yet. Codex starts them when work can run in parallel." }
+        return
+    }
+    let best = 0u64
+    let rank = 9u64
+    for j in 0..rows.len() {
+        let row = w.a.info.agents[rows[j].1]
+        let here = if row.id == target { 0u64 } else { 1+session.agent_rank(w.a,row) }
+        if here < rank || here == rank && rows[j].0 != rows[best].0 { best = j; rank = here }
+    }
+    if !w.team.open { w.team.scroll = w.a.scroll; w.team.following = w.a.following }
+    w.team.open = true
+    w.team.confirm = ""
+    w.find.open = false
+    w.tool_target = 0
+    w.a.hint = ""
+    select_member(mut w,rows[best])
+}
+priv fn finding(a: session.App) -> bool { engine.reading(a,"discover") || engine.reading(a,"candidate") || !a.info.candidates.is_empty() }
+priv fn select_member(mut w: Workspace,place: (u64,u64)) {
+    w.team.entry = place.0
+    w.team.id = w.a.info.agents[place.1].id.clone()
+    w.team.reveal = true
+}
+// Back to the draft. Text for an agent waits for the next message to it.
+priv fn close_team(mut w: Workspace,back: bool = false) {
+    if w.team.writing {
+        let id = w.team.id.clone()
+        session.keep_note(mut w.a,id,w.team.message.text())
+    }
+    if back && w.team.open { w.a.scroll = w.team.scroll; w.a.following = w.team.following }
+    w.team.open = false
+    w.team.writing = false
+    w.team.confirm = ""
+}
+// Agents can appear while the tree is open, or after it was asked for.
+priv fn tick_team(mut w: Workspace) -> bool {
+    if w.team.pending && (!finding(w.a) || !w.a.info.agents.is_empty() && !team_rows(w.a).is_empty()) { open_team(mut w); return true }
+    w.team.open && engine.list_agents(mut w.a)
+}
+
+// The selected agent, or nothing once it left the conversation.
+priv fn team_agent(w: Workspace) -> u64 {
+    let i = session.agent_index(w.a,w.team.id)
+    if session.agent_depth(w.a,i) > 0 { i } else { w.a.info.agents.len() }
+}
+
+// What the keys and buttons of an agent do, in the tree and in its transcript.
+priv fn team_do(mut w: Workspace,action: paint.Team) {
+    let i = team_agent(w)
+    if i >= w.a.info.agents.len() { return }
+    let row = w.a.info.agents[i].clone()
+    match action {
+        .Open => { w.agent_target = row.id.clone(); w.pane_action = "agent" }
+        .Stop => { if !session.agent_finished(row) { w.team.confirm = row.id.clone() } }
+        .Keep => { w.team.confirm = "" }
+        .Confirm => {
+            w.team.confirm = ""
+            if w.a.demo { w.a.hint = "Offline replay" } else { engine.stop_agent(mut w.a,row.id) }
+        }
+        .Message => {
+            if w.team.writing { return }
+            w.team.confirm = ""
+            w.team.writing = true
+            w.team.message.clear()
+            let _ = w.team.message.paste(session.take_note(mut w.a,row.id))
+        }
+        .Copy => { w.ask(.Copy(row.id.clone())); w.a.hint = "Copied thread ID" }
+    }
+}
+
+// Newer subagents only take input from their parent, so draft a request to
+// the main conversation. The user still reads and sends it. True when it did.
+priv fn send_to_agent(mut w: Workspace) -> bool {
+    let text = w.team.message.text().trim()
+    let i = team_agent(w)
+    if text.is_empty() || i >= w.a.info.agents.len() { w.team.writing = false; return false }
+    let id = w.a.info.agents[i].id.clone()
+    if !w.a.demo && w.a.ready && engine.message_agent(mut w.a,id,text) { w.team.writing = false; return false }
+    if !draft_free(w) { w.a.hint = "Send or clear your draft first"; return false }
+    w.team.writing = false
+    close_team(mut w,true)
+    w.prompt.set_text("Tell ${session.agent_label(w.a.info.agents[i])}: $text")
+    w.dismissed = true
+    w.a.hint = "This agent only takes messages from Codex. Send to pass it on."
+    true
+}
+
+// A message or a question to stop takes every key until it is settled.
+// Returns whether it did, and whether the conversation has to come back.
+priv fn team_entry(mut w: Workspace,ev: terminal.Event,rx: std.bytes.Bytes) -> (bool,bool) {
+    if ev is .Paste { span } {
+        let at = span.off.to_u64()
+        if !w.team.writing { return (false,false) }
+        if at+span.len.to_u64() <= rx.len() {
+            w.guard.from = w.guard.clock
+            let _ = w.team.message.paste(rx.to_str_range(at,at+span.len.to_u64()) ?? "")
+        }
+        return (true,false)
+    }
+    let .Key { code,mods,kind,.. } = ev else { return (false,false) }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && code == 'q' { return (false,false) }
+    if w.team.writing {
+        if kind == terminal.KEY_RELEASE { return (true,false) }
+        w.guard.from = w.guard.clock
+        w.a.hint = ""
+        if code == terminal.KEY_ESCAPE || ctrl && code == 'c' {
+            w.team.writing = false
+            let id = w.team.id.clone()
+            session.keep_note(mut w.a,id,w.team.message.text())
+        }
+        else if code == terminal.KEY_ENTER { if kind == terminal.KEY_PRESS { return (true,send_to_agent(mut w)) } }
+        else { composer.key(mut w.team.message,tui.KeyEvent { code,mods,kind }) }
+        return (true,false)
+    }
+    if w.team.confirm.is_empty() { return (false,false) }
+    if kind == terminal.KEY_PRESS && mods == 0 { team_do(mut w,if code == 'y' { .Confirm } else { .Keep }) }
+    (true,false)
+}
+
+priv fn walk_team(mut w: Workspace,code: u32) {
+    let rows = team_rows(w.a)
+    if rows.is_empty() { return }
+    let at = team_place(w,rows)
+    let last = rows.len()-1
+    let next = if code == terminal.KEY_HOME { 0u64 } else if code == terminal.KEY_END || at > last { last }
+        else if code == terminal.KEY_UP { paint.sub(at,1) } else { paint.min(last,at+1) }
+    select_member(mut w,rows[next])
+}
+// Keys while the tree has the keyboard. False leaves a key to the rest.
+priv fn team_event(mut w: Workspace,ev: terminal.Event,rx: std.bytes.Bytes) -> bool {
+    if team_agent(w) >= w.a.info.agents.len() { close_team(mut w); return false }
+    let (taken,_) = team_entry(mut w,ev,rx)
+    if taken { return true }
+    let .Key { code,mods,kind,.. } = ev else { if ev is .Paste { .. } { close_team(mut w) }; return false }
+    if kind == terminal.KEY_RELEASE { return true }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && code == 'r' && !w.a.demo { engine.discover(mut w.a); return true }
+    if mods != 0 && !(ctrl && code == 'c') || w.a.prefix { return false }
+    w.a.hint = ""
+    if code == terminal.KEY_ESCAPE || ctrl { close_team(mut w,true); return true }
+    if code == terminal.KEY_UP || code == terminal.KEY_DOWN || code == terminal.KEY_HOME || code == terminal.KEY_END { walk_team(mut w,code); return true }
+    // A request in front keeps its own keys, and so does scrolling.
+    if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN { return false }
+    if kind != terminal.KEY_PRESS { return true }
+    if code == terminal.KEY_ENTER { team_do(mut w,.Open) }
+    else if code == 'i' { team_do(mut w,.Stop) }
+    else if code == 'm' { team_do(mut w,.Message) }
+    else if code == 'c' { team_do(mut w,.Copy) }
+    else if !w.a.requests.is_empty() { return false }
+    true
+}
+
+// A press on a row or on its buttons selects that row first.
+priv fn team_click(mut w: Workspace,hit: paint.Hit) {
+    let at = w.a.scroll+paint.sub(hit.y,w.chat_top)
+    if hit.index >= w.a.info.agents.len() { return }
+    if at < w.history.rows.len() && w.history.rows[at].index == hit.index && w.history.rows[at].action == .ShowAgent {
+        let same = w.team.open && on_team(w,w.history.rows[at])
+        if !same { close_team(mut w) }
+        if !w.team.open { w.team.scroll = w.a.scroll; w.team.following = w.a.following }
+        w.team.entry = w.history.rows[at].anchor
+    }
+    w.team.id = w.a.info.agents[hit.index].id.clone()
+    // Opening with the pointer leaves the keyboard with the draft.
+    if hit.action != .ShowAgent { w.team.open = true }
+    w.a.hint = ""
+    if hit.action == .ShowAgent { team_do(mut w,.Open) } else if hit.action is .Team(what) { team_do(mut w,what) }
+}
+
+// The question or the text field that stands in for the row it is about.
+priv fn team_field(mut s: paint.Scene,w: Workspace,i: u64,x: u64,y: u64,width: u64,bg: paint.Ink) -> bool {
+    if i >= w.a.info.agents.len() || w.a.info.agents[i].id != w.team.id { return false }
+    let name = ui.tokens.fit(session.agent_label(w.a.info.agents[i]),paint.sub(width,24),.Right)
+    if !w.team.confirm.is_empty() {
+        s.fill(x,y,width,1,bg)
+        s.hit(x,y,width,.Inside)
+        s.put(x,y,width,"Stop $name?",.Gold,bg,true)
+        let at = x+paint.width(name)+9
+        s.button(at,y,"y Stop",.Team(.Confirm),.Error,bg,i)
+        s.button(at+9,y,"n Keep",.Team(.Keep),.Text,bg,i)
+        return true
+    }
+    if !w.team.writing { return false }
+    s.fill(x,y,width,1,.Panel)
+    s.hit(x,y,width,.Inside)
+    let label = "To $name  "
+    s.put(x,y,width,label,.Muted,.Panel)
+    let text = w.team.message.text()
+    let caret = w.team.message.caret()
+    let from = x+paint.width(label)
+    let room = paint.sub(width,paint.width(label)+1)
+    let before = ui.tokens.fit(text[0..caret].clone(),paint.sub(room,1),.Left)
+    s.put(from,y,room,"$before${text[caret..text.len()]}",.Bright,.Panel)
+    let over = if caret < text.len() { text[caret..std.text.next_grapheme(text,caret)].clone() } else { " " }
+    s.put(from+paint.width(before),y,2,over,.Base,.Accent)
+    true
+}
+
+// Open, Stop and Message on the selected row and on the one under the pointer.
+priv fn draw_team(mut s: paint.Scene,w: Workspace,cols: u64) {
+    let edge = cols-3
+    for i in w.a.scroll..paint.min(w.history.rows.len(),w.a.scroll+w.chat_height) {
+        let r = w.history.rows[i]
+        if r.action != .ShowAgent || r.index >= w.a.info.agents.len() { continue }
+        let y = w.chat_top+i-w.a.scroll
+        let current = w.team.open && on_team(w,r)
+        let hot = s.hover.y == y && (s.hover.action == .ShowAgent || s.hover.action is .Team(_))
+        if !current && !hot { continue }
+        let x = 2+r.indent
+        // Without colors the marker alone shows where the keyboard is.
+        if current { s.put(x-2,y,1,paint.FOCUS,.Accent,.Select,true) }
+        if current && team_field(mut s,w,r.index,x,y,edge-x,.Select) { continue }
+        let stop = !session.agent_finished(w.a.info.agents[r.index])
+        // Open stays where every row shows it.
+        let n = 15+(if stop { 6u64 } else { 0u64 })
+        if x+24+n > edge { continue }
+        let bg = paint.surface(hot,if current { .Select } else { .Base })
+        s.fill(edge-n,y,n+1,1,bg)
+        if stop { s.button(edge-n+2,y,"Stop",.Team(.Stop),.Error,bg,r.index) }
+        s.button(edge-13,y,"Message",.Team(.Message),.Accent,bg,r.index)
+        s.button(edge-4,y,"Open",.Team(.Open),.Bright,bg,r.index)
+    }
+}
+priv fn team_hint(w: Workspace,width: u64) -> str {
+    if w.team.writing { return "↵ Send   Esc Back" }
+    let i = team_agent(w)
+    let stop = i < w.a.info.agents.len() && !session.agent_finished(w.a.info.agents[i])
+    if width < 60 { return if stop { "↵ Open  i Stop  m Message  Esc" } else { "↵ Open  m Message  Esc" } }
+    "↑↓ Select   ↵ Open   ${if stop { "i Stop   " } else { "" }}m Message   c Copy ID   Esc Back"
+}

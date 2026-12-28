@@ -1,0 +1,657 @@
+namespace desk
+
+priv fn window(selected: u64, total: u64, h: u64) -> u64 {
+    paint.min(paint.sub(selected,h/2),paint.sub(total,h))
+}
+priv fn choice_surface(mut s: paint.Scene,w: Workspace,index: u64,x: u64,y: u64,width: u64,inline: bool) -> paint.Ink {
+    let action: paint.Action = if inline { .Complete } else { .Choose }
+    let selected = index == w.selected
+    let active = selected && !(w.menu == SETTINGS_MENU && w.picker.editing) && (!inline || takes_mention(w))
+    // Child buttons stay visible when the pointer crosses onto them.
+    let child = w.menu == QUEUE_MENU && (s.hover.action == .QueueSend || s.hover.action == .QueueRemove)
+    let hot = s.hover.y == y && (child || s.hover.action == action && s.hover.index == index)
+    let bg = paint.surface(hot,if active { .Select } else { .Panel })
+    s.fill(x,y,width,1,bg)
+    s.hit(x,y,width,action,index)
+    if active { s.put(x,y,1,paint.FOCUS,.Bright,bg,true) }
+    // Where Enter goes from the search field, and Tab from the composer.
+    else if selected && (inline || !w.query.is_empty()) { s.put(x,y,1,paint.FOCUS,.Muted,bg) }
+    bg
+}
+
+// Shows why an item matched. Letters match in order, like the search itself.
+priv fn put_match(mut s: paint.Scene,x: u64,y: u64,width: u64,text: str,query: str,bg: paint.Ink,strong: bool) {
+    let ink: paint.Ink = if strong { paint.Ink.Bright } else { .Text }
+    let shown = ui.tokens.fit(text,width,.Right)
+    s.put(x,y,width,shown,ink,bg,strong)
+    let q = std.text.lower(query.trim())
+    if q.is_empty() { return }
+    let low = std.text.lower(shown)
+    if low.len() != shown.len() { return }
+    let at = low.find(q) ?? low.len()
+    if at < low.len() {
+        s.put(x+paint.width(shown[0..at]),y,paint.width(shown[at..at+q.len()]),shown[at..at+q.len()].clone(),.Accent,bg,true)
+        return
+    }
+    let j = 0u64
+    let spots: Vec<u64> = []
+    for i in 0..low.len() { if j < q.len() && low.byte(i) == q.byte(j) { spots.push(i); j += 1 } }
+    if j < q.len() { return }
+    for i in spots {
+        if !shown.is_char_boundary(i) || !shown.is_char_boundary(i+1) { continue }
+        s.put(x+paint.width(shown[0..i]),y,1,shown[i..i+1].clone(),.Accent,bg,true)
+    }
+}
+
+priv fn setting_item(mut s: paint.Scene,w: Workspace,index: u64,x: u64,y: u64,width: u64,name: str,query: str,active: bool,bg: paint.Ink) {
+    let def = w.prefs.rows[w.order[index]]
+    let item = w.items[w.order[index]]
+    let value = if def.action.is_empty() { prefs.display(item.value) } else { "${item.value} ↗" }
+    let right = paint.min(13,paint.width(value))
+    let label = if width < 34 && name == "Reading density" { "Density" } else { name.clone() }
+    put_match(mut s,x+2,y,paint.sub(width,right+5),label,query,bg,active)
+    s.put(x+width-right-2,y,right,value,if active { .Bright } else { .Muted },bg,active)
+}
+// Whether a row has no room for its description, or no use for it.
+priv fn one_column(w: Workspace,item: session.Choice,width: u64) -> bool {
+    item.description.is_empty() || explains(w.menu) ||
+        w.menu == PETS_MENU && width < 35 ||
+        item.value.starts_with("reviewer/") && width < 49 || (w.menu == engine.RESUME_MENU && w.prefs.value(.Layout) == "List")
+}
+priv fn item_detail(item: session.Choice,command: bool,active: bool) -> str {
+    if !command { return item.description.clone() }
+    if active && !item.value.is_empty() { return "${item.value}  ${item.description}" }
+    let alt = commands.alias(item.label)
+    if alt.is_empty() { item.description.clone() } else { "/$alt  ${item.description}" }
+}
+priv fn command_column(width: u64) -> u64 { paint.min(20,width/2) }
+// When a selected command won't fit, put its explanation and syntax below
+// the list. The other rows and their hit targets stay one line tall.
+priv fn command_explanation(w: Workspace,width: u64) -> Vec<paint.Row> {
+    let rows: Vec<paint.Row> = []
+    if w.menu != COMMANDS_MENU || w.selected >= w.order.len() { return rows }
+    let item = w.items[w.order[w.selected]]
+    let left = command_column(width)
+    if paint.width(item.label)+1 <= left-3 && paint.width(item_detail(item,true,true)) <= width-left-1 { return rows }
+    let syntax = if !item.value.is_empty() { item.value.clone() } else { commands.alias(item.label) }
+    let detail = item.description.clone()
+    if !syntax.is_empty() { detail.push(if item.value.is_empty() { "  /$syntax" } else { "  $syntax" }) }
+    paint.block(mut rows,detail,width-1,.Text,.Panel)
+    rows
+}
+priv fn list_item(mut s: paint.Scene, w: Workspace, index: u64, x: u64, y: u64, width: u64, inline: bool, explained: bool = false) {
+    let item = w.items[w.order[index]]
+    let bg = choice_surface(mut s,w,index,x,y,width,inline)
+    let active = index == w.selected && bg == .Select
+    let command = w.menu == COMMANDS_MENU || w.inline_menu == .Commands
+    let name = if command { "/${item.label}" }
+        else if item.current || !inline && !item.value.is_empty() && current_value(w) == item.value { "${item.label} ${paint.DONE}" }
+        else { item.label.clone() }
+    let query = if inline { w.prompt.text()[w.replace_from+1..].clone() } else { w.query.text() }
+    if w.menu == SETTINGS_MENU { setting_item(mut s,w,index,x,y,width,name,query,active,bg); return }
+    if active && explained || one_column(w,item,width) { put_match(mut s,x+2,y,width-4,name,query,bg,active); return }
+    let left = if w.menu == COMMANDS_MENU || inline { command_column(width) } else if w.menu == PETS_MENU { 16u64 }
+        else if w.menu == engine.RESUME_MENU && list_scope(w) != "All" { paint.sub(width,7) } else { width/2 }
+    put_match(mut s,x+2,y,left-3,name,query,bg,active)
+    let taken = if w.menu == QUEUE_MENU && bg != .Panel { queue_buttons(mut s,w,index,x,y,width,bg) } else { 0u64 }
+    s.put(x+left,y,paint.sub(width,left+1+taken),item_detail(item,command,active),.Muted,bg)
+}
+
+// Suggestions grow out of the composer and share its surface.
+priv fn inline_list(mut s: paint.Scene, w: Workspace,left: u64,bottom: u64, width: u64) {
+    let count = paint.min(8,paint.min(w.order.len(),paint.sub(bottom,s.header_height+3)))
+    if count == 0 { return }
+    let h = count+2
+    let start = window(w.selected,w.order.len(),count)
+    let y = bottom-h
+    // Mask the history above the pet too.
+    s.fill(0,y-1,s.cols,h+1,.Base)
+    s.hit(1,y,s.cols-2,.Suggestions,0,h)
+    s.fill(left,y,width-4,h,.Panel)
+    for i in 0..count { list_item(mut s,w,start+i,left,y+i,width-4,true) }
+    let hint = w.inline_menu == .Commands && !w.a.hint.is_empty()
+    let place = if w.order.len() > count { "${w.selected+1}/${w.order.len()}" } else { "" }
+    let n = paint.width(place)
+    let room = paint.sub(width,7+n+if n > 0 { 2u64 } else { 0u64 })
+    if hint { s.put(left+2,y+count,room,w.a.hint,.Gold,.Panel) }
+    else {
+        let help = if room >= 38 { "↑↓ Choose    Tab Complete    Esc Close" }
+            else if room >= 26 { "↑↓ Pick  Tab Complete  Esc" }
+            else if room >= 21 { "↑↓  Tab Complete  Esc" } else { "Tab Complete" }
+        key_row(mut s,left+2,y+count,room,help)
+    }
+    if n > 0 { s.put(left+width-5-n,y+count,n,place,.Muted,.Panel) }
+}
+
+// Dialogs grow with the window, up to a line that is still easy to scan.
+priv fn dialog_width(cols: u64,base: u64,most: u64) -> u64 { paint.min(paint.sub(cols,4),paint.max(base,paint.min(most,cols/2))) }
+
+// A dialog covers the middle of the window. Everything else stays visible
+// behind it, dimmed.
+// Preserve whole header and status bands. Mask the workspace between
+// them, including both sides of a split and the entire composer.
+priv fn mask(mut s: paint.Scene,top: u64,effects: bool) {
+    let footer = for hit in s.hits {
+        if hit.y == s.rows-1 && (hit.action == .Play || hit.action == .Status || hit.action == .Model) { break true }
+    } else { false }
+    let framed = s.theme.framed()
+    if effects || !framed {
+        for r in mut s.runs {
+            if !r.text.is_empty() { r.fg = .Edge; r.bold = false; r.decoration = .Plain; r.link = "" }
+            r.bg = .Base
+            r.wash = false
+            // A picture cannot be dimmed.
+            r.tile = paint.Tile {}
+        }
+    }
+    if framed {
+        let from = if top < s.header_height { 0u64 } else { s.header_height }
+        let bottom = if footer { s.rows-1 } else { s.rows }
+        s.fill(0,from,s.cols,bottom-from,.Base)
+    }
+}
+priv fn modal(mut s: paint.Scene, w: u64, h: u64, title: str, close: bool, effects: bool) {
+    let x = (s.cols-w)/2
+    let y = (s.rows-h)/2
+    mask(mut s,y,effects)
+    s.modal = true
+    s.hits.clear()
+    s.spots.clear()
+    s.tracks.clear()
+    if close { s.hit(0,0,s.cols,.Dismiss,0,s.rows) }
+    if s.theme.framed() {
+        s.hit(x,y,w,.Inside,0,h)
+        s.box_panel(x,y,w,h,.Edge)
+        s.put(x+2,y,w-7," $title ",.Bright,.Panel,true)
+    } else {
+        // Its own surface is the edge. One more row and column of it give the
+        // text room, where the window has them.
+        let side = if x > 1 { 1u64 } else { 0u64 }
+        let above = if y > 1 { 1u64 } else { 0u64 }
+        s.hit(x-side,y-above,w+2*side,.Inside,0,h+above)
+        s.fill(x-side,y-above,w+2*side,h+above,.Panel)
+        let count = title.find("    ") ?? title.len()
+        let name = ui.tokens.fit(title[0..count].clone(),w-8,.Right)
+        s.put(x+2,y,w-8,name,.Bright,.Panel,true)
+        if count < title.len() { s.put(x+2+paint.width(name),y,paint.sub(w-8,paint.width(name)),title[count..].clone(),.Muted,.Panel) }
+    }
+    if close { s.button(x+w-5,y," ${paint.CLEAR} ",.Dismiss,.Muted,.Panel) }
+}
+
+// Keys stand out from what they do. Groups are separated by two spaces or more.
+priv fn key_row(mut s: paint.Scene,x: u64,y: u64,width: u64,text: str) {
+    let at = x
+    for part in text.split("  ") {
+        let words = part.trim()
+        if words.is_empty() { at += 2; continue }
+        let lead = part.len()-part.trim_start().len()
+        let cut = 0u64
+        at += lead
+        for word in words.split(" ") {
+            let symbol = word.len() > 0 && word.byte(0) >= 128 || word.starts_with("^") || word == "or" && cut > 0
+            let named = cut == 0 && (word == "Esc" || word == "Tab" || word.starts_with("Ctrl-") || word.starts_with("Pg") || word.starts_with("/"))
+            if !symbol && !named { break }
+            let room = paint.sub(x+width,at)
+            if word == "or" { s.put(at,y,room,word,.Muted,.Panel) }
+            else { s.put(at,y,room,word,.Text,.Panel) }
+            at += paint.width(word)
+            if cut+word.len() < words.len() { s.put(at,y,paint.sub(x+width,at)," ",.Muted,.Panel); at += 1 }
+            cut = paint.min(words.len(),cut+word.len()+1)
+        }
+        let label = words[cut..].clone()
+        s.put(at,y,paint.sub(x+width,at),label,.Muted,.Panel)
+        at += paint.width(label)+(part.len()-lead-words.len())+2
+    }
+}
+
+priv fn query_box(mut s: paint.Scene, w: Workspace,x: u64,y: u64,width: u64) {
+    let query = w.query.text()
+    let field = x+4
+    let cells = width-7
+    let editing = w.menu != SETTINGS_MENU || w.picker.editing
+    if w.menu == SETTINGS_MENU { s.hit(x+2,y,width-4,.Search) }
+    s.fill(x+2,y,width-4,1,.Base)
+    if w.menu == SETTINGS_MENU && editing { s.put(x+2,y,1,paint.FOCUS,.Accent,.Base,true) }
+    let hint = if w.menu == SETTINGS_MENU { "Search all settings…" } else if w.menu == ATTACH_MENU { "Local image path…" } else if w.menu == RENAME_MENU { "New name…" } else if w.menu == SAVE_AS { "File name…" } else if w.menu == EDITOR_MENU { "code --wait…" } else { "Type to filter…" }
+    if !editing { s.put(field,y,cells,if query.is_empty() { hint } else { query },if query.is_empty() { .Muted } else { .Text },.Base); return }
+    input_line(mut s,w.query,field,y,cells,hint,.Base)
+}
+
+// One line of input with its caret, scrolled to keep the caret visible.
+priv fn input_line(mut s: paint.Scene,input: tui.TextInputState,field: u64,y: u64,cells: u64,hint: str,bg: paint.Ink) {
+    let query = input.text()
+    if query.is_empty() {
+        s.put(field,y,cells,hint,.Muted,bg)
+        s.put(field,y,1,hint[0..1].clone(),.Base,.Accent)
+        return
+    }
+    let cursor = input.caret()
+    let after = query[cursor..query.len()].clone()
+    let caret = if after.is_empty() { " " } else { after[0..std.text.next_grapheme(after,0)].clone() }
+    let before = ui.tokens.fit(query[0..cursor].clone(),paint.sub(cells,paint.width(caret)),.Left)
+    let offset = paint.width(before)
+    s.put(field,y,cells,before,.Bright,bg)
+    s.put(field+offset,y,cells-offset,after,.Bright,bg)
+    s.put(field+offset,y,cells-offset,caret,.Base,.Accent)
+}
+
+priv fn empty_label(w: Workspace) -> str {
+    if !w.a.listing.id.is_empty() { return "Loading ${w.menu}…" }
+    if voice_menu(w.menu) && w.items.is_empty() {
+        return if !w.a.voice.issue.is_empty() { w.a.voice.issue.clone() } else if w.menu == VOICE_MENU { "Loading voices…" } else { "Looking for devices…" }
+    }
+    if w.menu == LANGUAGES && w.items.is_empty() { return if w.spell.listed { "No languages found" } else { "Loading languages…" } }
+    if !w.a.listing.error.is_empty() { return w.a.listing.error.clone() }
+    if w.menu == FILES_MENU && !w.files.issue.is_empty() { return w.files.issue.clone() }
+    if (w.menu == BRANCHES || w.menu == COMMITS) && w.items.is_empty() { return targets_empty(w) }
+    if !w.query.is_empty() { return "No results for ${w.query.text()}" }
+    if w.menu == QUEUE_MENU { return "Queue empty" }
+    if w.menu == FILES_MENU { return "No files" }
+    "No results"
+}
+// Says something only while a setting is not simply saved here.
+priv fn storage(w: Workspace) -> str {
+    if w.selected >= w.order.len() { return "" }
+    let row = w.prefs.rows[w.order[w.selected]]
+    if !row.shared.is_empty() {
+        if w.a.demo { return "Replay only" }
+        if !w.a.ready { return "Codex   Disconnected" }
+        if w.a.config_status == "Unsaved" { return "Unsaved   Ctrl-R ${prefs.display(w.a.config_retry)}" }
+        if w.a.config_status == "Failed" || w.a.config_status == "Read only" { return "Codex  ${w.a.config_status}  Ctrl-R" }
+        return "Codex   ${w.a.config_status}"
+    }
+    if w.prefs_failed && !w.prefs.file.issue.is_empty() { return w.prefs.file.issue.clone() }
+    if w.prefs_failed { return "Unsaved   Ctrl-R Retry" }
+    if !row.action.is_empty() { return "" }
+    if w.prefs.dirty { return "Saving…" }
+    ""
+}
+priv fn help_rows(mut s: paint.Scene,mut w: Workspace,x: u64,y: u64,width: u64,visible: u64) {
+    let rows: Vec<paint.Row> = []
+    if w.order.is_empty() { paint.block(mut rows,empty_label(w),width,.Muted) }
+    let pad = paint.spacing(w.prefs.value(.Density),s.rows)
+    for i in w.order {
+        let item = w.items[i]
+        // Rows of one line read as a table. Only longer entries need air.
+        let one = width >= 52 && paint.width(item.label) <= 21 && paint.width(item.description) <= width-23
+        if !rows.is_empty() && pad > 0 && !one { rows.push(paint.Row {spacer:true}) }
+        if one {
+            let line = paint.Row {}
+            line.add(item.label,.Bright,true)
+            line.add(paint.repeat(" ",23-paint.width(item.label)))
+            line.add(item.description,.Text)
+            rows.push(move line)
+        } else {
+            paint.block(mut rows,item.label,width,.Accent)
+            paint.block(mut rows,item.description,width,.Text)
+        }
+    }
+    w.picker.description_height = visible
+    w.picker.description_end = paint.sub(rows.len(),visible)
+    w.picker.description_top = paint.min(w.picker.description_top,w.picker.description_end)
+    paint.list(mut s,rows,w.picker.description_top,x,y,width,visible,.Panel,"instructions")
+    s.put(x,y+visible+pad,width,if nested(w) { "↑↓ Scroll   Esc Back" } else { "↑↓ Scroll   Esc Close" },.Muted,.Panel)
+}
+
+// Where a dialog stands, and what it keeps free around its list.
+@derive(Copy)
+priv struct PopupBox {
+    x: u64
+    y: u64
+    width: u64
+    height: u64
+    // The choices keep the left part when a preview stands beside them.
+    pane: u64
+    pad: u64
+    // The row where the choices start.
+    first: u64 = 0
+    // Rows for the description of a setting.
+    explain: u64 = 0
+}
+priv fn popup_width(w: Workspace,cols: u64,rows: u64,wide: bool) -> u64 {
+    if wide { return paint.min(cols-4,124) }
+    let base = if w.menu == PETS_MENU { if preview_size(w,rows).1 > 0 { 56u64 } else { 48 } } else if explains(w.menu) { 66 } else if is_confirm(w.menu) { 46 } else { 74 }
+    if base == 74 { dialog_width(cols,74,104) } else { paint.min(cols-4,base) }
+}
+priv fn popup_message(w: Workspace) -> str {
+    if w.menu == REVIEW_MENU { w.a.review_instructions.clone() }
+    else if !w.items.is_empty() { w.items[0].description.clone() } else { "" }
+}
+// Rows between the title and the first choice.
+priv fn popup_first(w: Workspace,width: u64,rows: u64,pad: u64) -> u64 {
+    let menu = w.menu
+    if menu == PETS_MENU { return 4+pet_preview_height(w,width,rows) }
+    if explains(menu) { return 5 }
+    if menu == engine.TASK_APPROVALS || menu == engine.PERMISSIONS || menu == SETTINGS_MENU { return 5+pad }
+    if is_confirm(menu) { return 2 }
+    // A line above the search that needs a gap below it.
+    let noted = menu == QUEUE_MENU && w.a.queue_paused || menu == BRANCHES || menu == FILES_MENU && w.files.truncated
+    if noted { 4+pad } else { 4 }
+}
+priv fn popup_capacity(w: Workspace,footer: u64) -> u64 {
+    if w.menu == engine.PERMISSIONS || w.menu == COMMANDS_MENU { return w.picker.lines }
+    if w.menu != SETTINGS_MENU { return paint.max(w.items.len(),w.picker.lines) }
+    // Keep tabs and search in place, sized to the largest category.
+    let capacity = 0u64
+    for group in groups() {
+        let size = 0u64
+        for row in w.prefs.rows { if row.group == group { size += if row.apart { 1+footer } else { 1 } } }
+        capacity = paint.max(capacity,size)
+    }
+    capacity
+}
+priv fn popup_title(w: Workspace) -> str {
+    let name = if w.menu == engine.RESUME_MENU && w.forking { "Fork a session" } else { w.menu.clone() }
+    if w.picker.limited { return "$name   First 200" }
+    let count = w.order.len()
+    let loading = !w.a.listing.id.is_empty() && w.items.is_empty()
+    if w.menu == SETTINGS_MENU || is_confirm(w.menu) || w.menu == SHORTCUTS_MENU || loading || count == 0 { return name }
+    let at = w.selected+1
+    if w.menu != engine.RESUME_MENU || w.items[w.order[count-1]].value != MORE { return "$name    $at / $count" }
+    // The last row only fetches more.
+    if count == 1 { name } else { "$name    ${paint.min(at,count-1)} / ${count-1}+" }
+}
+// A short terminal only has one 26-cell line for the explanation.
+priv fn brief_setting(w: Workspace,key: prefs.Key) -> str {
+    match key {
+        .Theme => "Auto matches the terminal."
+        .Density => "Set spacing in chat."
+        .Effects => if w.term.still && w.prefs.on(.Effects) { "Reduced motion is on." } else { "Animate activity and pets." }
+        .Tips => "Show tips on Home."
+        .Colors => "Tint modes and warnings."
+        .Status => "Full shows token counts."
+        .Title => "Name the terminal tab."
+        .Activity => "Set tool output detail."
+        .Timestamps => "Show each message’s time."
+        .Diff => "Choose one or two columns."
+        .DiffLines => "Wrap or scroll sideways."
+        .Images => "Preview attached pictures."
+        .Pet => "Pick a pet for chat."
+        .PetMessages => "Let the pet comment."
+        .Notify => "Choose how to notify you."
+        .When => "Choose when alerts appear."
+        .Progress => "Show progress in the tab."
+        .Test => "Try a notification."
+        .Spell => "Choose when to check text."
+        .Language => "Choose a dictionary."
+        .WordUpdates => "Update terms from GitHub."
+        .Keys => "Edit keyboard bindings."
+        .Vim => "Begin in Normal mode."
+        .Paste => "Show large paste sizes."
+        .Speed => "Set lines per wheel step."
+        .Mouse => "Off uses terminal mouse."
+        .Finder => "Choose how @ finds files."
+        .Voice => "Choose your account voice."
+        .Microphone => "Choose a voice input."
+        .Speaker => "Choose a voice output."
+        .VoiceStart => "Set the initial mic state."
+        .Recaps => "Show what was loaded."
+        .AutoRecap => "Recaps use a model call."
+        .Names => "Naming may use Terra."
+        .Layout => "Preview shows details."
+        .Scope => "Choose projects to list."
+        .ResumeFolder => "Choose where work resumes."
+        .Provider => "Start with a new provider."
+        .Summary => "Set reasoning detail."
+        .Close => "Close Commands after use."
+        .OpenFiles => "Preview or use an editor."
+        .Editor => "Name your editor."
+        .Select => "Copy selected text."
+        .Deselect => "Clear selection on copy."
+        .Right => "Paste on right click."
+        .Panes => "Choose which panes dock."
+        .SessionsWidth => "Set Sessions width."
+        .InspectorWidth => "Set Inspector width."
+        .Recent => "List recent sessions."
+        .FinishedAgents => "Show agents that finished."
+        _ => about_setting(w,key)
+    }
+}
+priv fn setting_lines(w: Workspace,key: prefs.Key,width: u64,height: u64) -> Vec<paint.Row> {
+    let lines: Vec<paint.Row> = []
+    paint.block(mut lines,about_setting(w,key),width,.Muted,.Panel)
+    if lines.len() > height {
+        lines.clear()
+        paint.block(mut lines,brief_setting(w,key),width,.Muted,.Panel)
+    }
+    lines
+}
+// With no setting to explain, the note is one empty line.
+priv fn note_lines(w: Workspace,key: Option<prefs.Key>,width: u64,height: u64) -> Vec<paint.Row> {
+    if key is .Some(k) { return setting_lines(w,k,width,height) }
+    let lines: Vec<paint.Row> = []
+    paint.block(mut lines,"",width,.Muted,.Panel)
+    lines
+}
+priv fn settings_note(mut s: paint.Scene,w: Workspace,b: PopupBox,wide: bool) {
+    let saved = storage(w)
+    let key: Option<prefs.Key> = if !wide && w.selected < w.order.len() { .Some(w.prefs.rows[w.order[w.selected]].key) } else { .None }
+    let state: Vec<paint.Row> = []
+    if saved.is_empty() && b.explain == 0 { state = note_lines(w,key,b.pane-6,1) }
+    else { paint.block(mut state,saved,b.pane-6,if saved.contains("nsaved") { .Gold } else { .Muted },.Panel) }
+    // What went wrong can need both lines below the list.
+    let long = b.explain > 0 && state.len() > 1
+    if !long { paint.list(mut s,state,0,b.x+3,b.y+2+b.pad,b.pane-6,paint.min(state.len(),1),.Panel) }
+    if b.explain == 0 { return }
+    let lines: Vec<paint.Row> = []
+    if long { lines = move state } else { lines = note_lines(w,key,b.pane-6,2) }
+    paint.list(mut s,lines,0,b.x+3,b.y+b.height-4,b.pane-6,paint.min(lines.len(),2),.Panel)
+}
+priv fn reviewer_note(mut s: paint.Scene,w: Workspace,choice: str,x: u64,y: u64,width: u64) {
+    let auto = choice == "reviewer/auto_review"
+    let why = if auto { w.a.reviewers.auto_issue.clone() } else { w.a.reviewers.manual_issue.clone() }
+    if !why.is_empty() { s.put(x,y,width,why,.Gold,.Panel) }
+    else if w.menu == engine.TASK_APPROVALS {
+        s.put(x,y,width,"For new steps in this task",.Accent,.Panel)
+        s.put(x,y+1,width,"Pending requests stay open",.Gold,.Panel)
+    } else {
+        let who = if auto { "Codex approves" } else { "You approve" }
+        s.put(x,y,width,"$who${if w.a.busy { ", starting now" } else { "" }}",.Accent,.Panel)
+        s.put(x,y+1,width,if width < 41 { "Folder edits. Ask as needed." } else { "Also: change this folder, ask when needed" },.Gold,.Panel)
+    }
+}
+// Say which Codex setting a plain name stands for.
+priv fn permission_note(mut s: paint.Scene,value: str,x: u64,y: u64,width: u64) {
+    let profile = value.starts_with("profile/")
+    let name = value[(if profile { 8u64 } else { 7u64 })..].clone()
+    let scope = if profile && width < 36 { "Changes without approval" }
+        else if profile { "What Codex can change without asking" } else { "When Codex stops to ask" }
+    s.put(x,y,width,scope,.Accent,.Panel)
+    if name != "inherit" {
+        let label = "Codex calls this $name"
+        s.put(x,y+1,width,if paint.width(label) <= width { label } else { name },.Muted,.Panel)
+    }
+}
+priv fn popup_note(mut s: paint.Scene,w: Workspace,x: u64,y: u64,width: u64) {
+    if (w.menu == engine.TASK_APPROVALS || w.menu == engine.PERMISSIONS) && w.selected < w.order.len() {
+        let value = w.items[w.order[w.selected]].value
+        if value.starts_with("reviewer/") { reviewer_note(mut s,w,value,x,y,width) }
+        else if w.menu == engine.PERMISSIONS { permission_note(mut s,value,x,y,width) }
+    } else if w.menu == QUEUE_MENU && w.a.queue_paused {
+        s.put(x,y,width,"Paused  ${w.a.pause_reason}",.Gold,.Panel)
+    } else if w.menu == FILES_MENU && w.files.truncated {
+        s.put(x,y,width,"First 40,000 paths only",.Gold,.Panel)
+    } else if w.menu == BRANCHES && w.load.review.is_empty() && !w.items.is_empty() {
+        s.put(x,y,width,if w.a.branch.is_empty() { "No branch checked out" } else { "Current branch  ${w.a.branch}" },.Muted,.Panel)
+    }
+}
+// Draws the choices in view, and tells how many are still below them.
+priv fn popup_choices(mut s: paint.Scene,mut w: Workspace,b: PopupBox,visible: u64) -> u64 {
+    let (x,top) = (b.x,b.y+b.first)
+    layout_picker(mut w,visible)
+    let start = w.picker.top
+    if w.order.is_empty() {
+        let message: Vec<paint.Row> = []
+        paint.block(mut message,empty_label(w),b.width-6,.Muted)
+        paint.list(mut s,message,0,x+3,top,b.width-6,visible,.Panel)
+    }
+    for i in 0..w.order.len() {
+        let line = w.picker.positions[i]
+        if line < start { continue }
+        if line >= start+visible { break }
+        if line > start && group_heading(w,i) {
+            s.put(x+4,top+line-start-1,b.pane-7,group_name(w,i),.Soft,.Panel,true)
+        }
+        list_item(mut s,w,i,x+2,top+line-start,b.pane-5,false,w.menu == COMMANDS_MENU && b.explain > 0)
+    }
+    let below = 0u64
+    for at in w.picker.positions { if at >= start+visible { below += 1 } }
+    paint.scrollbar(mut s,"picker",x+b.pane-3,top,visible,w.picker.lines,start,.Panel)
+    below
+}
+priv fn settings_help(w: Workspace,narrow: bool) -> str {
+    if w.picker.editing { return if narrow || w.order.is_empty() { "←→ Edit   ↵ Results   Esc" } else { "←→ Edit   ↵ Results    Esc Close" } }
+    let i = if w.selected < w.order.len() { w.order[w.selected] } else { w.prefs.rows.len() }
+    let action = i < w.prefs.rows.len() && !w.prefs.rows[i].action.is_empty()
+    if !w.query.is_empty() { return if action { "↵ Open   Tab Search   Esc" } else { "←→ Change   Tab Search   Esc" } }
+    if action {
+        let name = if w.prefs.rows[i].free { "Choose" } else { w.items[i].value.clone() }
+        return if narrow { "↵ $name  Tab Group  Esc" } else { "↵ $name   Tab Group   Esc Close" }
+    }
+    if narrow { "←→ ↵ Change  Tab Group  Esc" } else { "← → or ↵ Change    Tab Group    Esc Close" }
+}
+priv fn commands_help(w: Workspace,narrow: bool) -> str {
+    if !w.a.hint.is_empty() { return w.a.hint.clone() }
+    if narrow { "↑↓  ↵ Run  Tab Insert  Esc" } else { "↑↓ Choose    ↵ Run    Tab Insert    Esc Close" }
+}
+priv fn links_help(w: Workspace,narrow: bool) -> str {
+    if !w.a.hint.is_empty() { return w.a.hint.clone() }
+    if narrow { "↵ Go  ^Y Copy  ^R Show  Esc" } else { "↵ Open    Ctrl-Y Copy    Ctrl-R Show in folder    Esc Close" }
+}
+priv fn levels_help(w: Workspace,narrow: bool) -> str {
+    if engine.keeps_default(w.a,w.next_model) { return if narrow { "↵ Use in this session  Esc" } else { "↵ Use in this session    Esc Close" } }
+    if narrow { "↵ Save  Tab This session  Esc" } else { "↵ Save as default    Tab This session only    Esc Close" }
+}
+// What the keys do in a list that loaded and has nothing special to say.
+priv fn menu_help(w: Workspace,narrow: bool) -> str {
+    if w.menu == SETTINGS_MENU { return settings_help(w,narrow) }
+    if w.menu == engine.TASK_APPROVALS { return if narrow { "↵ Select   Esc Back" } else { "↵ Select    Esc Back    Your defaults stay the same" } }
+    if w.menu == COMMANDS_MENU { return commands_help(w,narrow) }
+    if explains(w.menu) && w.picker.description_end > 0 { return if narrow { "Pg↑↓ Read  ↵ Select  Esc" } else { "PgUp/PgDn Read    ↵ Select    Esc Cancel" } }
+    if is_confirm(w.menu) { return "↵ Select    Esc Cancel" }
+    if w.menu == LINKS_MENU { return links_help(w,narrow) }
+    if w.menu == LEVELS { return levels_help(w,narrow) }
+    if narrow { "↵ Select    Esc Close" } else { "↑↓ Choose    ↵ Select    Esc Close" }
+}
+priv fn popup_help(w: Workspace,width: u64) -> str {
+    let count = w.order.len()
+    let narrow = width < 49 || w.menu == LINKS_MENU && width < 64 || w.menu == LEVELS && width < 58
+    if w.menu == ATTACHMENTS_MENU && w.selected < count && w.order[w.selected] >= 2 { return "↵ Remove  ${w.items[w.order[w.selected]].description}" }
+    if queue_at(w) is .Some(i) { return queue_help(w,i,narrow) }
+    if w.menu == engine.MODEL_MENU && count > 0 && !w.a.listing.error.is_empty() {
+        return if narrow { "Cached   Ctrl-R Retry" } else { "Showing cached models    Ctrl-R Retry    Esc Close" }
+    }
+    if w.menu == TREES && !narrow && !trees_note(w).is_empty() { return "↵ Select    Esc Close    ${ui.tokens.fit(trees_note(w),width-29,.Right)}" }
+    if !w.a.listing.error.is_empty() || (w.menu == FILES_MENU || !w.a.listing.name.is_empty()) && count == 0 { return "Ctrl-R Retry    Esc Back" }
+    if w.menu == SETTINGS_MENU && !w.a.hint.is_empty() { return w.a.hint.clone() }
+    if w.menu == TERMINALS_MENU { return if narrow { "/stop ends them   Esc" } else { "Esc Close    /stop ends all of them" } }
+    if w.menu == APPS_MENU { return "↑↓ Scroll    Esc Close" }
+    if w.picker.limited { return "Type to narrow   Esc Close" }
+    menu_help(w,narrow)
+}
+priv fn popup_foot(mut s: paint.Scene,w: Workspace,b: PopupBox,below: u64) {
+    let (x,y,h) = (b.x,b.y,b.height)
+    let help = popup_help(w,b.width)
+    if nested(w) { help = help.replace("Esc Close","Esc Back").replace("Esc Cancel","Esc Back") }
+    if w.menu == SETTINGS_MENU && !w.a.hint.is_empty() { s.put(x+2,y+h-2,b.width-4,help,.Gold,.Panel) }
+    else { key_row(mut s,x+2,y+h-2,b.width-4,help) }
+    if below == 0 { return }
+    let label = " ↓ $below more "
+    let n = paint.width(label)
+    // On the frame, or beside the keys where they leave room.
+    let row = if s.theme.framed() || paint.width(help)+n+6 > b.pane { y+h-1 } else { y+h-2 }
+    s.put(x+b.pane-3-n,row,n,label,.Muted,.Panel)
+}
+priv fn popup_pet(mut s: paint.Scene,mut w: Workspace,b: PopupBox) {
+    if w.selected < w.order.len() && (w.pets.pixels || preview_size(w,s.rows).0 > 0) {
+        let name = w.items[w.order[w.selected]].value.clone()
+        place_pet(mut w,name)
+    }
+    pet_preview(mut s,w,b.x,b.y+1,b.width)
+}
+priv fn popup(mut s: paint.Scene, mut w: Workspace) {
+    if w.menu == VIEW_SOURCE_MENU { source_view(mut s,mut w); return }
+    if asks_text(w.menu) { text_dialog(mut s,w); return }
+    if browsing(w) { inventory_view(mut s,mut w); return }
+    let settings = w.menu == SETTINGS_MENU
+    let confirm = is_confirm(w.menu)
+    let custom = explains(w.menu)
+    let docs = w.menu == SHORTCUTS_MENU
+    let wide = preview_room(w,s.cols,s.rows)
+    let width = popup_width(w,s.cols,s.rows,wide)
+    let desc: Vec<paint.Row> = []
+    if custom { paint.block(mut desc,popup_message(w),width-6,.Text) }
+    // Keep the window stable while typing. A tall terminal can display
+    // more choices, while short lists only take the space they need.
+    let pad = paint.metrics(w.prefs.value(.Density),s.rows).pad
+    let footer = paint.spacing(w.prefs.value(.Density),s.rows)
+    // Without a preview the description takes two lines below the list, with a
+    // gap above them at any density.
+    let explain = if settings && !wide && s.rows >= 20 { 3-footer } else { 0u64 }
+    let first = popup_first(w,width,s.rows,pad)
+    let room = paint.min(s.rows-(if s.rows >= 26 { 6u64 } else { 2u64 }),44)
+    // The size of the window and the density decide the gaps.
+    position_picker(mut w)
+    let capacity = popup_capacity(w,footer)
+    let fit = if wide { paint.max(capacity,paint.min(23,paint.sub(s.rows,16))) } else { capacity }
+    let choices = paint.max(if footer > 0 { 1 } else { 3 },fit)
+    let h = if custom { paint.min(s.rows-2,paint.max(2,desc.len())+4+footer+choices) }
+        else if confirm || w.menu == engine.TASK_APPROVALS { paint.min(s.rows-2,first+2+footer+choices) }
+        else if docs { room }
+        else { paint.min(room,first+2+footer+explain+paint.max(5,fit)) }
+    if custom { first = h-2-footer-choices }
+    let details = command_explanation(w,width-5)
+    if !details.is_empty() { explain = paint.min(details.len(),paint.sub(h,first+4+footer)) }
+    let b = PopupBox { x:(s.cols-width)/2,y:(s.rows-h)/2,width,height:h,pane:if wide { width*46/100 } else { width },pad,first,explain }
+    modal(mut s,width,h,popup_title(w),true,animated(w))
+    if w.menu == PETS_MENU { popup_pet(mut s,mut w,b) }
+    if custom { popup_text(mut s,mut w,desc,b) }
+    if settings { tabs(mut s,w,b.x,b.y+1+pad,width); settings_note(mut s,w,b,wide) }
+    else { popup_note(mut s,w,b.x+2,b.y+1,width-4) }
+    if !confirm { query_box(mut s,w,b.x,b.y+first-2,b.pane) }
+    let visible = h-first-2-footer-explain
+    if docs { help_rows(mut s,mut w,b.x+3,b.y+first,width-6,visible); return }
+    let below = popup_choices(mut s,mut w,b,visible)
+    if !details.is_empty() && explain > 0 { paint.list(mut s,details,0,b.x+3,b.y+h-2-explain,width-6,explain,.Panel) }
+    if wide {
+        let top = if settings { b.y+3+pad } else { b.y+2 }
+        draw_preview(mut s,mut w,b.x+b.pane+1,top,width-b.pane-4,paint.sub(b.y+h-3,top))
+    }
+    popup_foot(mut s,w,b,below)
+}
+priv fn popup_text(mut s: paint.Scene,mut w: Workspace,desc: Vec<paint.Row>,b: PopupBox) {
+    let visible = b.first-2
+    w.picker.description_height = visible
+    w.picker.description_end = paint.sub(desc.len(),visible)
+    w.picker.description_top = paint.min(w.picker.description_top,w.picker.description_end)
+    paint.list(mut s,desc,w.picker.description_top,b.x+3,b.y+1,b.width-6,visible,.Panel,"instructions")
+}
+
+priv fn decision(mut s: paint.Scene, mut w: Workspace) {
+    let width = dialog_width(s.cols,86,104)
+    if !w.a.requests.is_empty() { request_dialog(mut s,mut w); return }
+    let h = s.rows-4
+    let x = (s.cols-width)/2
+    let y = (s.rows-h)/2
+    let rows: Vec<paint.Row> = []
+    let title = "Send feedback?"
+    if w.confirming == "Fix" { title = if w.a.planning { "Exit planning and fix?" } else { "Fix these issues?" } }
+    else if w.confirming == "Discuss" { title = "Discuss in Plan mode?" }
+    else if w.confirming == "Revise" { title = "Request a revised plan?" }
+    if w.confirming != "Revise" && unverified(w) > 0 { paint.block(mut rows,held_label(w),width-6,.Gold); rows.push(paint.Row {}) }
+    paint.block(mut rows,w.preview_text,width-6)
+    if !w.peer.is_empty() { title = if w.a.side.serial > 0 { "Side ${w.a.side.serial}   $title" } else { "Main   $title" } }
+    modal(mut s,width,h,title,false,animated(w))
+    let body = h-5
+    w.a.request_end = paint.sub(rows.len(),body)
+    w.a.request_scroll = paint.min(w.a.request_scroll,w.a.request_end)
+    paint.list(mut s,rows,w.a.request_scroll,x+3,y+2,width-6,body,.Panel,"request")
+    let by = y+h-2
+    if w.a.request_scroll < w.a.request_end {
+        s.shortcut(x+2,by," ↓ Read more ",.More,.Gold,.Panel)
+        s.button(x+18,by," Cancel ",.Decline,.Muted,.Panel)
+    } else {
+        s.shortcut(x+2,by," ↵ ${w.confirming} ",.Accept,.Green,.Panel)
+        s.button(x+16,by," Cancel ",.Decline,.Muted,.Panel)
+    }
+}

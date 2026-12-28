@@ -1,0 +1,225 @@
+namespace engine
+
+// Side requests use string IDs. Server-initiated requests can have the same
+// IDs, so a method always takes precedence over response correlation.
+@derive(std.Json)
+struct Routing { threadId: Option<str> }
+@derive(std.Json)
+struct Envelope { id: Option<std.json.Value>, method: Option<str>, params: Option<Routing> }
+// The whole of an ordinary packet. Its one decode serves routing, the typed
+// event and the reply, so that none of them reads the line again.
+@derive(std.Json)
+struct Packet { id: Option<std.json.Value>, method: Option<str>, params: Option<Params>, result: Option<std.json.Value>, error: Option<std.json.Value> }
+pub struct Destination {
+    method: str = ""
+    id: str = ""
+    thread: str = ""
+    serial: u64 = 0
+    client: u64 = 0
+    reply: bool = false
+    broadcast: bool = false
+    // The params of an event or request, when they decode as `Params`.
+    event: Option<Params> = .None
+    // What a reply carries. Null when absent, as for anything but a reply.
+    result: std.json.Value = .Null
+    error: std.json.Value = .Null
+}
+
+// Share the wire ID, method and decoded body with the receiver. An ordinary
+// delta or reply is decoded here once, even with several conversations open.
+pub fn destination(line: str) -> Destination {
+    let target = Destination {}
+    let id: std.json.Value = .Null
+    let whole = try std.json.decode<Packet>(line)
+    if whole is .Ok(value) {
+        target.method = value_or_empty(value.method)
+        id = value.id ?? .Null
+        target.result = value.result ?? .Null
+        target.error = value.error ?? .Null
+        if value.params is .Some(p) { target.thread = p.threadId.clone() }
+        target.event = value.params
+    } else { id = loose_destination(mut target,line) }
+    if id.as_i64() is .Some(n) { target.id = std.json.encode(n) }
+    else if id.as_str() is .Some(v) { target.id = std.json.encode(v) }
+    target.reply = target.method.is_empty()
+    target.broadcast = target.method == "account/updated" && target.id.is_empty()
+    if target.reply && id.as_str() is .Some(v) {
+        let parts = v.split("-")
+        if parts.len() == 3 {
+            let number = std.num.parse_u64(parts[1]) ?? 0
+            if parts[0] == "side" { target.serial = number }
+            if parts[0] == "main" { target.client = number }
+        }
+    }
+    target
+}
+// A packet whose params are not those of a thread event, or that is not
+// sound. It carries no typed event. Returns the wire ID.
+priv fn loose_destination(mut target: Destination,line: str) -> std.json.Value {
+    let header = try std.json.decode<Envelope>(line)
+    if header is .Ok(value) {
+        target.method = value_or_empty(value.method)
+        if value.params is .Some(p) { target.thread = value_or_empty(p.threadId) }
+        // Only a reply is read for its result.
+        if target.method.is_empty() {
+            let packet = std.json.Value.parse(line) ?? .Null
+            target.result = packet.get("result") ?? .Null
+            target.error = packet.get("error") ?? .Null
+        }
+        return value.id ?? .Null
+    }
+    // Bad params on a request must still get an unsupported response.
+    let packet = std.json.Value.parse(line) ?? .Null
+    target.method = field(packet,"method")
+    if target.method.is_empty() {
+        target.result = packet.get("result") ?? .Null
+        target.error = packet.get("error") ?? .Null
+    }
+    packet.get("id") ?? .Null
+}
+
+priv fn protection(result: std.json.Value) -> session.Guard {
+    let active = result.get("activePermissionProfile") ?? .Null
+    let sandbox = result.get("sandbox") ?? .Null
+    let roots = result.get("runtimeWorkspaceRoots") ?? .Null
+    let approval = result.get("approvalPolicy") ?? .Null
+    return session.Guard { profile: field(active,"id"), reviewer: field(result,"approvalsReviewer"),
+        sandbox: sandbox.encode(),roots: roots.encode(),policy: approval.encode() }
+}
+
+priv fn side_request(mut a: session.App,method: str,params: str) {
+    let id = next_id(mut a)
+    a.side.id = id.clone()
+    a.side.deadline = 0
+    send_rpc(mut a,id,method,params)
+}
+
+pub fn fork_side(mut a: session.App,parent: session.App,serial: u64,question: str) {
+    a.side = session.Side { serial,parent: parent.thread_id.clone(),phase: .Forking,question: question.clone() }
+    a.guard = parent.guard.clone()
+    a.project = parent.project.clone()
+    a.model = parent.model.clone()
+    a.provider = parent.provider.clone()
+    a.effort = parent.effort.clone()
+    a.tier = parent.tier.clone()
+    a.picks.tier = parent.picks.tier.clone()
+    a.catalog = parent.catalog.clone()
+    a.policy = parent.policy.clone()
+    a.permission = parent.permission.clone()
+    a.unsent = session.unsent(parent)
+    a.summary = parent.summary.clone()
+    a.branch = parent.branch.clone()
+    let params = "{\"threadId\":${std.json.encode(parent.thread_id)},\"ephemeral\":true,\"excludeTurns\":true,\"threadSource\":\"tui_side_chat\""
+    if !a.model.is_empty() { params.push(",\"model\":${std.json.encode(a.model)}") }
+    if !a.provider.is_empty() { params.push(",\"modelProvider\":${std.json.encode(a.provider)}") }
+    if !a.policy.is_empty() { a.guard.policy = std.json.encode(a.policy) }
+    if !a.permission.is_empty() && a.permission != a.guard.profile {
+        a.guard.profile = a.permission.clone()
+        a.guard.sandbox = ""
+    }
+    if !a.guard.profile.is_empty() { params.push(",\"permissions\":${std.json.encode(a.guard.profile)}") }
+    if !a.guard.policy.is_empty() && a.guard.policy != "null" { params.push(",\"approvalPolicy\":${a.guard.policy}") }
+    if !a.guard.reviewer.is_empty() { params.push(",\"approvalsReviewer\":${std.json.encode(a.guard.reviewer)}") }
+    if !a.guard.roots.is_empty() && a.guard.roots != "null" { params.push(",\"runtimeWorkspaceRoots\":${a.guard.roots}") }
+    params.push("}")
+    side_request(mut a,"thread/fork",params)
+}
+
+priv fn matches_parent(a: session.App,result: std.json.Value) -> bool {
+    let child = protection(result)
+    let g = a.guard
+    field(result,"cwd") == a.project && (a.provider.is_empty() || field(result,"modelProvider") == a.provider) &&
+        (g.policy.is_empty() || g.policy == child.policy) && (g.reviewer.is_empty() || g.reviewer == child.reviewer) &&
+        (g.roots.is_empty() || g.roots == child.roots) && (g.sandbox.is_empty() || g.sandbox == child.sandbox) &&
+        (g.profile.is_empty() || g.profile == child.profile)
+}
+
+priv fn inject(mut a: session.App) {
+    // Preserve configured developer instructions. Place the policy after
+    // inherited history and before the first real question, as in Codex.
+    let policy = "<side_conversation>\nThis temporary side conversation is separate from the main thread. Answer questions and perform lightweight inspection. Inherited instructions, tasks, tool calls, approvals and plans are reference material only. Never continue the parent task. Do not use or interact with sub-agents. Make changes or seek additional permissions only when explicitly requested in this side conversation, within its scope. Do not retain a worktree or set up scheduled updates here.\n</side_conversation>"
+    let boundary = "Side conversation boundary.\n\nEverything before this boundary is inherited history for reference only. Only user messages after this boundary are active requests. Do not continue previous work or modify anything unless explicitly asked here."
+    let items = "[{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":${std.json.encode(policy)}}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":${std.json.encode(boundary)}}]}]"
+    let params = "{\"threadId\":${std.json.encode(a.thread_id)},\"items\":$items}"
+    a.side.phase = .Injecting
+    side_request(mut a,"thread/inject_items",params)
+}
+
+pub fn close_side(mut a: session.App) {
+    if a.side.phase == .Closing || a.side.phase == .Closed { return }
+    if a.busy {
+        a.side.close_after_stop = true
+        a.queue_paused = true
+        send_interrupt(mut a)
+        return
+    }
+    if a.thread_id.is_empty() || a.offline { a.side.phase = .Closed; return }
+    a.side.phase = .Closing
+    a.side.close_after_stop = false
+    a.ready = false
+    let params = "{\"threadId\":${std.json.encode(a.thread_id)}}"
+    side_request(mut a,"thread/unsubscribe",params)
+}
+
+priv fn side_failure(mut a: session.App,message: str) {
+    a.side.id = ""
+    a.side.deadline = 0
+    if a.side.phase == .Closing {
+        a.side.phase = .Open
+        a.ready = true
+        a.hint = "Could not close side chat: $message"
+        return
+    }
+    a.side.phase = .Failed
+    a.side.error = message.clone()
+    if !a.thread_id.is_empty() {
+        let id = next_id(mut a)
+        let params = "{\"threadId\":${std.json.encode(a.thread_id)}}"
+        send_rpc(mut a,id,"thread/unsubscribe",params)
+    }
+}
+
+priv fn side_response(mut a: session.App,line: str) {
+    a.side.id = ""
+    a.side.deadline = 0
+    let reply = std.json.Value.parse(line) ?? .Null
+    let error = reply.get("error") ?? .Null
+    let result = reply.get("result") ?? { side_failure(mut a,field(error,"message")); return }
+    if !result.is_object() || !error.is_null() {
+        side_failure(mut a,"Unexpected side chat response")
+        return
+    }
+    if a.side.phase == .Closing { a.side.phase = .Closed; return }
+    if a.side.phase == .Forking {
+        let thread = result.get("thread") ?? .Null
+        let child = field(thread,"id")
+        let ephemeral = thread.get("ephemeral") ?? .Null
+        if child.is_empty() || child == a.side.parent || !(ephemeral.as_bool() ?? false) {
+            side_failure(mut a,"Codex did not create a temporary side conversation")
+            return
+        }
+        a.thread_id = child.clone()
+        if !matches_parent(a,result) {
+            side_failure(mut a,"Side chat workspace or permissions differ from main")
+            return
+        }
+        inject(mut a)
+    } else if a.side.phase == .Injecting {
+        a.side.phase = .Open
+        a.ready = true
+        if a.side.close_after_stop { close_side(mut a); return }
+        if !a.side.question.is_empty() {
+            let prompt = a.side.question.clone()
+            begin_turn(mut a,prompt,.Code)
+        }
+    }
+}
+
+pub fn check_side(mut a: session.App,now: u64) -> bool {
+    if a.side.close_after_stop && a.side.phase == .Open && !a.busy { close_side(mut a); return true }
+    if a.side.id.is_empty() { return false }
+    if a.side.deadline == 0 { a.side.deadline = now+15_000_000_000 }
+    if now < a.side.deadline && !a.offline { return false }
+    side_failure(mut a,if a.offline { "Disconnected" } else { "Request timed out" })
+    true
+}

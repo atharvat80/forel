@@ -1,0 +1,504 @@
+namespace session
+
+// Local revisions, notes and submitted plans live alongside the Codex-owned transcript.
+@derive(std.Json)
+pub struct Revision {
+    key: str, original: str, text: str
+    // Counts the versions of this plan from 1 and never changes. Comments
+    // refer to it, so it must not depend on what else is in the list.
+    id: u64 = 0
+}
+@derive(std.Json)
+pub struct Comment {
+    key: str = ""
+    version: u64 = 0
+    path: str = ""
+    comparison: str = ""
+    // The id of a Revision. Zero denotes the original. Only historical notes are pinned; active
+    // notes keep following unique excerpts through subsequent local edits.
+    pinned: bool = false
+    revision: u64 = 0
+    side: str = ""
+    position: u64 = 0
+    quote: str = ""
+    context: str = ""
+    body: str = ""
+    checked: bool = true
+    resolved: bool = false
+    outdated: bool = false
+    // The last read of the working tree did not show its line, but was not
+    // complete either. Never saved, because a new window has read nothing yet.
+    unverified: bool = false
+    // Part of the request that is on its way. Only these are done afterwards.
+    sent: bool = false
+}
+
+// Both producers and the reader use these identities. File headers may
+// contain spaces, so prefer the two separate paths over the joined header.
+pub struct PatchPaths { before: str = "", after: str = "" }
+
+priv fn patch_path(raw: str,prefix: str) -> str {
+    let end = raw.find("\t") ?? raw.len()
+    if raw.starts_with(prefix) { return raw[prefix.len()..end].clone() }
+    raw[0..end].clone()
+}
+
+pub fn patch_paths(lines: Vec<str>,at: u64) -> PatchPaths {
+    let header = lines[at]
+    let p = PatchPaths {}
+    if header.starts_with("diff --git ") {
+        let names = header[11..]
+        let split = names.find(" b/") ?? names.len()
+        p.before = patch_path(names[0..split],"a/")
+        p.after = if split < names.len() { names[split+3..].clone() } else { p.before.clone() }
+    }
+    let j = at
+    while j < lines.len() {
+        let line = lines[j]
+        if j > at && (line.starts_with("diff --git ") || line.starts_with("@@")) { break }
+        if line.starts_with("--- ") { p.before = patch_path(line[4..],"a/") }
+        if line.starts_with("+++ ") { p.after = patch_path(line[4..],"b/"); break }
+        if line.starts_with("rename from ") { p.before = line[12..].clone() }
+        if line.starts_with("rename to ") { p.after = line[10..].clone() }
+        j += 1
+    }
+    if p.before == "/dev/null" || p.before.is_empty() { p.before = p.after.clone() }
+    if p.after == "/dev/null" || p.after.is_empty() { p.after = p.before.clone() }
+    p
+}
+@derive(std.Json)
+pub struct Submission { key: str, text: str, turn: str }
+@derive(std.Json)
+pub struct ReviewBook {
+    version: u64 = 4
+    submissions: Vec<Submission> = []
+    planning: bool = false
+    revisions: Vec<Revision> = []
+    comments: Vec<Comment> = []
+    dialogues: Vec<Dialogue> = []
+}
+
+// One of the user's own files, as this window knows it.
+pub struct Local {
+    // Why nothing may be saved over it, or "" when it is safe to.
+    issue: str = ""
+    // What this window had when it last matched the file.
+    base: str = ""
+    // The text of the file at that moment, to notice a save by another window.
+    seen: str = ""
+    // Where this window saves since another one changed the file.
+    copy: str = ""
+}
+pub const KEPT: str = "The file stays as it is    Ctrl-R Retry"
+
+// The mode alone is no reason to touch a file that can't be read.
+pub fn notes_text(a: App) -> str {
+    let book = settled(a.book)
+    book.planning = false
+    std.json.encode(book)
+}
+// Which comments are on their way is known only while their request runs, and
+// which lines are there only after a read. Neither is saved.
+priv fn settled(book: ReviewBook) -> ReviewBook {
+    let out = book.clone()
+    for c in mut out.comments { c.sent = false; c.unverified = false }
+    out
+}
+pub fn saved_book(a: App) -> str { std.json.encode(settled(a.book)) }
+pub fn note_body(c: Comment) -> str { "\n> ${c.quote}\nFeedback: ${c.body}" }
+// A turn that outlived the last window can still carry some of them.
+priv fn find_sent(mut a: App) {
+    for c in mut a.book.comments { c.sent = false; c.unverified = c.key == "worktree" }
+    if a.restored.is_empty() { return }
+    for e in a.entries {
+        if e.role != .User || e.turn != a.restored { continue }
+        for c in mut a.book.comments { if !c.resolved && e.text.contains(note_body(c)) { c.sent = true; a.sending = true } }
+    }
+}
+
+pub fn latest(a: App, role: Role) -> u64 {
+    let i = a.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = a.entries[i]
+        if e.role == role && !e.text.is_empty() && (role != .Plan || e.status == .Completed) { return i }
+    }
+    a.entries.len()
+}
+// Whether entry i belongs to the turn that is running now.
+pub fn underway(a: App,i: u64) -> bool { a.busy && i >= a.turn_start }
+// Unlike `latest`, also a plan that is still being written or was cut off.
+pub fn newest_plan(a: App) -> u64 {
+    let i = a.entries.len()
+    while i > 0 {
+        i -= 1
+        if a.entries[i].role == .Plan && !a.entries[i].text.is_empty() { return i }
+    }
+    a.entries.len()
+}
+// Codex has begun a plan, but sent none of its text.
+pub fn blank_plan(a: App) -> bool {
+    for i in a.turn_start..a.entries.len() {
+        let e = a.entries[i]
+        if e.role == .Plan && e.status != .Completed && e.text.is_empty() && underway(a,i) { return true }
+    }
+    false
+}
+pub fn plan(a: App) -> str {
+    let i = latest(a,.Plan)
+    if i < a.entries.len() { a.entries[i].text.clone() } else { "" }
+}
+pub fn comment_count(a: App, key: str = "") -> u64 {
+    let n = 0u64
+    for c in a.book.comments {
+        if c.resolved || !key.is_empty() && key != c.key { continue }
+        // Keep the notes on their plan without advertising them as pending work.
+        if key.is_empty() && submitted(a,c.key) { continue }
+        n += 1
+    }
+    n
+}
+pub fn update_proposal(mut a: App, id: str, text: str, complete: bool) {
+    let i = entry_index(mut a,id,.Plan)
+    if a.entries[i].status == .Completed { return }
+    a.entries[i].key = "plan/${a.turn_id}/$id"
+    if complete {
+        a.entries[i].original = text.clone()
+        a.entries[i].text = text.clone()
+        a.entries[i].status = .Completed
+    } else {
+        a.entries[i].text.push(text)
+    }
+}
+
+// No plan gets this far, so a comment that lost its version never finds another.
+pub const NO_REVISION: u64 = 4_294_967_295
+pub fn last_revision(book: ReviewBook,key: str) -> u64 {
+    let last = 0u64
+    for r in book.revisions { if r.key == key && r.id > last { last = r.id } }
+    last
+}
+pub fn revision_text(a: App,key: str,id: u64) -> Option<str> {
+    for r in a.book.revisions { if r.key == key && r.id == id { return .Some(r.text.clone()) } }
+    .None
+}
+// Up to version 3 a comment named the place of its revision among those of
+// all plans.
+priv fn number_revisions(mut book: ReviewBook) {
+    for i in 0..book.revisions.len() {
+        let key = book.revisions[i].key.clone()
+        book.revisions[i].id = last_revision(book,key)+1
+    }
+    for i in 0..book.comments.len() {
+        let c = book.comments[i].clone()
+        if c.side != "plan" || c.revision == 0 { continue }
+        let at = c.revision-1
+        book.comments[i].revision = if at < book.revisions.len() && book.revisions[at].key == c.key { book.revisions[at].id } else { NO_REVISION }
+    }
+}
+
+pub fn revise(mut a: App,i: u64,text: str) {
+    if i >= a.entries.len() || a.entries[i].submitted || a.entries[i].key == a.pending_plan { return }
+    let key = a.entries[i].key.clone()
+    let original = a.entries[i].original.clone()
+    let id = last_revision(a.book,key)+1
+    a.book.revisions.push(Revision { key: move key, original: move original, text: text.clone(),id })
+    a.entries[i].text = text.clone()
+    a.entries[i].edited = text != a.entries[i].original
+    a.dirty = true
+    a.version += 1
+}
+priv fn restore_plan(mut entries: Vec<Entry>,r: Revision) {
+    for e in entries { if e.role == .Plan && e.key == r.key { return } }
+    // A written reply that became a plan takes its own place again.
+    if r.key.ends_with("/reply") {
+        let at = entries.len()
+        for j in 0..entries.len() {
+            if entries[j].role == .Assistant && r.key == "plan/${entries[j].turn}/reply" { at = j }
+        }
+        if at < entries.len() { use_as_plan(mut entries[at],r.key); return }
+    }
+    entries.push(Entry { role: .Plan, key: r.key.clone(), original: r.original.clone(), status: .Completed })
+}
+pub fn restore_book(mut a: App,move book: ReviewBook) {
+    a.book = move book
+    if a.book.version < 4 { number_revisions(mut a.book) }
+    a.book.version = 4
+    a.planning = a.book.planning
+    find_sent(mut a)
+    restore_dialogues(mut a)
+    for r in a.book.revisions { restore_plan(mut a.entries,r) }
+    settle_plans(mut a)
+    for record in a.book.submissions {
+        for e in mut a.entries {
+            if e.role == .User && e.turn == record.turn && e.text == "Implement the following plan:\n\n${record.text}" {
+                e.text = "Implement this plan"
+            }
+        }
+        for c in mut a.book.comments { if c.key == record.key { c.checked = false } }
+    }
+    for i in 0..a.entries.len() {
+        if a.entries[i].role == .User && a.entries[i].text.contains(SAVED) { a.entries[i].own = .Some(own_prompt(a,a.entries[i])) }
+    }
+    a.version += 1
+}
+
+// What each plan reads and whether it is locked follow from the book alone, so
+// the page, its comments and a later resume always agree.
+priv fn settle_plans(mut a: App) {
+    for i in 0..a.entries.len() {
+        if a.entries[i].role != .Plan || a.entries[i].status != .Completed { continue }
+        let key = a.entries[i].key.clone()
+        if revision_text(a,key,last_revision(a.book,key)) is .Some(text) { a.entries[i].text = text.clone() }
+        else if !a.entries[i].original.is_empty() { a.entries[i].text = a.entries[i].original.clone() }
+        a.entries[i].edited = a.entries[i].text != a.entries[i].original
+        a.entries[i].submitted = false
+        for s in a.book.submissions {
+            if s.key == key { a.entries[i].submitted = true; a.entries[i].text = s.text.clone() }
+        }
+    }
+}
+
+pub fn use_as_plan(mut e: Entry,key: str) {
+    e.role = .Plan
+    e.key = key.clone()
+    e.status = .Completed
+    e.original = e.text.clone()
+    e.can_plan = false
+}
+
+// The proposal that waits for a decision. Any later work or message means the
+// conversation has moved on.
+pub fn ready_plan(a: App) -> Option<u64> {
+    let i = latest(a,.Plan)
+    if i >= a.entries.len() || a.busy || a.side.serial != 0 || a.entries[i].submitted || !a.pending_plan.is_empty() { return .None }
+    for j in i+1..a.entries.len() {
+        let e = a.entries[j]
+        if e.role == .User || e.role == .Tool || e.role == .Changes { return .None }
+    }
+    .Some(i)
+}
+
+pub fn submitted(a: App,key: str) -> bool {
+    for item in a.book.submissions { if item.key == key { return true } }
+    false
+}
+
+// Only a successful start response or turn/started acknowledges submission.
+// Record the actual displayed version, which can be older than the latest edit.
+pub fn accept_plan(mut a: App,turn: str) {
+    if a.pending_plan.is_empty() || turn.is_empty() { return }
+    for c in mut a.book.comments { if c.key == a.pending_plan { c.checked = false } }
+    a.book.submissions.push(Submission { key: a.pending_plan.clone(), text: a.pending_text.clone(), turn: turn.clone() })
+    settle_plans(mut a)
+    a.pending_plan = ""
+    a.pending_text = ""
+    a.planning = false
+    a.book.planning = false
+    if !a.queued.is_empty() && a.queued[0].kind == .Plan { pause_queue(mut a,"Plan submitted") }
+    a.dirty = true
+    a.refresh_history = true
+    a.version += 1
+}
+
+// Turn-level diff notifications are replacements. Keep each summary in its
+// own turn and count once per patch, never on a normal paint or pointer move.
+pub fn patch(mut a: App,text: str,partial: bool = false) {
+    let i = entry_index(mut a,"patch",.Changes)
+    let (each,plus,minus) = diff_files(text)
+    let changes = once_each(each)
+    let files = changes.len()
+    a.entries[i].changes = move changes
+    let name = if partial { "Partial diff" } else if files == 1 { "1 file" } else if files > 1 { "$files files" } else { "Changes" }
+    a.entries[i].title = "$name   +$plus  −$minus"
+    a.entries[i].key = "diff/${a.turn_id}"
+    a.entries[i].text = text.clone()
+    a.entries[i].status = if partial { .Partial } else { .Completed }
+}
+// The patches of a restored turn come one after another, and may edit a file
+// more than once. The summary names it once, with all of its lines.
+priv fn once_each(changes: Vec<FileChange>) -> Vec<FileChange> {
+    let out: Vec<FileChange> = []
+    for c in changes {
+        let at = for k in 0..out.len() { if out[k].path == c.path { break k } } else { out.len() }
+        if at < out.len() { out[at].added += c.added; out[at].removed += c.removed }
+        else { out.push(c.clone()) }
+    }
+    out
+}
+// The files of a diff with their lines, and the lines of all of it.
+pub fn edit_file(lines: Vec<str>,i: u64) -> FileChange {
+    let paths = patch_paths(lines,i)
+    let before = paths.before
+    let target = paths.after
+    let file = FileChange { path:target.clone() }
+    if target.is_empty() || target == "/dev/null" { file.path = before.clone(); file.verb = "Deleted" }
+    else if before == "/dev/null" { file.verb = "Added" }
+    else if !before.is_empty() && before != target { file.path = "$before → $target"; file.verb = "Renamed" }
+    for j in i+1..lines.len() {
+        if j >= i+7 || lines[j].starts_with("diff --git ") || lines[j].starts_with("@@") { break }
+        if lines[j].starts_with("new file") || lines[j].starts_with("--- /dev/null") { file.verb = "Added" }
+        if lines[j].starts_with("deleted file") || lines[j].starts_with("+++ /dev/null") { file.verb = "Deleted" }
+    }
+    file
+}
+// Only patch updates need to count lines. A folded tool can reuse the header.
+pub fn set_edit(mut e: Entry,move text: str) {
+    let (changes,_,_) = diff_files(text,true)
+    e.changes = move changes
+    e.text = move text
+}
+pub fn diff_files(text: str,edit: bool = false) -> (Vec<FileChange>,u64,u64) {
+    let changes: Vec<FileChange> = []
+    let files = 0u64
+    let plus = 0u64
+    let minus = 0u64
+    let hunk = false
+    let lines = text.split("\n")
+    for j in 0..lines.len() {
+        let line = lines[j]
+        if line.starts_with("diff --git ") || edit && files == 0 && line.starts_with("--- ") {
+            if edit { changes.push(edit_file(lines,j)) }
+            else {
+                let paths = patch_paths(lines,j)
+                changes.push(FileChange { path:paths.after.clone() })
+            }
+            files += 1
+            hunk = false
+        }
+        else if line.starts_with("@@") { hunk = true }
+        else if line.starts_with("+") && (hunk || !edit && !line.starts_with("+++ ")) {
+            plus += 1
+            if files > 0 { changes[files-1].added += 1 }
+        }
+        else if line.starts_with("-") && (hunk || !edit && !line.starts_with("--- ")) {
+            minus += 1
+            if files > 0 { changes[files-1].removed += 1 }
+        }
+    }
+    (changes,plus,minus)
+}
+
+pub fn complete_turn(mut a: App,ok: bool) {
+    if !ok { return }
+    if a.sending {
+        for c in mut a.book.comments {
+            if c.sent && !c.resolved { c.resolved = true; c.checked = false }
+        }
+        a.dirty = true
+        a.feedback_sent = true
+    }
+    if a.kind != .Plan { return }
+    // An amended plan changes what the card before it says.
+    a.refresh_history = true
+    let i = a.entries.len()
+    let last = i
+    while i > a.turn_start {
+        i -= 1
+        if a.entries[i].role == .Plan && a.entries[i].status == .Completed && !a.entries[i].text.trim().is_empty() { return }
+        if last == a.entries.len() && a.entries[i].role == .Assistant { last = i }
+    }
+    if last < a.entries.len() && !a.entries[last].question_seen {
+        a.entries[last].can_plan = true
+        a.entries[last].key = "plan/${a.turn_id}/reply"
+    }
+}
+
+// Forget a turn and everything after it, with the notes that belonged there.
+pub fn rewind(mut a: App,turn: str) -> bool {
+    let at = a.entries.len()
+    for i in 0..a.entries.len() { if a.entries[i].turn == turn { at = i; break } }
+    if at == a.entries.len() { return false }
+    let turns: Vec<str> = []
+    let plans: Vec<str> = []
+    for i in at..a.entries.len() {
+        let e = a.entries[i]
+        if !e.turn.is_empty() && !turns.contains(e.turn) { turns.push(e.turn.clone()) }
+        if !e.key.is_empty() { plans.push(e.key.clone()) }
+    }
+    a.entries.truncate(at)
+    let before = a.book.comments.len()+a.book.revisions.len()+a.book.submissions.len()+a.book.dialogues.len()
+    a.book.comments.retain(|c| !plans.contains(c.key))
+    a.book.revisions.retain(|r| !plans.contains(r.key))
+    a.book.submissions.retain(|s| !plans.contains(s.key) && !turns.contains(s.turn))
+    a.book.dialogues.retain(|d| !turns.contains(d.turn))
+    if a.book.comments.len()+a.book.revisions.len()+a.book.submissions.len()+a.book.dialogues.len() != before { a.dirty = true }
+    a.info.agents.retain(|g| g.source <= at)
+    a.info.agents_version += 1
+    // Undoing the implementation of an earlier plan makes that plan editable.
+    settle_plans(mut a)
+    a.inbox.retain(|q| if q.message_turn.is_empty() { q.entry is .Some(i) && i < at } else { !turns.contains(q.message_turn) })
+    // Nothing can answer this one any more, but its text can still be copied.
+    if !a.requests.is_empty() && !a.requests[0].message_turn.is_empty() && turns.contains(a.requests[0].message_turn) { a.requests[0].expired = true }
+    a.turn_start = at
+    a.usage.context = .None
+    a.following = true
+    a.rewound = true
+    a.version += 1
+    true
+}
+
+// Requests about a plan carry the whole plan for Codex. People only need to
+// see what they said about it, also after a resume.
+pub const REVISE: str = "Revise the plan using the feedback below. Return an updated proposal."
+pub const SAVED: str = "\n\nUse this saved revision as the starting point:\n"
+priv const EXTRA: str = "\n\nAdditional instructions:\n"
+
+pub struct PlanNote { quote: str = "", body: str = "" }
+pub struct PlanRequest { notes: Vec<PlanNote> = [], extra: str = "" }
+
+pub fn plan_request(text: str) -> Option<PlanRequest> {
+    if !text.starts_with("$REVISE\n\nProposal ") { return .None }
+    let rest = text[REVISE.len()+2..].clone()
+    let end = rest.find(":\n") ?? { return .None }
+    let parts = rest.split("\n\n${rest[0..end]}\n> ")
+    if parts.len() < 2 { return .None }
+    let out = PlanRequest {}
+    for i in 1..parts.len() {
+        let part = parts[i].clone()
+        let cut = part.find("\nFeedback: ") ?? { return .None }
+        let body = part[cut+11..].clone()
+        if i+1 == parts.len() {
+            let stop = body.find(EXTRA) ?? body.len()
+            if stop < body.len() { out.extra = body[stop+EXTRA.len()..].clone(); body = body[0..stop].clone() }
+        }
+        out.notes.push(PlanNote { quote:part[0..cut].clone(),body:move body })
+    }
+    .Some(out)
+}
+
+// What to put back in the composer for a message. The history has only what was
+// sent, and anyone can type the sentence that Forel adds. So a plan is taken
+// off only if it is one that was saved here.
+pub fn own_prompt(a: App,e: Entry) -> str {
+    if e.own is .Some(typed) { return typed.clone() }
+    let text = e.text.replace("[attachment]","").trim_end().clone()
+    if !text.contains(SAVED) { return text }
+    for r in a.book.revisions { if without_plan(text,r.text) is .Some(own) { return own.clone() } }
+    for p in a.entries {
+        if p.role != .Plan { continue }
+        if without_plan(text,p.text) is .Some(own) { return own.clone() }
+        if without_plan(text,p.original) is .Some(own) { return own.clone() }
+    }
+    text
+}
+priv fn without_plan(text: str,plan: str) -> Option<str> {
+    let end = "$SAVED${plan.trim_end()}"
+    if !plan.trim().is_empty() && text.ends_with(end) { .Some(text[0..text.len()-end.len()].clone()) } else { .None }
+}
+
+// A prompt without the edited plan that went along with it.
+pub fn own_words(text: str) -> str {
+    let end = text.find(SAVED) ?? text.len()
+    text[0..end].clone()
+}
+
+// A prompt on a single line, for lists and titles.
+pub fn headline(text: str) -> str {
+    if plan_request(text) is .Some(request) {
+        let out = ""
+        for note in request.notes { out.push(if out.is_empty() { "Plan comments: " } else { ", " }); out.push(note.body) }
+        return out.replace("\n"," ")
+    }
+    own_words(text).replace("\n"," ").trim().clone()
+}

@@ -1,0 +1,9 @@
+Package {
+    caps: [.Env]
+    name: "paint"
+    deps: [
+        Dep { name: "terminal", caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "tui", caps: [.Env], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,261 @@
+namespace desk
+
+priv const STEPS: str = "## Fix\n\nStop the duplicate.\n\n- Reproduce it\n- Keep the last id\n- Run the tests\n\n## Not included\n\n- The server"
+
+priv fn amend(mut w: Workspace,text: str,turn: str) {
+    w.a.entries.push(session.Entry { role:.User,text:"Change it",turn:turn.clone() })
+    w.a.entries.push(session.Entry { role:.Plan,key:"plan/$turn/p",turn:turn.clone(),status:.Completed,text:text.clone(),original:text.clone() })
+    w.a.version += 1
+}
+priv fn note(mut w: Workspace,row: u64,text: str) {
+    w.view.cursor = row
+    press(mut w,'c')
+    assert w.feedback.writing == "Comment"
+    paste(mut w,text)
+    press(mut w,terminal.KEY_ENTER)
+}
+priv fn row_with(s: paint.Scene,text: str) -> u64 {
+    for r in s.runs { if r.text.contains(text) { return r.y } }
+    0
+}
+
+test "a comment is written and shown under its line while the plan stays readable" {
+    let w = proposed(STEPS)
+    open_plan(mut w,1)
+    let _ = frame(mut w,100,30)
+    w.view.cursor = 5
+    press(mut w,'c')
+    paste(mut w,"Keep it on disk")
+    let s = frame(mut w,100,30)
+    assert !s.modal && has(s,"Reproduce it") && has(s,"The server") && has(s," Esc Cancel ")
+    let line = row_with(s,"Keep the last id")
+    assert line > 0 && row_with(s,"Keep it on disk") == line+1 && row_with(s,"Run the tests") == line+3
+    press(mut w,terminal.KEY_ENTER)
+    let after = frame(mut w,100,30)
+    assert w.a.book.comments.len() == 1 && row_with(after,"Keep it on disk") == line+1 && row_with(after,"Run the tests") == line+2
+    click(mut w,hit_of(after,.EditNote),0)
+    assert w.note.text() == "Keep it on disk" && has(frame(mut w,100,30)," Delete ")
+    press(mut w,terminal.KEY_ESCAPE)
+    assert w.feedback.writing.is_empty() && w.a.focus == .Plan
+}
+
+test "c between two blocks still opens the editor so no typed key reaches the page" {
+    let w = proposed(STEPS)
+    open_plan(mut w,1)
+    let _ = frame(mut w,100,30)
+    for i in 0..w.view.doc.rows.len() {
+        w.view.cursor = i
+        press(mut w,'c')
+        assert w.feedback.writing == "Comment"
+        let typed = "also sage"
+        for k in 0..typed.len() { press(mut w,typed.byte(k).to_u32()) }
+        assert w.a.outbox.is_empty() && w.note.text() == "also sage"
+        w.feedback.writing = ""
+    }
+}
+
+test "scrolling reaches every line and comment and the text being written stays put" {
+    for size in [(36u64,13u64),(100u64,24u64),(200u64,40u64)] {
+        let w = proposed("${paint.repeat("- one step\n",60)}- the end")
+        open_plan(mut w,1)
+        w.room = size.0
+        let _ = frame(mut w,size.0,size.1)
+        for i in [3u64,4,58,60] { w.view.cursor = i; press(mut w,'c'); paste(mut w,"note $i\nand more"); press(mut w,terminal.KEY_ENTER); let _ = frame(mut w,size.0,size.1) }
+        press(mut w,terminal.KEY_HOME)
+        let _ = frame(mut w,size.0,size.1)
+        let guard = 0u64
+        while w.view.top < doc_end(w) && guard < 200 { scroll_doc(mut w,false,1); let _ = frame(mut w,size.0,size.1); guard += 1 }
+        let low = frame(mut w,size.0,size.1)
+        assert guard < 200 && has(low,"the end") && has(low,"note 60")
+        while w.view.top > 0 && guard < 400 { scroll_doc(mut w,true,1); let _ = frame(mut w,size.0,size.1); guard += 1 }
+        assert guard < 400
+        w.view.cursor = 4
+        press(mut w,'c')
+        paste(mut w,"unsaved")
+        assert has(frame(mut w,size.0,size.1),"unsaved")
+        scroll_doc(mut w,false,40)
+        assert !has(frame(mut w,size.0,size.1),"unsaved") && w.note.text() == "unsaved" && w.view.cursor == 4
+        press(mut w,'!')
+        assert has(frame(mut w,size.0,size.1),"unsaved!")
+    }
+}
+
+test "a line that disappears while you write keeps your text on screen" {
+    let w = fixture()
+    execute(mut w,"diff","turn")
+    let _ = frame(mut w,108,26)
+    w.view.cursor = 2
+    press(mut w,'c')
+    paste(mut w,"Hold on")
+    let i = w.view.entry
+    w.a.entries[i].text = w.a.entries[i].text.replace("open(url","reopen(url")
+    let s = frame(mut w,108,26)
+    assert has(s,"Hold on") && has(s,"This line changed")
+    w.view = View {}
+    w.a.focus = .Chat
+    assert has(frame(mut w,108,26),"Hold on") && w.feedback.open
+}
+
+test "sending comments from a plan leaves the other comments alone" {
+    let w = proposed(STEPS)
+    w.a.book.comments.push(session.Comment { key:"diff/u",side:"new",path:"a.ts",position:3,quote:"+x",body:"Code note" })
+    open_plan(mut w,1)
+    let _ = frame(mut w,100,30)
+    press(mut w,'s')
+    assert w.a.outbox.is_empty()
+    note(mut w,5,"Keep it on disk")
+    assert has(frame(mut w,100,30)," s Send comment ")
+    press(mut w,'s')
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("Keep it on disk") && !w.a.outbox[0].contains("Code note") && w.a.sending
+    let s = frame(mut w,100,30)
+    assert has(s,"Comment on the plan") && has(s,"Keep it on disk") && !has(s,"Revise the plan using")
+    session.complete_turn(mut w.a,true)
+    session.finish_turn(mut w.a)
+    assert !w.a.book.comments[0].resolved && w.a.book.comments[0].checked && w.a.book.comments[1].resolved
+}
+
+test "waiting comments come first above the composer" {
+    let w = proposed("Short plan")
+    open_plan(mut w,1)
+    let _ = frame(mut w,100,30)
+    note(mut w,0,"Longer please")
+    press(mut w,terminal.KEY_ESCAPE)
+    let s = frame(mut w,100,30)
+    let send = hit_of(s,.SendReady)
+    assert send.w > 0 && send.x < hit_of(s,.ImplementReady).x
+    press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.is_empty()
+    click(mut w,send,send.x)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("Longer please") && !w.a.outbox[0].contains("Implement the following")
+}
+
+test "an amended plan shows its changes and the plan before it points on" {
+    let w = proposed(STEPS)
+    amend(mut w,STEPS.replace("the last id","the last id on disk").replace("\n- The server",""),"v")
+    let s = frame(mut w,100,50)
+    assert has(s," updated") && has(s,"+1") && has(s,"−2") && has(s,"Open full plan") && has(s,"Updated below") && has(s," Implement ")
+    let count = 0u64
+    for r in w.history.rows { if r.anchor == 3 { let text = paint.row_text(r); assert !text.contains("Stop the duplicate"); if text.contains("Keep the last id") { count += 1 } } }
+    assert count == 2
+    open_plan(mut w,3)
+    let page = frame(mut w,100,50)
+    assert has(page,"Stop the duplicate") && row_with(page,"▎") == row_with(page,"on disk")
+}
+
+test "a different plan is shown whole and one being written does not repeat itself" {
+    let w = proposed(STEPS)
+    amend(mut w,"## Another idea\n\nReplace the client.\n\n- Start over","v")
+    let s = frame(mut w,100,50)
+    assert has(s,"Replace the client") && !has(s," updated") && !has(s,"Updated below")
+    let live = proposed(STEPS)
+    amend(mut live,STEPS,"v")
+    live.a.entries[3].status = .None
+    live.a.turn_start = 2
+    live.a.busy = true
+    live.a.version += 1
+    for r in { let _ = frame(mut live,100,50); live.history.rows } { if r.anchor == 3 { assert !paint.row_text(r).contains("Reproduce") } }
+    live.a.entries[1].submitted = true
+    live.a.version += 1
+    live.history.width = 0
+    let _ = frame(mut live,100,50)
+    let whole = false
+    for r in live.history.rows { if r.anchor == 3 && paint.row_text(r).contains("Reproduce") { whole = true } }
+    assert whole
+}
+
+test "changes alone do not count as reading a long plan" {
+    let long = "${paint.repeat("- one step\n",40)}- the end"
+    let w = proposed(long)
+    amend(mut w,"$long\n- one more","v")
+    assert has(frame(mut w,100,30)," Read full plan ")
+    w.plan_read = plan_mark("plan/u/p",0)
+    assert has(frame(mut w,100,30)," Implement ")
+}
+
+test "requests about a plan are recognised after a resume and stay out of prompt history" {
+    let w = proposed(STEPS)
+    let c = session.Comment { key:"plan/u/p",side:"plan",quote:"Keep the last id",body:"On disk\n\nplease" }
+    w.a.book.comments.push(c)
+    set_extra(mut w,"plan/u/p","Be brief")
+    let text = revision_prompt(w,"plan/u/p",0,STEPS)
+    let request = session.plan_request(text) ?? session.PlanRequest {}
+    assert request.notes.len() == 1 && request.notes[0].body == "On disk\n\nplease" && request.notes[0].quote == "Keep the last id" && request.extra == "Be brief"
+    assert session.headline(text) == "Plan comments: On disk  please"
+    assert session.plan_request("Revise the plan using the feedback below. Return an updated proposal.") is .None
+    let saved = "Shorter${session.SAVED}$STEPS"
+    w.a.entries.push(session.Entry { role:.User,text:text.clone(),turn:"v" })
+    w.a.entries.push(session.Entry { role:.User,text:saved.clone(),turn:"x" })
+    w.a.version += 1
+    let list = past(mut w)
+    assert list[list.len()-1] == "Shorter" && list[list.len()-2] == "Plan it"
+    let s = frame(mut w,100,50)
+    assert has(s,"with your edited plan") && has(s,"│ Keep the last id") && !has(s,"Use this saved revision")
+}
+
+test "pointing lights up only what is under the pointer" {
+    let w = proposed(STEPS)
+    let log = session.Dialogue { questions:["Which platform should this run on first?","Name it"],headers:["Target","Title"],answers:["Linux","Shelf"] }
+    let _ = w.a.entries.insert(1,session.Entry { role:.Questions,turn:"u",dialogue:move log }) ?? {}
+    w.a.book.comments.push(session.Comment { key:"plan/v/p",side:"plan",quote:"Reproduce it",body:"First" })
+    amend(mut w,STEPS.replace("the last id","the last id on disk"),"v")
+    for size in [(40u64,60u64),(100u64,60u64),(170u64,60u64)] {
+        w.hover = paint.Hit {}
+        let quiet = frame(mut w,size.0,size.1)
+        let seen = 0u64
+        for h in quiet.hits {
+            if h.h > 1 { continue }
+            mouse(mut w,quiet,terminal.MOUSE_MOVE,0,h.x,h.y)
+            if w.hover.action != h.action || w.hover.y != h.y { continue }
+            let s = frame(mut w,size.0,size.1)
+            seen += 1
+            for r in s.runs {
+                if r.bg != .Select || r.y == h.y { continue }
+                // Only a wrapped answer spans rows, and those rows touch.
+                assert h.action == .Fold && r.y < h.y+4 && h.y < r.y+4
+            }
+        }
+        assert seen > 6
+    }
+    w.hover = paint.Hit {}
+    let s = frame(mut w,100,60)
+    let first = hit_of(s,.Fold)
+    mouse(mut w,s,terminal.MOUSE_MOVE,0,first.x,first.y)
+    for r in frame(mut w,100,60).runs { if r.bg == .Select { assert r.y == first.y } }
+}
+
+test "blocks in a conversation stand equally far apart" {
+    let w = proposed(STEPS)
+    w.a.entries.push(session.Entry { role:.User,text:"Go",turn:"v" })
+    w.a.entries.push(session.Entry { role:.Tool,turn:"v",kind:.CommandExecution,title:"make",status:.Completed })
+    w.a.entries.push(session.Entry { role:.Assistant,turn:"v",text:"Done" })
+    w.a.entries.push(session.Entry { role:.Progress,turn:"v",steps:[session.ProgressStep { step:"Look",status:"completed" }] })
+    w.a.entries.push(session.Entry { role:.Notice,turn:"v",text:"Careful" })
+    w.a.version += 1
+    for density in ["Compact","Comfortable","Spacious"] {
+        w.prefs.set(.Density,density)
+        let _ = frame(mut w,100,60)
+        let metrics = paint.metrics(density,60)
+        let rows = w.history.rows
+        for j in 1..rows.len() {
+            if rows[j].anchor == rows[j-1].anchor { continue }
+            // Empty rows outside any filled block, up to the next one.
+            let at = j
+            while rows[at].spacer && rows[at].surface == .Base { at += 1 }
+            let n = 0u64
+            while at > n && rows[at-1-n].spacer && rows[at-1-n].surface == .Base { n += 1 }
+            assert n == metrics.gap+metrics.air
+        }
+    }
+}
+
+test "every attached image can be removed where it is shown" {
+    let w = live_composer()
+    w.a.attachments = ["/tmp/one.png","/tmp/two.png","/tmp/three.png"]
+    let s = frame(mut w,100,30)
+    assert has(s," one.png ") && has(s," three.png ")
+    for h in s.hits { if h.action == .RemoveImage && h.index == 1 { click(mut w,h,h.x); break } }
+    assert w.a.attachments.len() == 2 && w.a.attachments[1] == "/tmp/three.png" && w.menu.is_empty()
+    w.a.attachments.push("/tmp/four.png")
+    let narrow = frame(mut w,36,30)
+    assert has(narrow," ${paint.CLEAR} ") && has(narrow," 2 more ")
+}

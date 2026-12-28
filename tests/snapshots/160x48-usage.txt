@@ -1,0 +1,48 @@
+                                                                │
+  relay  fix/reconnect  Fix reconnect handling        Settings  │  ‹ Back  Usage                                                                      z Expand
+  › The activity list sometimes duplicates a command when I…    │
+                                                                │    Context   12.4k of 128k   10%                 Context per turn   latest +3.5k           ▌
+  ▌ □ Compare output byte for byte                              │                                                                                            ▌
+  ▌ □ Run the integration suite                                 │    ██████████████████████████████████████         12.4k                           ████     ▌
+  ▌                                                             │    ■ Cached                       6,400                                      ▂▂▂▂ ████     ▌
+  ▌ Implement plan   Edit   Comment   Versions                  │    ■ New                          3,900                                 ████ ████ ████     ▌
+  ▌                                                             │    ■ Output                       2,112            6.2k       ▁▁▁▁ ████ ████ ████ ████     ▌
+                                                                │    ■ Free                       115,588                       ████ ████ ████ ████ ████     ▌
+  ▸ Steps  2 of 4 done  Preserve the event cursor               │                                                       0  ████ ████ ████ ████ ████ ████     ▌
+                                                                │                                                                                            ▌
+    ▸ Thought for 8s  Tracing the retry path                    │                                                                                            ▌
+    ▸ Edited src/client.ts  +2  −1                              │    Tokens in this thread   14,726                Subagents   71,600, not counted above     ▌
+    ▸ Ran 1 command  1 failed                                   │                                                                                            ▌
+                                                                │    Input                         12,520          Atlas   ███████████▊            18,200    ▌
+  ◐ Main  3 agents  1 working, 1 failed, 1 done                 │    Output                         2,206          Nova    ██████████████▌         22,400    ▌
+    ├ ● Atlas  Inspecting the event cursor         42s   Open   │    Cached input                   8,192          Vega    ████████████████████    31,000    ▌
+    ├ ✓ Nova   All three regression tests pas…  1m 04s   Open   │    Reasoning                        930                                                    ▌
+    └ ✗ Vega   The websocket suite needs a free…   38s   Open   │    Cache writes                       —
+                                                              ▌ │
+    The retry path reopened the stream at event 40 after the  ▌ │    Cached is in input, reasoning in
+    view had already rendered 41. I moved the cursor outside  ▌ │    output.
+    the retry loop and added a guard before publish.          ▌ │
+                                                              ▌ │
+      ts                                                      ▌ │    Estimated by OpenAI   3.42 credits   $0.14
+      if (event.id <= cursor) continue                        ▌ │
+      cursor = event.id                                       ▌ │    gpt-5.4  High       ██████████████████████████████      2.90    12.1k tokens
+      publish(event)                                          ▌ │    gpt-5.4  Low  Fast  █████▍                              0.52     2.6k tokens
+                                                              ▌ │
+    Scenario          Before         After                    ▌ │
+    ──────────────────────────────────────                    ▌ │    Limits   Business plan
+    Wake from sleep   2 duplicates   Clean                    ▌ │
+    New session       Clean          Clean                    ▌ │    5h      ██████████▌██████████████  42%        Weekly  ███████████████▊█████████  63%
+                                                              ▌ │            resets in 1h 30m                              resets in 3d 0h
+    The three reconnect tests pass. I still need to run the   ▌ │
+    full integration suite.                                   ▌ │    Credits                        1,240
+                                                              ▌ │
+  ▪ Changed 2 files  +6  −2                         View diff ▌ │
+      src/client.ts      ■■■■■  +4  −2                        ▌ │    All your chats
+      test/reconnect.ts  ■■■■■  +2                            ▌ │
+                                                                │    152M               1.9M           1h 31m          5 days            19 days
+                                                                │    Lifetime tokens    Busiest day    Longest turn    Current streak    Longest streak
+  › Tab to reply…                                               │
+                                                                │
+                                                                │
+  Code   ▷ Replay   OpenAI gpt-5.4 high   10% context           │  r Refresh   d 30 days   g By model   a Daily                                    ← → Sections
+                                                                │

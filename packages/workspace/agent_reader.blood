@@ -1,0 +1,454 @@
+namespace desk
+
+// An agent's transcript stands in the conversation's column. Viewing saved work owns a viewport, a transcript cache and a selection.
+// It never borrows the composer or the parent's history/scroll position.
+struct AgentReader {
+    cache: transcript.Cache = transcript.Cache {}
+    diagrams: transcript.Diagrams = transcript.Diagrams {}
+    keys: Vec<str> = []
+    author: str = ""
+    hover: paint.Hit = paint.Hit {}
+    x: u64 = 0
+    y: u64 = 0
+    height: u64 = 0
+    top: u64 = 0
+    end: u64 = 0
+    marked: bool = false
+    start_row: u64 = 0
+    start_col: u64 = 0
+    end_row: u64 = 0
+    end_col: u64 = 0
+    target: u64 = 0
+    // What the pointer holds: "text" to select or "track" to scroll.
+    drag: str = ""
+    grab: u64 = 0
+    // Stay at the "start" or "end" while history loads, until the user moves.
+    hold: str = ""
+}
+
+// A place in the transcript that can be found again after new rows are made.
+// Between two lines, such as in a picture, it goes with the line above.
+priv struct Place { key: str = "", offset: u64 = 0, text: str = "", below: u64 = 0 }
+priv fn place_at(view: AgentReader,row: u64) -> Place {
+    if view.cache.rows.is_empty() { return Place {} }
+    let i = paint.min(row,view.cache.rows.len()-1)
+    while i > 0 && view.cache.rows[i].spacer { i -= 1 }
+    let r = view.cache.rows[i]
+    if r.anchor >= view.keys.len() { return Place {} }
+    Place { key:view.keys[r.anchor].clone(),offset:r.offset,text:paint.row_text(r),below:row-i }
+}
+priv fn find_place(view: AgentReader,p: Place) -> Option<u64> {
+    if p.key.is_empty() { return .None }
+    for i in 0..view.cache.rows.len() {
+        let r = view.cache.rows[i]
+        if !r.spacer && r.offset == p.offset && view.keys[r.anchor] == p.key && paint.row_text(r) == p.text { return .Some(i+p.below) }
+    }
+    .None
+}
+priv fn marked_text(v: AgentReader) -> str {
+    let text = ""
+    for i in paint.min(v.start_row,v.end_row)..paint.max(v.start_row,v.end_row)+1 {
+        if i >= v.cache.rows.len() || v.cache.rows[i].spacer { continue }
+        let (part,_) = agent_selection(v,i)
+        if !text.is_empty() { text.push("\n") }
+        text.push(part)
+    }
+    text
+}
+
+// The item at the top with its place in the text, and the rows above its label.
+priv fn first_item(view: AgentReader) -> (str,u64,u64) {
+    let pos = view.top
+    while pos < view.cache.rows.len() && view.cache.rows[pos].spacer { pos += 1 }
+    if pos >= view.cache.rows.len() || view.cache.rows[pos].anchor >= view.keys.len() { return ("",0,0) }
+    let r = view.cache.rows[pos]
+    (view.keys[r.anchor].clone(),r.offset,pos-view.top)
+}
+// A tool is found again by the item it belongs to.
+priv fn find_target(view: AgentReader,action: paint.Action,key: str) -> u64 {
+    if key.is_empty() { return 0 }
+    for j in 0..view.cache.rows.len() {
+        let r = view.cache.rows[j]
+        if r.action == action && view.keys[r.index] == key { return j+1 }
+    }
+    0
+}
+// Puts the item that was first, up to `offset` in its text, back where it was.
+priv fn keep_reading(mut view: AgentReader,key: str,offset: u64,skipped: u64) {
+    if key.is_empty() { return }
+    for j in 0..view.cache.rows.len() {
+        let row = view.cache.rows[j]
+        if row.spacer || view.keys[row.anchor] != key { continue }
+        if row.offset > offset { break }
+        view.top = paint.sub(j,skipped)
+        if row.offset == offset { break }
+    }
+}
+
+priv fn refresh_reader(mut view: AgentReader,a: session.App,author: str,width: u64,layout: transcript.Layout) {
+    let cache = view.cache
+    if cache.version == a.info.transcript_version && cache.fits(width,layout,a.activity) && view.author == author { return }
+    // Prepending a page changes indices. Preserve the first visible item by
+    // key and text offset, including any leading decoration above its label.
+    let (key,offset,skipped) = first_item(view)
+    let action = paint.Action.None
+    let target = ""
+    if view.target > 0 && view.target <= cache.rows.len() {
+        let r = cache.rows[view.target-1]
+        if r.index < view.keys.len() {
+            action = r.action.clone()
+            target = view.keys[r.index].clone()
+        }
+    }
+    let pinned = view.top >= view.end && view.end > 0
+    let same = view.author == author
+    let held = same && (view.marked || view.drag == "text")
+    let marked = if held && view.marked { marked_text(view) } else { "" }
+    let from = if held { place_at(view,view.start_row) } else { Place {} }
+    let to = if held { place_at(view,view.end_row) } else { Place {} }
+    let tail = same && cache.fits(width,layout,a.activity) && view.keys.len() == a.info.transcript.len() &&
+        a.info.deltas.covers(cache.version,a.info.transcript_version)
+    if !tail { view.cache.width = 0 }
+    view.author = author.clone()
+    view.marked = false
+    view.target = 0
+    view.hover = paint.Hit {}
+    if !same { view.diagrams.images.shots.clear() }
+    if !tail {
+        let images = transcript.renew(view.diagrams.images)
+        view.diagrams = transcript.Diagrams { images }
+        view.keys.clear()
+        for e in a.info.transcript { view.keys.push(e.key.clone()) }
+    }
+    transcript.agent_history(mut view.cache,a,width,layout,mut view.diagrams)
+    // A selection stays as long as its text does.
+    if held && find_place(view,from) is .Some(first) {
+        view.start_row = first
+        if find_place(view,to) is .Some(last) { view.end_row = last }
+        view.marked = !marked.is_empty() && marked_text(view) == marked
+    }
+    view.target = find_target(view,action,target)
+    // Keep following a live transcript that is already at its end.
+    if pinned && view.height > 0 { view.top = paint.sub(view.cache.rows.len(),view.height); return }
+    keep_reading(mut view,key,offset,skipped)
+}
+
+priv fn agent_selection(v: AgentReader,i: u64) -> (str,u64) {
+    range_text(v.cache.rows,i,v.start_row,v.end_row,v.start_col,v.end_col)
+}
+
+priv fn reader_body(mut s: paint.Scene,mut p: Panes,w: Workspace,settings: prefs.Preferences,x: u64,y: u64,width: u64,h: u64) {
+    let metrics = paint.metrics(settings.value(.Density),s.rows)
+    let layout = transcript.Layout { metrics,times:settings.on(.Timestamps),collapsed:settings.folded() }
+    refresh_reader(mut p.agent,w.a,w.a.info.selected,width,layout)
+    p.agent.x = x
+    p.agent.y = y
+    p.agent.height = h
+    p.agent.end = paint.sub(p.agent.cache.rows.len(),h)
+    if p.agent.hold == "start" { p.agent.top = 0 } else if p.agent.hold == "end" { p.agent.top = p.agent.end }
+    p.agent.top = paint.min(p.agent.top,p.agent.end)
+    let top = p.agent.top
+    if p.agent.cache.rows.is_empty() {
+        let message = if engine.reading(w.a,"latest") { "Loading transcript…" }
+            else if !w.a.info.history_error.is_empty() { "Couldn’t load transcript" } else { "No saved transcript available" }
+        s.put(x,y,width,message,.Muted)
+        return
+    }
+    s.hit(x,y,width,.AgentSelect,0,h)
+    paint.list(mut s,p.agent.cache.rows,top,x,y,width,h,.Base,"agent",p.agent.target)
+    if !p.agent.marked { return }
+    for j in top..paint.min(top+h,p.agent.cache.rows.len()) {
+        let (text,col) = agent_selection(p.agent,j)
+        s.put(x+col,y+j-top,paint.sub(width,col),text,.Bright,.Select)
+    }
+}
+
+priv fn open_reader(mut w: Workspace,mut p: Panes) {
+    let i = session.agent_index(w.a,w.agent_target)
+    w.agent_target = ""
+    if session.agent_depth(w.a,i) == 0 { return }
+    let id = w.a.info.agents[i].id.clone()
+    p.reader = true
+    if w.team.id != id { close_team(mut w); w.team.id = id.clone() }
+    w.agent_feedback = ""
+    session.raise_request(mut w.a,id)
+    if w.a.info.selected == id && !w.a.info.transcript.is_empty() { return }
+    // Finished work reads from its prompt, running work from its latest step.
+    p.agent = AgentReader { hold:if session.agent_finished(w.a.info.agents[i]) { "start" } else { "end" } }
+    engine.inspect_agent(mut w.a,id)
+    if w.a.demo { sample_agent(mut w.a,id) }
+}
+priv fn close_reader(mut p: Panes) { p.reader = false; p.agent.drag = "" }
+
+// The agent's own approval is on screen, so its keys may answer it.
+priv fn reader_request(w: Workspace) -> bool {
+    docked(w) && !engine.asking(w.a) && w.a.requests[0].thread == w.a.info.selected
+}
+
+priv fn read_agent(mut w: Workspace,mut p: Panes,settings: prefs.Preferences,cols: u64,rows: u64) -> paint.Scene {
+    let s = paint.Scene { cols,rows,theme:theme(w),hover:p.agent.hover.clone() }
+    w.a.cols = cols
+    w.a.rows = rows
+    s.header_height = 1
+    s.fill(0,0,cols,rows,.Base)
+    let i = session.agent_index(w.a,w.a.info.selected)
+    if session.agent_depth(w.a,i) == 0 { close_reader(mut p); return s }
+    let agent = w.a.info.agents[i]
+    let width = cols-4
+    let name = session.agent_label(agent)
+    let main = "‹ ${if w.a.side.serial > 0 { "Side ${w.a.side.serial}" } else { "Main" }}"
+    s.button(2,0,main,.AgentBack,.Accent,.Base)
+    let at = 3+paint.width(main)
+    s.put(at,0,1,"›",.Muted)
+    let label = ui.tokens.fit(name,paint.sub(width,at+12),.Right)
+    s.put(at+2,0,paint.width(label),label,.Bright,.Base,true)
+    let next = at+4+paint.width(label)
+    let time = session.agent_time(w.a,agent)
+    let edge = cols-2-paint.width(time)
+    s.put(edge,0,paint.width(time),time,.Muted)
+    let state = "${session.agent_mark(w.a,agent)} ${session.agent_line(w.a,agent).replace("\n"," ")}"
+    s.put(next,0,paint.sub(edge,next+2),ui.tokens.fit(state,paint.sub(edge,next+2),.Right),agent_ink(w.a,agent))
+    let top = 2u64
+    // A request that belongs elsewhere waits in the conversation.
+    if !w.a.requests.is_empty() && !reader_request(w) {
+        let ask = w.a.requests[0]
+        let who = if ask.agent.is_empty() { if w.a.side.serial > 0 { "Side ${w.a.side.serial}" } else { "Main" } } else { ask.agent.clone() }
+        s.button(2,1,ui.tokens.fit("$who needs you   Esc to answer",width,.Right),.AgentBack,.Gold,.Base)
+    } else if rows >= 18 {
+        let facts: Vec<str> = []
+        let about = session.agent_about(agent)
+        if about != name && !about.is_empty() { facts.push(about) }
+        if !agent.model.is_empty() { facts.push(agent.model.clone()) }
+        if agent.tokens is .Some(used) { facts.push("${session.abbreviated(used)} tokens") }
+        if !agent.files.is_empty() { facts.push(if agent.files.len() == 1 { "1 file edited" } else { "${agent.files.len()} files edited" }) }
+        if !facts.is_empty() { s.put(2,1,width,std.text.join(facts,"   "),.Muted); top = 3 }
+    }
+    let bottom = rows-1
+    let limit = bottom
+    if reader_request(w) {
+        let view = request_view(w,width,paint.sub(rows,9))
+        limit = paint.sub(bottom,view.height+1)
+        w.dock_top = limit
+        draw_request(mut s,mut w,view,2,limit,width)
+    }
+    reader_body(mut s,mut p,w,settings,2,top,width,paint.max(1,paint.sub(limit,top+1)))
+    reader_keys(mut s,p,w,i,bottom)
+    s
+}
+
+priv fn reader_keys(mut s: paint.Scene,p: Panes,w: Workspace,i: u64,y: u64) {
+    let width = s.cols-4
+    if team_field(mut s,w,i,2,y,width,.Base) { return }
+    if w.a.prefix { s.put(2,y,width,prefix_hint(w,width),.Gold); return }
+    let note = if w.agent_feedback.is_empty() { w.a.hint.clone() } else { w.agent_feedback.clone() }
+    if !note.is_empty() { s.put(2,y,width,note,.Gold); return }
+    if !w.a.info.history_error.is_empty() {
+        s.shortcut(2,y,"Ctrl-R Retry",.AgentRefresh,.Error,.Base)
+        s.put(16,y,paint.sub(width,14),w.a.info.history_error,.Muted)
+        return
+    }
+    let keys: Vec<(str,paint.Action)> = [("Esc Back",.AgentBack)]
+    if !session.agent_finished(w.a.info.agents[i]) { keys.push(("i Stop",.Team(.Stop))) }
+    keys.push(("m Message",.Team(.Message)))
+    if !w.a.info.cursor.is_empty() { keys.push(("o Older",.AgentOlder)) }
+    if p.agent.cache.tools != .Empty { keys.push(("f Fold",.AgentFold)) }
+    if !w.a.demo { keys.push(("Ctrl-R Refresh",.AgentRefresh)) }
+    keys.push(("c Copy ID",.Team(.Copy)))
+    let x = 2u64
+    for (label,action) in keys {
+        if x+paint.width(label) > s.cols-2 { break }
+        s.shortcut(x,y,label,action,.Muted,.Base,i)
+        x += paint.width(label)+3
+    }
+}
+
+priv fn agent_ink(a: session.App,row: session.Agent) -> paint.Ink {
+    match session.agent_rank(a,row) { 0 => .Gold, 1 => .Text, 2 => .Error, _ => .Muted }
+}
+
+priv fn agent_copy(mut w: Workspace,mut v: AgentReader) {
+    if !v.marked { return }
+    let text = marked_text(v)
+    if text.is_empty() { return }
+    w.ask(.Copy(move text))
+    w.transfer = Transfer { field:"agent" }
+    if w.prefs.on(.Deselect) { v.marked = false }
+}
+
+priv fn agent_fold(mut w: Workspace,v: AgentReader,action: paint.Action,index: u64) {
+    if v.cache.version != w.a.info.transcript_version || index >= w.a.info.transcript.len() { return }
+    let e = w.a.info.transcript[index]
+    let old = if action == .Summary { e.summary_fold } else { e.fold }
+    let collapsed = if action == .Summary { session.group_folded(w.a.activity,v.cache.collapsed) } else { session.starts_folded(e,w.a.activity,v.cache.collapsed) }
+    let value: i32 = if session.opened(old,collapsed) { -1 } else { 1 }
+    if action == .Summary { w.a.info.transcript[index].summary_fold = value }
+    else { w.a.info.transcript[index].fold = value }
+    w.a.info.transcript_version += 1
+}
+
+priv fn next_agent_tool(mut v: AgentReader,up: bool) {
+    let n = v.cache.rows.len()
+    if n == 0 { return }
+    let i = if v.target > 0 { v.target-1 } else if up { paint.min(v.top+v.height,n) } else { v.top+n-1 }
+    for _ in 0..n {
+        i = if up { (i+n-1)%n } else { (i+1)%n }
+        let row = v.cache.rows[i]
+        if row.action != .Fold && row.action != .Summary { continue }
+        v.target = i+1
+        v.top = paint.min(v.end,paint.max(paint.sub(i+2,v.height),paint.min(v.top,paint.sub(i,1))))
+        break
+    }
+}
+
+// Fold the tool under the keyboard, or find the first one.
+priv fn fold_target(mut w: Workspace,mut v: AgentReader) {
+    if v.target == 0 { next_agent_tool(mut v,false) }
+    if v.target == 0 { return }
+    let r = v.cache.rows[v.target-1]
+    agent_fold(mut w,v,r.action,r.index)
+}
+
+// Keys that answer the request below the transcript or scroll its text.
+priv fn agent_answer(mut w: Workspace,key: tui.KeyEvent) -> bool {
+    if !reader_request(w) || key.mods != 0 { return false }
+    let code = key.code
+    let answer = code == 'y' || code == 'n' || code == 'a' || code == 'p' || code == 'r' || code == 'v' || code == 'm' ||
+        code == terminal.KEY_ESCAPE && (w.raw_approval || w.more_offers)
+    let turn = (code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN) && w.a.request_end > 0
+    if !answer && !turn { return false }
+    if ready(w) || turn { request_key(mut w,key) } else { w.guard.from = w.guard.clock }
+    true
+}
+priv fn AgentReader.back(mut v: AgentReader,rows: u64) { v.top = paint.sub(v.top,rows) }
+priv fn AgentReader.ahead(mut v: AgentReader,rows: u64) { v.top = paint.min(v.end,v.top+rows) }
+// Keys that move through the transcript.
+priv fn AgentReader.scroll_key(mut v: AgentReader,code: u32) -> bool {
+    let page = paint.sub(v.height,1)
+    if code == terminal.KEY_UP { v.back(1) }
+    else if code == terminal.KEY_DOWN { v.ahead(1) }
+    else if code == terminal.KEY_PAGE_UP { v.back(page) }
+    else if code == terminal.KEY_PAGE_DOWN { v.ahead(page) }
+    else if code == terminal.KEY_HOME { v.top = 0 }
+    else if code == terminal.KEY_END { v.top = v.end }
+    else { return false }
+    true
+}
+priv fn agent_key(mut w: Workspace,mut p: Panes,key: tui.KeyEvent) {
+    w.agent_feedback = ""
+    w.a.hint = ""
+    p.agent.hover = paint.Hit {}
+    if agent_answer(mut w,key) { return }
+    p.agent.hold = ""
+    let code = key.code
+    let ctrl = (key.mods & terminal.MOD_CTRL) != 0
+    if p.agent.scroll_key(code) { }
+    else if code == terminal.KEY_ESCAPE { close_reader(mut p) }
+    else if code == 'c' && (ctrl || (key.mods & terminal.MOD_SUPER) != 0) {
+        if p.agent.marked { agent_copy(mut w,mut p.agent) } else if ctrl { close_reader(mut p) }
+    }
+    else if code == 'r' && ctrl { engine.agent_page(mut w.a,false) }
+    else if code == terminal.KEY_TAB { next_agent_tool(mut p.agent,(key.mods & terminal.MOD_SHIFT) != 0); return }
+    else if key.mods != 0 || key.kind != terminal.KEY_PRESS { }
+    else if code == 'o' && !w.a.info.cursor.is_empty() { engine.agent_page(mut w.a,true) }
+    else if code == 'f' || code == terminal.KEY_ENTER { fold_target(mut w,mut p.agent); return }
+    else if code == 'i' { reader_do(mut w,.Stop) }
+    else if code == 'm' { reader_do(mut w,.Message) }
+    else if code == 'c' { reader_do(mut w,.Copy) }
+    p.agent.target = 0
+}
+
+priv fn agent_press(mut w: Workspace,mut p: Panes,s: paint.Scene,hit: paint.Hit,x: u64,y: u64) {
+    w.agent_feedback = ""
+    w.a.hint = ""
+    p.agent.marked = false
+    p.agent.target = 0
+    match hit.action {
+        .AgentBack => close_reader(mut p)
+        .AgentRefresh => engine.agent_page(mut w.a,false)
+        .AgentOlder => engine.agent_page(mut w.a,true)
+        .AgentFold => fold_target(mut w,mut p.agent)
+        .Summary => agent_fold(mut w,p.agent,hit.action,hit.index)
+        .Fold => agent_fold(mut w,p.agent,hit.action,hit.index)
+        .AgentSelect => {
+            p.agent.drag = "text"
+            p.agent.start_row = p.agent.top+y-p.agent.y
+            p.agent.start_col = x-p.agent.x
+        }
+        _ => ()
+    }
+    if hit.action is .Team(what) { reader_do(mut w,what) }
+    if hit.action is .Scroll(_) && hit.index < s.tracks.len() {
+        let t = s.tracks[hit.index]
+        let page = paint.sub(p.agent.height,1)
+        if y < t.top { p.agent.back(page) }
+        else if y >= t.top+t.thumb { p.agent.ahead(page) }
+        else { p.agent.drag = "track"; p.agent.grab = y-t.top }
+    }
+}
+priv fn AgentReader.pull(mut v: AgentReader,s: paint.Scene,x: u64,y: u64) {
+    if v.drag == "track" { for t in s.tracks { if t.owner == "agent" { v.top = t.position(y,v.grab) } } }
+    else if v.drag == "text" {
+        if y < v.y { v.back(1) }
+        if y >= v.y+v.height { v.ahead(1) }
+        v.end_row = v.top+paint.min(paint.sub(v.height,1),paint.sub(y,v.y))
+        v.end_col = paint.sub(x,v.x)
+        v.marked = true
+    }
+}
+priv fn agent_release(mut w: Workspace,mut v: AgentReader,s: paint.Scene,x: u64,y: u64) {
+    if v.drag != "text" { return }
+    if !v.marked { w.ask(.Open { link:s.link_at(x,y),editor:false }) }
+    else if w.prefs.on(.Select) { agent_copy(mut w,mut v) }
+}
+priv fn agent_mouse(mut w: Workspace,mut p: Panes,s: paint.Scene,kind: u8,button: u8,x: u64,y: u64,speed: u64) {
+    let hit = s.at(x,y)
+    p.agent.hover = if kind == terminal.MOUSE_LEAVE { paint.Hit {} } else { hit.clone() }
+    p.agent.hover.row = y
+    if reader_request(w) && y >= w.dock_top && y+1 < s.rows && p.agent.drag.is_empty() { mouse(mut w,s,kind,button,x,y); return }
+    match kind {
+        terminal.MOUSE_PRESS => { p.agent.hold = ""; if button == 0 { agent_press(mut w,mut p,s,hit,x,y) } }
+        terminal.MOUSE_DRAG => p.agent.pull(s,x,y)
+        terminal.MOUSE_RELEASE => { agent_release(mut w,mut p.agent,s,x,y); p.agent.drag = "" }
+        terminal.MOUSE_LEAVE => { p.agent.drag = "" }
+        terminal.MOUSE_SCROLL_UP => { p.agent.hold = ""; p.agent.back(speed); p.agent.target = 0 }
+        terminal.MOUSE_SCROLL_DOWN => { p.agent.hold = ""; p.agent.ahead(speed); p.agent.target = 0 }
+        _ => ()
+    }
+}
+
+priv fn reader_event(mut w: Workspace,mut p: Panes,ev: terminal.Event,s: paint.Scene,speed: u64,rx: std.bytes.Bytes) {
+    let (taken,left) = team_entry(mut w,ev,rx)
+    if left { close_reader(mut p) }
+    if taken { return }
+    if ev is .Key { code,mods,kind,.. } && kind != terminal.KEY_RELEASE { agent_key(mut w,mut p,tui.KeyEvent { code,mods,kind }) }
+    else if ev is .Mouse { kind,row,col,button,.. } { agent_mouse(mut w,mut p,s,kind,button,col.to_u64(),row.to_u64(),speed) }
+}
+// The newest edit of a file among the loaded steps.
+priv fn patch_key(a: session.App,path: str) -> str {
+    let i = a.info.transcript.len()
+    while i > 0 {
+        i -= 1
+        let e = a.info.transcript[i]
+        if e.kind != .FileChange { continue }
+        for line in e.text.split("\n") { if (line.starts_with("diff --git ") || line.starts_with("+++ ") || line.starts_with("--- ")) && line.trim_end().ends_with(path) { return e.key.clone() } }
+    }
+    ""
+}
+// Brings one step to the top and marks it, as Tab does.
+priv fn reader_jump(mut v: AgentReader,a: session.App,key: str,mut note: str) {
+    let at = for i in 0..v.keys.len() { if !key.is_empty() && v.keys[i] == key { break i } } else { v.keys.len() }
+    for j in 0..v.cache.rows.len() {
+        let r = v.cache.rows[j]
+        if at == v.keys.len() { break }
+        if r.spacer || r.anchor != at { continue }
+        v.hold = ""
+        v.top = paint.min(j,v.end)
+        v.target = if r.action == .None { 0 } else { j+1 }
+        return
+    }
+    note = if a.info.cursor.is_empty() { "That step is not in this transcript" } else { "That edit is further up.  o Older" }
+}
+priv fn reader_do(mut w: Workspace,action: paint.Team) {
+    w.team.id = w.a.info.selected.clone()
+    team_do(mut w,action)
+}
