@@ -190,3 +190,38 @@ test "one picture stands alone, and one that failed keeps its line" {
     let plain = Images { shown:true,viewer:false }
     assert shots(3,false,80,mut plain).len() == 3
 }
+
+test "two diagrams with the same source keep their own choices" {
+    let book = drawing_book()
+    let text = fenced("flowchart LR\nOne --> Here")
+    let both = "$text\n\n$text"
+    let _ = laid_out(mut book,both)
+    assert book.views.len() == 2
+    book.views[1].raw = true
+    let next = renewed(book)
+    let _ = laid_out(mut next,both)
+    assert !next.views[0].raw && next.views[1].raw
+    // Another place still takes them in order, and a third one starts anew.
+    let moved = renewed(next)
+    let _ = laid_out(mut moved,"$both\n\n$text",72,"message/3")
+    assert moved.views.len() == 3 && !moved.views[0].raw && moved.views[1].raw && !moved.views[2].raw
+}
+
+test "a preview asks for no image below its last row" {
+    let book = drawing_book()
+    let rows: Vec<paint.Row> = []
+    let text = paint.repeat("a fairly short sentence. ",50)
+    for i in 0..400 { text.push(" ![shot](/tmp/image-$i.png)") }
+    document(mut rows,text,36,1,mut book,13,"message/0")
+    assert rows.len() == 13
+    for r in rows { assert r.action != .Image }
+    assert book.images.shots.is_empty()
+    // Those that stand one below the other stop there too.
+    let plain = drawing_book()
+    plain.images.viewer = false
+    let few: Vec<paint.Row> = []
+    let list = "see"
+    for i in 0..40 { list.push("![shot](/tmp/image-$i.png)") }
+    document(mut few,list,36,1,mut plain,13,"message/0")
+    assert few.len() == 13 && plain.images.shots.len() == 12
+}

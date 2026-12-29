@@ -63,6 +63,20 @@ test "each private folder is new" {
     }
 }
 
+test "a drawing clears only the folder that was made for it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp/forel-drawing.5")?
+        assert save("/tmp/forel-drawing.5/drawing.svg","not ours")
+        let folder = new_drawing("/tmp/forel-drawing",5)
+        assert folder.starts_with("/tmp/forel-drawing.") && folder != "/tmp/forel-drawing.5"
+        // The process that draws was stopped and left a file.
+        assert save("$folder/drawing.png","ours")
+        clear_drawing(folder)
+        assert !std.sys.Fs.exists(folder)? && read("/tmp/forel-drawing.5/drawing.svg") == "not ours"
+        assert new_drawing("/missing/forel-drawing",5).is_empty()
+    }
+}
+
 priv fn call_of(command: str,path: str,line: u64,col: u64) -> str {
     let words = command_words(command) ?? { return "open quote" }
     std.text.join(editor_call(words,path,line,col),"|")

@@ -41,7 +41,7 @@ pub struct Diagrams {
     height: u64 = 1
     scroll: u64 = 0
     pan: u64 = 0
-    // Before the rows were made again. See `renewed`.
+    // Before the rows were made again, without those that have a place again. See `renewed`.
     past: Vec<DiagramView> = []
 }
 // No diagram or picture takes more rows than this.
@@ -84,6 +84,24 @@ priv fn recount(mut book: Diagrams,owner: str,text: str) {
     }
 }
 
+// Takes the view this diagram had before all rows were made again. The same
+// source can stand in many places, so the one from this place comes first and
+// none is given out twice.
+priv fn regained(mut book: Diagrams,source: str,owner: str,offset: u64) -> Option<DiagramView> {
+    let at: Option<u64> = .None
+    for i in 0..book.past.len() {
+        let v = book.past[i]
+        if v.source != source { continue }
+        if v.owner == owner && v.offset == offset { at = .Some(i); break }
+        if at is .None { at = .Some(i) }
+    }
+    let i = at ?? { return .None }
+    let old = book.past.remove(i) ?? { return .None }
+    old.owner = owner.clone()
+    old.offset = offset
+    old.stale = false
+    .Some(move old)
+}
 priv fn view_for(mut book: Diagrams,source: str,owner: str,offset: u64) -> u64 {
     let same: Option<u64> = .None
     let moved: Option<u64> = .None
@@ -109,7 +127,7 @@ priv fn view_for(mut book: Diagrams,source: str,owner: str,offset: u64) -> u64 {
         book.views[i] = move next
         return i
     }
-    for old in book.past { if old.source == source { next = old.clone(); next.owner = owner.clone(); next.offset = offset; next.stale = false; break } }
+    match regained(mut book,source,owner,offset) { .Some(old) => { next = move old }, .None => () }
     if spare is .Some(i) { book.views[i] = move next; return i }
     book.views.push(move next)
     book.views.len()-1

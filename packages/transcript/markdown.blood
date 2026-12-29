@@ -117,7 +117,7 @@ priv fn paragraph(mut out: Vec<paint.Row>, mut parser: md.Inlines, text: [u8], w
     }
     let all: Vec<Showing> = []
     for e in embeds { all.push(Showing { source:e.path.clone(),label:e.label.clone(),owner:owner.clone() }) }
-    gallery(mut out,all,w,mut book)
+    gallery(mut out,all,w,mut book,end)
 }
 
 priv fn tone(t: syntax.Tone) -> paint.Ink {

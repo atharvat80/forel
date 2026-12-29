@@ -781,7 +781,13 @@ if __name__ == "__main__":
             CODEX_HOME=home,
             FOREL_CONFIG=home + "/settings.json",
             TRANSCRIPT=home + "/requests.jsonl",
+            # Diagrams need a terminal that shows pictures, wherever this runs.
+            TERM="xterm-ghostty",
+            TERM_PROGRAM="ghostty",
+            COLORTERM="truecolor",
         )
+        for name in ("NO_COLOR", "TMUX", "SSH_TTY", "SSH_CONNECTION"):
+            env.pop(name, None)
         overlay_input(binary, env)
         demo(binary, env)
         # This peer follows a script and stops at requests that are not part of it.

@@ -325,11 +325,18 @@ priv fn arrived(mut a: Album,raw: str) {
     else { finish_picture(mut a,std.json.decode<Decoded>(raw) ?? Decoded { issue:if a.key.starts_with(DRAWING) { NO_DRAWING } else { "Cannot show this image" } }) }
 }
 
+// Whoever asked for a diagram may be gone by now, such as a viewer that was
+// closed. What nobody takes in this round is given up at its end.
+priv fn received(mut a: Album,raw: str) {
+    if a.key.starts_with(DRAWING) { a.tidy = true }
+    arrived(mut a,raw)
+}
+
 // Moves the running decode forward. True when a picture arrived.
 priv fn poll_picture(mut a: Album,mut painter: Job,now: u64) -> bool needs { std.sys.Process, std.os.Libc } {
     if a.started == 0 { return false }
     let raw = painter.tick(now).text() ?? { return false }
-    arrived(mut a,raw)
+    received(mut a,raw)
     true
 }
 

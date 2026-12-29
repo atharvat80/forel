@@ -114,7 +114,9 @@ pub fn picture(mut rows: Vec<paint.Row>,source: str,label: str,owner: str,w: u64
 priv struct Showing { source: str, label: str = "", owner: str }
 // One picture stands under its caption. Several share a strip of the same
 // height, so ten screenshots take no more rows than one.
-priv fn gallery(mut rows: Vec<paint.Row>,all: Vec<Showing>,w: u64,mut book: Images) {
+// Rows from `end` on are cut off, so what would stand there is not asked for.
+priv fn gallery(mut rows: Vec<paint.Row>,all: Vec<Showing>,w: u64,mut book: Images,end: u64 = 0) {
+    if end > 0 && rows.len() >= end { return }
     let list: Vec<u64> = []
     if book.shown && book.viewer && w >= 2*STRIP_LEAST+2 {
         for one in all {
@@ -126,6 +128,7 @@ priv fn gallery(mut rows: Vec<paint.Row>,all: Vec<Showing>,w: u64,mut book: Imag
     if list.len() < 2 { list.clear() }
     // One that failed says so on a line of its own.
     for one in all {
+        if end > 0 && rows.len() >= end { return }
         let i: Option<u64> = if list.is_empty() { .None } else { shot(mut book,one.source,one.owner,one.label) }
         if i is .Some(at) && list.contains(at) { continue }
         picture(mut rows,one.source,one.label,one.owner,w,mut book)
