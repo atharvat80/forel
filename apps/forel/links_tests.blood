@@ -20,6 +20,21 @@ priv fn put_file(path: str,text: str) needs { std.sys.Fs } {
     std.sys.Fs.write(path,bytes) ?? ()
 }
 
+test "file links cache both present and missing files" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/work")?
+        let checked = Checked {}
+        let link = paint.file_link("a.ts")
+        assert !exists(mut checked,link,"/work")
+        put_file("/work/a.ts","text")
+        assert !exists(mut checked,link,"/work")
+        checked.known.clear()
+        assert exists(mut checked,link,"/work")
+        std.sys.Fs.remove("/work/a.ts")?
+        assert exists(mut checked,link,"/work")
+    }
+}
+
 test "a linked text file opens in the window, and one that is gone says so" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
         std.sys.Env.Test.set("VISUAL","vim")

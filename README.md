@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/atharvat80/forel/main/install.sh | 
 The installer needs Git, Make and the Xcode command-line tools. It:
 
 1. clones the project into a temporary folder,
-2. downloads the Blood 0.0.25 compiler and library sources, about 185 MB in all,
+2. downloads the Blood 0.0.26 compiler and library sources, about 185 MB in all,
 3. builds, which takes about two minutes,
 4. installs to `~/.local/lib/forel` with a link at `~/.local/bin/forel`,
 5. removes the temporary folder.
@@ -115,7 +115,7 @@ make fetch bootstrap build
 make install
 ```
 
-- `make fetch` is the only step that downloads. It gets the Blood source at tag `v0.0.25` into `.cache/blood` and the compiler archive for Apple Silicon, about 185 MB in all.
+- `make fetch` is the only step that downloads. It gets the Blood source at tag `v0.0.26` into `.cache/blood` and the compiler archive for Apple Silicon, about 185 MB in all.
 - `make bootstrap` installs the compiler and standard library under `.build/toolchain`, after checking the archive’s SHA-256 digest and code signature.
 - `make build` makes `.build/forel` and its helpers.
 - `make install` copies them to `PREFIX`, which defaults to `~/.local`. `make uninstall` removes them again.
@@ -124,9 +124,9 @@ No global installation or `PATH` edit is required. The Blood compiler keeps a bu
 
 To use your own copies:
 
-- `BLOOD_SOURCE` names another clone that contains the `v0.0.25` tag.
+- `BLOOD_SOURCE` names another clone that contains the `v0.0.26` tag.
 - `BLOOD_ARCHIVE` names the compiler archive if it is elsewhere.
-- `BLOOD_SEED=/path/to/blood make bootstrap` builds the compiler from that clone with a trusted Blood 0.0.25 executable, for other hosts.
+- `BLOOD_SEED=/path/to/blood make bootstrap` builds the compiler from that clone with a trusted Blood 0.0.26 executable, for other hosts.
 - `make BLOOD=/path/to/blood build` builds the app directly with an existing compatible compiler.
 
 `make shipped` lists what an installation consists of. `make dev` builds `.build/forel-dev` for faster iteration, `make check` reports type errors, `make lint` checks the Blood code and the Python scripts, and `make test` runs the linters, native tests and scripted terminal tests. Python 3 is used for testing, and uv for linting it. [Development](docs/development.md) describes the test targets, and [architecture](docs/architecture/workspace.md) the design.

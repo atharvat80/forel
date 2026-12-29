@@ -319,7 +319,7 @@ priv fn foreground(r: Run,t: Theme,mono: bool) -> terminal.Color {
     else { terminal.hex_color(rgb) }
 }
 
-pub fn draw(s: Scene, mut g: terminal.Grid,curl: bool = false,depth: terminal.ColorDepth = .Truecolor,gallery: Gallery = Gallery {}) {
+pub fn draw(s: Scene, mut g: terminal.Grid,curl: bool = false,depth: std.sys.ColorDepth = .Truecolor,gallery: Gallery = Gallery {}) {
     let mono = depth == .Mono || s.theme.plain()
     for r in s.runs {
         if r.wash { if !mono { wash_cells(mut g,r,s.theme) }; continue }

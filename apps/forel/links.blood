@@ -9,7 +9,7 @@ priv struct Checked {
 
 priv fn exists(mut c: Checked,link: str,project: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let path = platform.locate(paint.target(link).path,project)
-    if c.known.get_view(path) is .Some(known) { return known.to_owned() }
+    if c.known.get_view(path) is .Some(known) { return known }
     let answer = platform.is_file(path)
     c.known.insert(path.clone(),answer)
     answer
