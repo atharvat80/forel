@@ -6,6 +6,7 @@ Package {
     deps: [
         Dep { name: "session" }
         Dep { name: "desk", caps: [.Env, .Process] }
+        Dep { name: "composer", caps: [.Env] }
         Dep { name: "engine", caps: [.Process] }
         Dep { name: "terminal", caps: [.Env], allow_ffi: true }
         Dep { name: "tui", caps: [.Env], allow_ffi: true }

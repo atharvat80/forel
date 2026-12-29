@@ -8,6 +8,7 @@ struct Tab {
     grid: terminal.Grid
     scene: paint.Scene
     spin: u64 = 0
+    now: u64 = 0
     // Diagrams drawn so far. Each drawing gets a number of its own.
     drawn: u32 = 0
 }
@@ -24,8 +25,6 @@ priv fn caps() -> terminal.Caps { terminal.caps_for_env("xterm-kitty","truecolor
 pub fn forel_open(cols: u32,rows: u32,live: bool) -> u64 {
     let settings = prefs.defaults()
     settings.set(.Theme,"Blood")
-    // The checker is a program of its own, which a page can't start.
-    settings.set(.Spell,"Off")
     settings.dirty = false
     let w = desk.create(move settings,true)
     let sides = desk.Sides {}
@@ -116,7 +115,11 @@ pub fn forel_sent(handle: u64,mut out: [u8]) -> u32 {
 // What the workspace wants from the page. The page has the clipboard, the
 // links and the made-up project.
 @derive(std.Json)
-struct Wish { theme: str, pet: str, copy: str = "", open: str = "", line: u64 = 0, read: str = "", quit: bool = false }
+struct Wish {
+    theme: str, pet: str, copy: str = "", open: str = "", line: u64 = 0, read: str = "", quit: bool = false
+    // Writing to check, and which version of it.
+    spell: session.SpellRequest = session.SpellRequest { op:"" }, serial: u64 = 0
+}
 
 @export("forel_wish")
 pub fn forel_wish(handle: u64,mut out: [u8]) -> u32 {
@@ -125,6 +128,7 @@ pub fn forel_wish(handle: u64,mut out: [u8]) -> u32 {
     let wish = Wish { theme:t.w.prefs.value(.Theme),pet:t.w.prefs.value(.Pet) }
     if !t.sides.chats.is_empty() && t.sides.focused { ask_page(mut t.sides.chats[t.sides.current],mut wish) }
     ask_page(mut t.w,mut wish)
+    if t.sides.focused { ask_writing(mut t.sides.chats[t.sides.current],mut wish,t.now) } else { ask_writing(mut t.w,mut wish,t.now) }
     // Nothing here can end the program, so leaving only closes the question.
     if t.w.a.quit { wish.quit = true; t.w.a.quit = false; t.w.exit_confirmed = false }
     let text = std.json.encode(wish)
@@ -151,6 +155,29 @@ priv fn ask_page(mut w: desk.Workspace,mut wish: Wish) {
     else if w.load.diff { wish.read = "diff" }
     else if w.load.files { wish.read = "files" }
 }
+// Asks again on every call until the answer is in. Forel's own checker is a
+// program, which a page can't start, so the page has one instead.
+priv fn ask_writing(mut w: desk.Workspace,mut wish: Wish,now: u64) {
+    if !w.spell.keep.is_empty() {
+        w.a.hint = "Added ${w.spell.keep} to your dictionary, until you close this page"
+        w.spell.keep = ""
+    }
+    if w.spell.list_languages {
+        desk.receive_languages(mut w,session.Spelling { source:"Page",languages:[session.Language { code:"en",name:"English" }] })
+    }
+    wish.serial = w.spell.generation
+    if w.spell.wanted && w.spell.selected < w.spell.issues.len() {
+        wish.spell = session.SpellRequest { op:"suggest",text:w.spell.issues[w.spell.selected].word.clone(),language:desk.writing_language(w) }
+    } else if w.spell.due != 0 && now >= w.spell.due {
+        let prose = composer.prose(w.spell.snapshot)
+        if prose.trim().is_empty() { desk.receive_spelling(mut w,w.spell.generation,session.Spelling { source:"" }) }
+        else { wish.spell = session.SpellRequest { op:"check",text:move prose,language:desk.writing_language(w) } }
+    }
+}
+priv fn hear_writing(mut w: desk.Workspace,op: str,serial: u64,text: str) {
+    let result = std.json.decode<session.Spelling>(text) ?? session.Spelling { source:"Unavailable" }
+    if op == "suggest" { desk.receive_guesses(mut w,serial,result) } else { desk.receive_spelling(mut w,serial,result) }
+}
 // The answer to a wish: a file that was opened, or what `read` named.
 @export("forel_give")
 pub fn forel_give(handle: u64,kind: [u8],path: [u8],line: u64,data: [u8]) -> bool {
@@ -172,6 +199,10 @@ pub fn forel_give(handle: u64,kind: [u8],path: [u8],line: u64,data: [u8]) -> boo
             t.w.diff_turn = if t.w.a.busy { "running" } else { t.w.a.last_turn.clone() }
             desk.revalidate(mut t.w)
             t.w.a.version += 1
+        }
+        // The version comes back in `line`, so an old answer changes nothing.
+        "spelling" => {
+            if t.sides.focused { hear_writing(mut t.sides.chats[t.sides.current],name,line,text) } else { hear_writing(mut t.w,name,line,text) }
         }
         // `path` names a preference, as in the settings file.
         "set" => { t.w.prefs.set(prefs.key_of(name) ?? { return false },text) }
@@ -217,6 +248,8 @@ pub fn forel_frame(handle: u64,now: u64,mut cells: [u32]) -> u64 {
     desk.sync_sides(mut t.w,mut t.sides)
     desk.share_prefs(mut t.w,mut t.sides)
     desk.send_waiting(mut t.w)
+    t.now = now
+    let check = if t.sides.focused { follow_writing(mut t.sides.chats[t.sides.current],now) } else { follow_writing(mut t.w,now) }
     // Laying out a new diagram measures it. Then it can be drawn, and laid out again.
     for _ in 0..3 {
         t.scene = desk.screen(mut t.w,mut t.sides,t.grid.cols,t.grid.rows,now)
@@ -242,7 +275,14 @@ pub fn forel_frame(handle: u64,now: u64,mut cells: [u32]) -> u64 {
     let asked = desk.requests_deadline(t.w,t.sides)
     if asked != 0 && (due == 0 || asked < due) { due = asked }
     if busy && (due == 0 || t.spin < due) { due = t.spin }
+    if check > now && (due == 0 || check < due) { due = check }
     due
+}
+// Answers with when to look at the writing again.
+priv fn follow_writing(mut w: desk.Workspace,now: u64) -> u64 {
+    desk.schedule_spelling(mut w,now)
+    let _ = desk.settle_spelling(mut w,now)
+    desk.spelling_deadline(w)
 }
 
 // A browser draws SVG itself, so a diagram is ready as soon as it has a number.

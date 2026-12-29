@@ -113,7 +113,7 @@ h1 { font-size: min(calc(min(92vw, var(--wide)) * .108), 15svh) }
 .js .fresh .panel.now { transition-delay: .55s }
 html:not(.js) .hero .button { background: var(--accent); color: var(--base) }
 html:not(.js) .panel:nth-last-child(-n+2) { display: none }
-html:not(.js) :is(.pour, .drops, .try, .note, .moods, .names, .perch, .term, .line) { display: none }
+html:not(.js) :is(.pour, #proof, .drops, .try, .note, .moods, .names, .perch, .term, .line) { display: none }
 .pour { position: absolute; inset: 0; width: 100%; height: 100% }
 .pour, .pool { image-rendering: pixelated }
 .js .pin .term { position: absolute; inset: var(--top, 230px) var(--side) var(--foot, 60px); display: flex; flex-direction: column }
@@ -176,6 +176,8 @@ html:not(.js) :is(.pour, .drops, .try, .note, .moods, .names, .perch, .term, .li
 .proof h3 { color: inherit }
 .draft { margin-bottom: auto !important; font: 500 clamp(28px, 3.1vw, 42px)/1.35 var(--mono); letter-spacing: -.03em }
 .draft code { font-size: 1em }
+.proof .button { align-self: start; margin-top: 20px; border: 0 }
+.proof .button:hover { background: #d3202f; color: var(--bright) }
 .draft s { text-decoration: underline wavy #d3202f 3px; text-underline-offset: 7px; text-decoration-skip-ink: none }
 .pixels { grid-column: span 3; background: var(--accent); color: var(--base); position: relative; justify-content: end }
 .pixels h3 { color: inherit }

@@ -128,7 +128,16 @@ export class Scene {
     if (/^https?:/.test(wish.open || '')) window.open(wish.open, '_blank', 'noopener');
     else if (wish.open) this.give('file', wish.open, this.view.file(wish.open), wish.line);
     if (wish.read) this.give(wish.read, '', this.codex?.read(wish.read) ?? '');
+    // Only what visitors write, so nobody loads the words for a script.
+    if (wish.spell?.op && this.touched && !this.checking) this.proof(wish);
     this.view.onwish(wish, this);
+  }
+  // One question at a time. Forel asks the next one as long as it needs an answer.
+  async proof({ spell, serial }) {
+    this.checking = true;
+    const result = await this.view.spell(spell).catch(() => ({ source: 'Unavailable' }));
+    this.checking = false;
+    this.give('spelling', spell.op, JSON.stringify(result), serial);
   }
   give(kind, path, data, line = 0) {
     lend([kind, path, data], (a, b, c, d, e, f) => wasm.forel_give(this.handle, a, b, c, d, BigInt(line), e, f));
@@ -190,8 +199,8 @@ export class Scene {
 
 export class Terminal {
   // `room` answers how tall it may be, which changes with the window.
-  constructor(box, { size, room, file, onwish = () => {}, onkey = () => {} }) {
-    Object.assign(this, { box, size, space: room, file, onwish, onkey, scenes: [] });
+  constructor(box, { size, room, file, spell, onwish = () => {}, onkey = () => {} }) {
+    Object.assign(this, { box, size, space: room, file, spell, onwish, onkey, scenes: [] });
     this.canvas = box.querySelector('canvas');
     this.ghost = box.querySelector('.ghost');
     this.input = box.querySelector('textarea');

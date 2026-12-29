@@ -247,12 +247,13 @@ function taken() {
   offer(null);
 }
 
+const SPELL = 'Spell check';
 const TRY = [
   ['Ask for a fix', [...typed('fix the retry loop'), 300, '\r']],
   ['Draw a diagram', [...typed('draw it'), 300, '\r']],
   ['Ask on the side', [...typed('/side what is this?'), 300, '\r']],
+  [SPELL, [...typed('teh retry loop dosen’t stop wehn the the server is gone'), 900, '\x07']],
   ['Read the diff', [X, 'd']],
-  ['Commands', ['\x10']],
   ['Swap the pet', [...typed('/pets'), 200, '\r', 700, DOWN, 900, DOWN]],
 ];
 
@@ -327,6 +328,7 @@ try {
     size: 11.5,
     room: () => room,
     file,
+    spell: async (request) => (await import('./spelling.js?v=dev')).answer(request),
     onwish(wish, from) { if (wish.theme) wear(wish.theme, from); },
     onkey: taken,
   });
@@ -348,6 +350,7 @@ try {
     const b = document.createElement('button');
     b.type = 'button';
     b.textContent = label;
+    if (label === SPELL) $('proof').onclick = () => { scrollTo({ top: 0 }); go(STEPS.length - 1); b.click(); };
     b.onclick = async () => {
       // This step may still be on its way.
       const i = step;
