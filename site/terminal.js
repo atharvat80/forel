@@ -74,7 +74,7 @@ export class Scene {
 
   // Sleeps until something happens or the next frame that Forel asked for.
   wake() {
-    if (this.queued) return;
+    if (this.queued || this.closed) return;
     clearTimeout(this.timer);
     this.queued = requestAnimationFrame(() => this.frame());
   }
@@ -126,7 +126,7 @@ export class Scene {
     if (wish.copy) navigator.clipboard?.writeText(wish.copy).catch(() => {});
     if (wish.quit) this.view.input.blur();
     if (/^https?:/.test(wish.open || '')) window.open(wish.open, '_blank', 'noopener');
-    else if (wish.open) this.give('file', wish.open, this.view.file(wish.open), wish.line);
+    else if (wish.open) this.give('file', wish.open, this.codex?.file(wish.open) ?? '', wish.line);
     if (wish.read) this.give(wish.read, '', this.codex?.read(wish.read) ?? '');
     // Only what visitors write, so nobody loads the words for a script.
     if (wish.spell?.op && this.touched && !this.checking) this.proof(wish);
@@ -198,13 +198,15 @@ export class Scene {
 }
 
 export class Terminal {
-  // `room` answers how tall it may be, which changes with the window.
-  constructor(box, { size, room, file, spell, onwish = () => {}, onkey = () => {} }) {
-    Object.assign(this, { box, size, space: room, file, spell, onwish, onkey, scenes: [] });
+  // `room` answers how tall it may be and `wide` how wide, which change with the
+  // window. `onenter` answers whether it took an Enter, and `onkey` hears what
+  // kind of key was pressed: text, move, chord or another.
+  constructor(box, { size, room, wide, spell, onwish = () => {}, onkey = () => {}, onenter = () => false }) {
+    Object.assign(this, { box, size, space: room, wide, spell, onwish, onkey, onenter, scenes: [] });
     this.canvas = box.querySelector('canvas');
     this.ghost = box.querySelector('.ghost');
     this.input = box.querySelector('textarea');
-    this.aloud = box.querySelector('.aloud');
+    this.aloud = box.querySelector('pre.aloud');
     this.ctx = this.canvas.getContext('2d');
     this.out = wasm.blood_alloc(1 << 20, 16) >>> 0;
     this.measure();
@@ -222,6 +224,14 @@ export class Terminal {
     const scene = new Scene(this, codex);
     this.scenes.push(scene);
     return scene;
+  }
+  close(scene) {
+    this.scenes = this.scenes.filter((s) => s !== scene);
+    scene.turn = null;
+    scene.closed = true;
+    clearTimeout(scene.timer);
+    cancelAnimationFrame(scene.queued);
+    wasm.forel_close(scene.handle);
   }
   // The last picture leaves over the new one.
   leave(frames, duration) {
@@ -258,7 +268,7 @@ export class Terminal {
     this.cw = Math.round(this.font * 0.6);
     this.ch = Math.round(this.font * 1.36);
     const fit = (px, cell) => Math.floor((px * this.dpr) / cell);
-    this.cols = Math.max(34, Math.min(220, fit(this.canvas.parentElement.clientWidth, this.cw)));
+    this.cols = Math.max(34, Math.min(220, fit(this.wide(), this.cw)));
     this.rows = Math.max(13, Math.min(90, fit(this.space(), this.ch)));
     this.canvas.width = this.cols * this.cw;
     this.canvas.height = this.rows * this.ch;
@@ -294,13 +304,40 @@ export class Terminal {
     }
     return rows.join('\n');
   }
+  // Keys wait while a step is still being told, and for a new question. That one
+  // takes no keys for a second, in case they were meant for the chat, but here
+  // people type their name right away.
+  holds({ opening, codex }) { return opening || codex?.expecting || codex?.asking && performance.now() < codex.asked + 1150; }
   // Whatever a person does here ends the performance.
   send(text) {
-    if (!this.scene) return;
-    this.scene.turn = null;
-    this.scene.playing = false;
-    this.scene.touched = true;
-    this.scene.send(text);
+    const scene = this.scene;
+    if (!scene) return;
+    if (scene.early || this.holds(scene)) {
+      // The place under the pointer may be gone by then.
+      if (text.startsWith('\x1b[<')) return;
+      if (!scene.early) {
+        scene.early = [];
+        const wait = setInterval(() => {
+          if (!scene.closed && scene.early && this.holds(scene)) return;
+          clearInterval(wait);
+          this.catchUp(scene);
+        }, 40);
+      }
+      scene.early.push(text);
+      return;
+    }
+    this.pass(scene, text);
+  }
+  pass(scene, text) {
+    scene.turn = null;
+    scene.playing = false;
+    scene.touched = true;
+    scene.send(text);
+  }
+  catchUp(scene) {
+    const keys = scene.early ?? [];
+    scene.early = null;
+    if (!scene.closed) for (const key of keys) this.pass(scene, key);
   }
 
   paint() {
@@ -415,6 +452,11 @@ export class Terminal {
   listen() {
     const { canvas, input } = this;
     let down = false, last = '';
+    // Whoever only tabs past the terminal gets through. It keeps Tab from the
+    // first other key on.
+    let tabbed = false, passing = false;
+    addEventListener('keydown', (e) => { tabbed = e.key === 'Tab'; }, true);
+    addEventListener('pointerdown', () => { tabbed = passing = false; }, true);
     const cell = (e) => {
       const r = canvas.getBoundingClientRect();
       const clamp = (n, most) => Math.max(1, Math.min(most, n));
@@ -473,7 +515,10 @@ export class Terminal {
     input.addEventListener('keydown', (e) => {
       // Command keys stay with the browser.
       if (e.metaKey || e.isComposing) return;
+      if (passing && e.key === 'Tab') return;
+      if (!['Shift', 'Control', 'Alt'].includes(e.key)) passing = false;
       const mods = 1 + (e.shiftKey ? 1 : 0) + (e.altKey ? 2 : 0) + (e.ctrlKey ? 4 : 0);
+      if (e.key === 'Enter' && mods === 1 && !e.repeat && this.onenter()) { e.preventDefault(); return; }
       let seq = '';
       if (named[e.key]) seq = mods === 1 && e.key === 'Enter' ? '\r' : `\x1b[${named[e.key]};${mods}u`;
       else if (arrows[e.key]) seq = `\x1b[1;${mods}${arrows[e.key]}`;
@@ -490,19 +535,20 @@ export class Terminal {
       if (!seq) return;
       e.preventDefault();
       this.send(seq);
-      this.onkey();
+      this.onkey(e.key === 'Backspace' ? 'text' : arrows[e.key] || tilde[e.key] ? 'move' : seq === '\x1b[120;5u' ? 'chord' : 'key');
     });
     input.addEventListener('input', (e) => {
       if (e.isComposing) return;
-      if (input.value) { this.send(input.value); this.onkey(); }
+      if (input.value) { this.send(input.value); this.onkey('text'); }
       input.value = '';
     });
-    input.addEventListener('compositionend', () => { this.send(input.value); input.value = ''; });
+    input.addEventListener('compositionend', () => { this.send(input.value); this.onkey('text'); input.value = ''; });
     input.addEventListener('paste', (e) => {
       e.preventDefault();
       this.send(`\x1b[200~${e.clipboardData.getData('text')}\x1b[201~`);
+      this.onkey('text');
     });
-    input.addEventListener('focus', () => this.box.classList.add('on'));
+    input.addEventListener('focus', () => { passing = tabbed; this.box.classList.add('on'); });
     input.addEventListener('blur', () => this.box.classList.remove('on'));
   }
 }

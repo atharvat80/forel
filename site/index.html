@@ -38,7 +38,7 @@ import("./page.js?v=dev").catch((error) => {
 <nav class="nav" id="nav" aria-label="Main">
   <a class="mark" href="#top">Forel</a>
   <span class="links">
-    <a href="#approvals">Tour</a>
+    <a href="#top">Tour</a>
     <a href="#compare">Compare</a>
     <a href="#blood">Blood</a>
     <a href="https://github.com/atharvat80/forel">GitHub</a>
@@ -54,22 +54,15 @@ import("./page.js?v=dev").catch((error) => {
     <div class="copy" id="copy">
       <header class="panel hero now">
         <h1>Codex, with fresh blood</h1>
-        <div>
-          <p>Forel is a full-screen terminal workspace for the Codex CLI you already have. Same agent, login and sandbox. New everything you look at.</p>
-          <p class="go"><a class="button" href="#install">Get a transfusion</a> <a class="button line" href="#approvals">Take the tour</a> <span>macOS on Apple Silicon</span></p>
-        </div>
+        <p>Forel is a full-screen terminal workspace for the Codex CLI you already have. Same agent, login and sandbox. New everything you look at.</p>
       </header>
-      <section class="panel" id="approvals">
-        <h2>Never in cold blood</h2>
-        <p>Enter can’t approve anything. Allowing a command takes a deliberate <kbd>y</kbd>, once a quiet second has passed. Keep typing and your words still go to your draft.</p>
-      </section>
-      <section class="panel" id="diffs">
-        <h2>Review with a scalpel</h2>
-        <p>Press <kbd>c</kbd> on any line and say what’s wrong with it. Your notes go back to Codex together, each one tied to its line.</p>
-      </section>
       <section class="panel" id="plans">
         <h2>Operate on the plan</h2>
         <p>Edit the plan itself instead of describing the edit. Every version you save is kept, and an amended plan shows you only what changed.</p>
+      </section>
+      <section class="panel" id="diffs">
+        <h2>Review with a scalpel</h2>
+        <p>Every change opens beside the conversation, old against new, down to the word. Comment on any line, and Codex gets it together with the code.</p>
       </section>
       <section class="panel" id="diagrams">
         <h2>Drawn in blood</h2>
@@ -94,19 +87,14 @@ import("./page.js?v=dev").catch((error) => {
           <p><b id="type">Blood</b> <span>is one of eight palettes, and the page will match.</span></p>
         </div>
       </section>
-      <section class="panel" id="try">
-        <h2>Take a blood sample</h2>
-        <div>
-          <div class="try" id="chips" role="group" aria-label="Things to try in the terminal"></div>
-          <p class="note" data-model="Or click the terminal and type. A small AI model on Cloudflare reads what you send. Nothing is run.">Or click the terminal and type. No model is called and nothing is run.</p>
-        </div>
-      </section>
     </div>
     <section class="term" id="term" aria-label="Forel, running on this page">
       <div class="bar">
-        <span class="idle"><b>This is live. <i class="touch">Tap</i><i class="click">Click</i> and type</b> <span data-model="The real Forel, with a small AI model playing Codex">The real Forel, with a script playing Codex</span></span>
-        <span class="held"><b>You have the keyboard.</b> <span data-model="Messages go to a small AI model on Cloudflare. Ctrl-Q gives the keys back">Ctrl-Q gives it back</span></span>
+        <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="title" aria-hidden="true">Forel Codex</span>
+        <span class="held"><b>You have the keyboard.</b> <span>Ctrl-Q gives it back</span></span>
         <button type="button" class="turn" id="turn" hidden></button>
+        <span class="aloud" id="told" role="status"></span>
       </div>
       <div class="screen"><canvas aria-hidden="true"></canvas><canvas class="ghost" aria-hidden="true"></canvas>
         <pre class="aloud" role="group" aria-label="What the terminal shows"></pre>
@@ -116,16 +104,10 @@ import("./page.js?v=dev").catch((error) => {
     </section>
     <nav class="dock" id="dock" aria-label="Tour">
       <div class="steps">
-        <div><a href="#top">Hello</a> <a href="#approvals">Approvals</a> <a href="#diffs">Diffs</a> <a href="#plans">Plans</a> <a href="#diagrams">Diagrams</a></div>
+        <div><a href="#top">Hello</a> <a href="#plans">Plan</a> <a href="#diffs">Diffs</a> <a href="#diagrams">Diagrams</a></div>
         <div><a href="#sessions">Sessions</a></div>
         <div><a href="#inspector">Inspector</a> <a href="#agents">Agents</a></div>
-        <div><a href="#themes">Themes</a> <a href="#try">Try it</a></div>
-        <span class="count" id="count" aria-hidden="true"></span>
-      </div>
-      <div class="keys">
-        <button type="button" id="prev" data-key="ArrowLeft"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M8.2 1.8 2.6 5l5.6 3.2z"/></svg></button>
-        <button type="button" id="down" data-key="ArrowDown" aria-label="On to the rest of the page" title="More below"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1.8 2.6 5 8.2l3.2-5.6z"/></svg></button>
-        <button type="button" id="next" data-key="ArrowRight"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1.8 1.8 7.4 5 1.8 8.2z"/></svg></button>
+        <div><a href="#themes">Themes</a></div>
       </div>
     </nav>
   </div>
@@ -231,7 +213,6 @@ import("./page.js?v=dev").catch((error) => {
     <tbody>
       <tr><th scope="row">Diffs</th><td>Comment on any line and send it back</td><td><code>/diff</code> is for reading</td></tr>
       <tr><th scope="row">Plans</th><td>Edit in place and keep every version</td><td>Reply in words, and read each plan in full</td></tr>
-      <tr><th scope="row">Approvals</th><td>A deliberate <kbd>y</kbd>. Enter does nothing</td><td>“Yes, proceed” is preselected and Enter confirms it</td></tr>
       <tr><th scope="row">Agents</th><td>A family tree with work, time and tokens</td><td>A list with names and status</td></tr>
       <tr><th scope="row">Queued messages</th><td>Change, send or remove any of them</td><td>Take back the latest</td></tr>
       <tr><th scope="row">Pets</th><td>Eleven, reacting to the kind of work</td><td>Eight, reacting to status</td></tr>
@@ -251,7 +232,7 @@ import("./page.js?v=dev").catch((error) => {
   <ol>
     <li><b>Check compatibility.</b> You need an Apple Silicon Mac, Git, Make, the Xcode command-line tools, and <a href="https://github.com/openai/codex">Codex</a> installed and logged in.</li>
     <li><b>Lie back for about two minutes.</b> It downloads the Blood compiler, about 185 MB, builds Forel and puts it in <code>~/.local</code>.</li>
-    <li><b>Run <code>forel</code> in a project.</b> Your sessions are already there.</li>
+    <li><b>Run <code>forel</code> in a project.</b> Your sessions are already there. If the command isn’t found, add <code>~/.local/bin</code> to your <code>PATH</code>.</li>
   </ol>
   <p class="small">Rejected the donor? Add <code>-s -- --uninstall</code> after <code>sh</code>. Your shell files are never touched. <a href="https://github.com/atharvat80/forel/blob/main/docs/guide.md">Read the guide</a></p>
 </section>

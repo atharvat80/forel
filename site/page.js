@@ -1,5 +1,5 @@
 import { load, palette, Terminal } from './terminal.js?v=dev';
-import { Codex, file, REPLIES } from './codex.js?v=dev';
+import { Codex } from './codex.js?v=dev';
 import { dye, Pool, Pour } from './blood.js?v=dev';
 
 const $ = (id) => document.getElementById(id);
@@ -7,12 +7,10 @@ const still = matchMedia('(prefers-reduced-motion: reduce)');
 const root = document.documentElement;
 const THEMES = ['Blood', 'Monokai', 'Midnight', 'Umber', 'Rose', 'Harbor', 'Linen', 'Paper'];
 const ESC = '\x1b[27u', X = '\x18', DOWN = '\x1b[B', SHIFT_TAB = '\x1b[9;2u';
-// The messages that the page types, which get their scripted replies.
-const lines = new Set();
-const typed = (text) => { lines.add(text.replace(/^\/\w+ /, '')); return [...text]; };
 const mix = (a, b, t) => a + (b - a) * Math.min(1, Math.max(0, t));
 
 const pin = $('pin'), panels = [...$('copy').children], dock = $('dock');
+for (const p of panels) p.querySelector('h1, h2').tabIndex = -1;
 
 const pour = new Pour($('pour')), pool = new Pool($('pool'));
 
@@ -26,7 +24,7 @@ $('copy-cmd').addEventListener('click', async (e) => {
 
 // The words get what they need, the terminal gets the rest of the screen. On the
 // opening screen that is less, so it has fewer rows there.
-let terminal, step = -1, small = true, line = 400, room = 420, tall = 1;
+let terminal, step = -1, small = true, line = 400, room = 420, wide = 860, tall = 1;
 function layout() {
   const bar = $('nav').offsetHeight, [hero, ...rest] = panels, head = $('term').querySelector('.bar').offsetHeight + 2;
   const top = bar + Math.max(...rest.map((p) => p.offsetHeight)), first = bar + hero.offsetHeight + 8;
@@ -39,6 +37,9 @@ function layout() {
   root.style.setProperty('--tall', (step > 0 ? top + 203 : first + 184) + head + low + 'px');
   tall = pin.clientHeight;
   room = tall - low - head - (small ? first : top);
+  // The opening screen has less to show, so it is narrower as well.
+  wide = (innerWidth > 640 ? dock.offsetWidth : pin.clientWidth - 16) - 2;
+  if (small) wide = Math.min(wide, 858);
   terminal?.fit();
   pour.set(far, line);
 }
@@ -69,19 +70,15 @@ function flood(goal) {
 const links = [...dock.querySelectorAll('a')];
 // Without the script's class there is no tour, only words. See index.html.
 const touring = () => root.classList.contains('js');
-let moving, shown = -1;
+let moving, shown = -1, typing = false;
+// Where there is a keyboard to type on without covering the page.
+const roomy = matchMedia('(hover: hover)');
 function go(to) {
-  const i = Math.min(panels.length - 1, Math.max(0, to)), from = step;
+  const i = Math.min(panels.length - 1, Math.max(0, to)), from = step, held = document.activeElement;
   if (i === from || !touring()) return;
   step = i;
   panels.forEach((p, n) => { p.classList.toggle('now', n === i); p.classList.toggle('past', n < i); p.inert = n !== i; });
   links.forEach((a, n) => n === i ? a.setAttribute('aria-current', 'step') : a.removeAttribute('aria-current'));
-  $('count').textContent = `${i + 1} of ${panels.length}`;
-  for (const [key, to, word] of [['prev', links[i - 1], 'Back'], ['next', links[i + 1], 'Next']]) {
-    $(key).disabled = !to;
-    $(key).title = to ? `${word}: ${to.textContent}` : '';
-    $(key).setAttribute('aria-label', $(key).title || word);
-  }
   pin.classList.toggle('open', !i);
   pin.classList.toggle('fresh', from === 0);
   if (from >= 0) history.replaceState(null, '', i ? links[i].hash : location.pathname + location.search);
@@ -89,14 +86,17 @@ function go(to) {
   // It grows before the picture changes, and shrinks after.
   if (i ? small : from > 0) { if (i) small = false; layout(); }
   if (from >= 0 && scrollY && pin.getBoundingClientRect().bottom > 0) scrollTo({ top: 0 });
+  active = performance.now();
+  asked = last = '';
   offer(null);
   terminal?.input.blur();
+  // What had the keyboard may be gone now. Whoever is in the terminal stays there.
+  typing = !!terminal && held === terminal.input && roomy.matches;
+  if (from >= 0 && held?.closest('[inert], [hidden]')) panels[i].querySelector('h1, h2').focus({ preventScroll: true });
   clearTimeout(moving);
   moving = setTimeout(perform, from < 0 || still.matches ? 0 : !i ? 800 : from === 0 ? 650 : 260);
 }
-$('prev').addEventListener('click', () => go(step - 1));
-$('next').addEventListener('click', () => go(step + 1));
-$('down').addEventListener('click', () => $('more').scrollIntoView());
+const onward = () => go(step + 1);
 addEventListener('keydown', (e) => {
   const way = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
   if (!way || !touring() || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.defaultPrevented) return;
@@ -105,12 +105,14 @@ addEventListener('keydown', (e) => {
   e.preventDefault();
   go(step + way);
 });
-// The keys on the page go down with the real ones.
-for (const type of ['keydown', 'keyup', 'blur']) addEventListener(type, (e) => {
-  for (const b of dock.querySelectorAll('.keys button')) if (type !== 'keydown' || b.dataset.key === e.key && document.activeElement !== terminal?.input) b.classList.toggle('down', type === 'keydown');
+// Whoever starts to type without a click means the terminal.
+addEventListener('keydown', (e) => {
+  if (e.key.length !== 1 || e.key === ' ' || !touring() || !terminal?.scene || e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
+  if (e.target.closest?.('textarea, input, .more, .drops, .nav') || pin.getBoundingClientRect().bottom < tall * 0.6) return;
+  terminal.input.focus({ preventScroll: true });
 });
 let touch;
-$('copy').addEventListener('touchstart', (e) => { touch = e.target.closest('.try') || e.touches.length > 1 ? null : e.touches[0]; }, { passive: true });
+$('copy').addEventListener('touchstart', (e) => { touch = e.touches.length > 1 ? null : e.touches[0]; }, { passive: true });
 $('copy').addEventListener('touchend', (e) => {
   if (!touch) return;
   const x = e.changedTouches[0].clientX - touch.clientX, y = e.changedTouches[0].clientY - touch.clientY;
@@ -169,55 +171,156 @@ const ready = sees(/(Ask Codex or type|What are we building)/);
 const CLOSED = (s) => { if (!/Esc (Close|Back|Cancel)|‹ Back/.test(s.text())) return true; s.send(ESC); };
 // A side chat would get what is typed next.
 const ALONE = (s) => { if (!/Ask on the side|Hide +Close/.test(s.text())) return true; s.send(X); s.send('h'); };
-// Forel takes no yes before all of the request has been on screen.
-const READ = (s) => { if (!/PgDn Read more/.test(s.text())) return true; s.send('\x1b[6~'); };
 const panes = (name, side) => (s) => { terminal.wipe(s, side, () => s.set('panes', name)); return true; };
-const ask = (text) => [...typed(text), 400, '\r', SENT];
+const ask = (text) => [...text, 400, '\r', SENT];
 
-// The tour is one conversation that grows. `play` is what a step shows, `turn` is
-// what it leaves to the visitor, and `on` is how the story gets to the next step
-// from there.
+// A question leaves the keyboard alone while there is a message below it.
+const WAITS = /Ctrl-X q to answer/;
+const answers = (s) => { if (!WAITS.test(s.text())) return true; s.send(X); s.send('q'); };
+const EDITS = /Ctrl-S Save|What should the plan/, SAVE = '\x1b[115;5u';
+// Waits like the others, but not for long.
+const soon = (done) => { let left = 40; return (s) => done(s) || !left--; };
+// A comment on the diff: being written, still empty, and ready to go.
+const WRITING = /↵ Save/, BLANK = /What should change here/, SENDS = /Ctrl-↵ Send (\d|comment)/, SEND = '\x1b[13;5u';
+// A question or a list over what is being written, and the chat beside a page
+// with the keyboard. Keys for the page would go there instead.
+const ASKS = /Keep editing|↵ Fix +Tab Skip/;
+const chatting = (text) => /c (Add c|C)omment/.test(text) && /› ?(Ask Codex|Or type)|Ctrl-P commands|[^-]↵ Send/.test(text);
+const back = (s) => { const text = s.text(); if (!ASKS.test(text) && !chatting(text)) return true; s.send(ASKS.test(text) ? ESC : '\t'); };
+const astray = (text, page) => /Ask on the side|Hide +Close/.test(text) ? { say: 'Your turn', key: 'Ctrl-X h', label: 'Hide the side chat', keys: [X, 'h'] }
+  : chatting(text) && { say: 'Your turn', key: 'Tab', label: `Back to the ${page}`, keys: ['\t'] };
+const aim = (line) => { let left = 12; return (s) => line.test(s.text()) || !left-- || s.send(DOWN); };
+const remark = (s) => { if (BLANK.test(s.text())) s.send(paste(story.note ?? `We’ve met. Make it “Hello again, ${story.name ?? 'friend'}”`)); return true; };
+// What visitors added so far: what they said, their name, their plan, and their
+// comment with the page it led to.
+const story = {};
+const paste = (text) => `\x1b[200~${text.slice(0, 2000)}\x1b[201~`;
+// The tour is one conversation that grows. `play` is what a step shows, and `on`
+// is how the story gets to the next step from there, with stand-ins for what the
+// visitor left out. `hint` is what to do now: nothing while there is something to
+// watch, and true once the step is done. `turn` is an extra that can be skipped.
+// `keep` hands in what a visitor began and left with Next: a name without Enter,
+// a plan that nobody started, or comments that were not sent. `again` says that
+// the story has this step's part already, so it is shown.
 const STEPS = [
-  { play: [900, ...ask('who are you?'), DONE], turn: ['/', 'See every command', ['/']], on: [] },
-  { play: [700, ...ask('fix the retry loop'), sees(/Run command\?/), 1100], turn: ['y', 'Allow it once', [READ, 'y']], on: [READ, 'y', DONE] },
-  { play: [700, X, 'd', sees(/Turn diff/), 600, 'j', 'j', 'j', 300], turn: ['c', 'Comment on this line', ['c']], on: [CLOSED] },
-  { play: [700, SHIFT_TAB, 500, ...ask('put a limit on the retries'), DONE, 700, X, 'p', sees(/e Edit/), 400], turn: ['e', 'Edit the plan', ['e']], on: [CLOSED, SHIFT_TAB] },
-  { play: [700, ...ask('draw it'), DONE], turn: ['Ctrl-X m', 'Look closer', [X, 'm']], on: [] },
-  { play: [500, panes('Sessions', 'left'), 1500, X, 'b', sees(/Draft the/), 500], turn: ['Enter', 'Switch threads', ['\r']], on: ['\r', sees(/agents? still working/)] },
-  { play: [500, panes('Both', 'right'), 1500, X, 'i', 400, DOWN, 400], turn: ['Enter', 'Open the details', ['\r']], on: [CLOSED, ESC] },
-  { play: [700, X, 'g', 1100, DOWN, 700], turn: ['Enter', 'Step inside', ['\r']], on: [ESC] },
-  { play: [], on: [] },
-  { play: [], on: [] },
+  { play: () => [300, (s) => s.codex.home, 300, (s) => { s.codex.greet(); return true; }, DONE],
+    hint: (s) => s.codex.met || (s.codex.asking ? performance.now() > s.codex.asked + 1500 && WAITS.test(s.text()) ? { say: 'Your turn', key: 'Ctrl-X q', label: 'Say your name', keys: [X, 'q'] } : { say: 'Type your name, then', key: 'Enter' } : !s.codex.busy && { say: 'Say something, then', key: 'Enter' }),
+    on: () => [paste(story.said ?? 'Hello!'), 300, '\r', (s) => s.codex.asking, sees(/what’s your name/), 1200, answers, paste(story.name ?? 'friend'), 100, '\r', (s) => s.codex.met, DONE],
+    keep: (s) => s.codex.asking ? [1200, answers, (s) => { for (const key of s.early ?? []) s.send(key); s.early = null; return true; }, 100, '\r', soon((s) => s.codex.met)] : [] },
+  { play: () => [400, SHIFT_TAB, 300, ...ask('Okay, show me'), DONE, 600, X, 'p', sees(/e Edit/), 300, DOWN, DOWN],
+    hint(s) {
+      if (s.codex.built) return true;
+      const text = s.text(), edits = EDITS.test(text);
+      s.edited ||= edits;
+      if (ASKS.test(text)) return;
+      // A phone has no Ctrl key, and its keyboard opens with a tap on the text.
+      if (edits) return roomy.matches ? { say: 'Fix the greeting, then', key: 'Ctrl-S', label: 'Save', keys: [back, SAVE] } : { say: 'Tap the greeting and fix it, then', key: 'Save', keys: [back, SAVE] };
+      if (!s.codex.busy && astray(text)) return astray(text, 'plan');
+      return s.edited ? { say: 'Now', key: 'Ctrl-X Enter', label: 'Start the work', keys: [X, '\r'] } : { say: 'Your turn', key: 'e', label: 'Edit the plan', keys: ['e'] };
+    },
+    on: () => ['\x1b[6~', X, '\r', (s) => s.codex.built, DONE],
+    keep(s) {
+      if (s.codex.built) return [];
+      const edits = EDITS.test(s.text()), started = s.codex.busy || !edits && !s.edited;
+      return [...(started ? [] : [...(edits ? [SAVE, 200] : []), '\x1b[6~', X, '\r', 100]), ...(s.codex.busy || !started ? [soon((s) => s.codex.built)] : [])];
+    } },
+  { play: () => [500, X, 'd', sees(/Turn diff/), 500, aim(/› +1 \+ /)],
+    again: () => story.page,
+    hint(s) {
+      const text = s.text();
+      if (s.codex.busy || ASKS.test(text)) return;
+      if (WRITING.test(text)) return { say: 'Write a comment, then', key: roomy.matches ? 'Ctrl-Enter' : 'Send', keys: () => [remark, 600, SEND] };
+      if (SENDS.test(text)) return { say: 'Add another, or', key: roomy.matches ? 'Ctrl-Enter' : '', label: 'Send', keys: () => [back, SEND] };
+      if (s.codex.reviewed) return true;
+      if (astray(text)) return astray(text, 'diff');
+      return /‹ Back +(Turn|Working tree) diff/.test(text) ? { say: 'Your turn', key: 'c', label: 'Comment on a line', keys: () => [aim(/› +\d+ /), 'c'] } : { say: 'Your turn', key: 'Ctrl-X d', label: 'Open the diff', keys: () => [X, 'd'] };
+    },
+    on: () => ['c', sees(WRITING), remark, 100, SEND, (s) => s.codex.reviewed, DONE],
+    keep(s) {
+      const text = s.text(), wrote = WRITING.test(text) && !BLANK.test(text), before = s.codex.reviewed ?? 0;
+      const sent = soon((s) => s.codex.reviewed > before);
+      return s.codex.busy ? [sent] : wrote || SENDS.test(text) ? [SEND, sent] : [];
+    } },
+  { play: () => [700, ...ask('draw it'), DONE], turn: ['Ctrl-X m', 'Look closer', [X, 'm']], on: () => [] },
+  { play: () => [500, panes('Sessions', 'left'), 1500, X, 'b', sees(/Draft the/), 500], turn: ['Enter', 'Switch threads', ['\r']], on: () => ['\r', sees(/agents? still working/)] },
+  { play: () => [500, panes('Both', 'right'), 1500, X, 'i', 400, DOWN, 400], turn: ['Enter', 'Open the details', ['\r']], on: () => [CLOSED, ESC] },
+  { play: () => [700, X, 'g', 1100, DOWN, 700], turn: ['Enter', 'Step inside', ['\r']], on: () => [ESC] },
+  { play: () => [], on: () => [] },
 ];
+const LAST = STEPS.length - 1;
 const scenes = [];
 // Every step has a Forel of its own, which has lived through the ones before it.
 // So any step can come first, and going back finds it as it was left.
 function prepare(i) {
-  return scenes[i] ??= (async () => {
-    const s = terminal.open(new Codex(lines));
+  if (scenes[i]) return scenes[i];
+  const mine = scenes[i] = (async () => {
+    await handed;
+    const s = terminal.open(new Codex({ story, free: i === LAST, onstory: (now) => learn(i, now, scenes[i] === mine) }));
     if (theme !== 'Blood') s.set('theme', theme);
     s.set('panes', 'Chat only');
     s.fast = true;
-    await s.play(['/new\r', ready, ...STEPS.slice(0, i).flatMap(({ play, on }) => [...play, ...on])]);
+    await s.play(['/new\r', ready, ...STEPS.slice(0, i).flatMap(({ play, on }) => [...play(), ...on()])]);
     s.fast = false;
     return s;
   })();
+  return mine;
+}
+// The steps after this one were made from an older story. What a visitor began
+// in them becomes part of it before they are made again.
+let handed = Promise.resolve();
+function learn(i, now, current) {
+  Object.assign(story, now);
+  if (!current) return;
+  const old = scenes.splice(i + 1);
+  if (old.length) handed = handed.then(async () => {
+    for (let k = 0; k < old.length; k++) {
+      const s = await old[k];
+      if (!s) continue;
+      await hand(s, i + 1 + k);
+      terminal.close(s);
+    }
+  }).catch(console.error);
+  // The one on screen may be among them.
+  if (shown > i) { shown = -1; perform(); }
+}
+// Going on hands in what is still open, so nothing a visitor wrote gets lost.
+const settle = async (i) => hand(await scenes[i], i);
+async function hand(s, i) {
+  if (!s || s.closed || !STEPS[i].keep || !s.touched && !s.early) return;
+  if (ASKS.test(s.text()) || chatting(s.text())) await s.play([back], 20);
+  const script = STEPS[i].keep(s);
+  if (!script.length) return;
+  s.touched = true;
+  s.hurry();
+  await s.play(script, 20);
+  s.fast = false;
 }
 async function perform() {
   clearTimeout(moving);
   moving = 0;
   if (!terminal) return;
-  const i = step, s = await prepare(i);
+  const i = step;
+  if (shown >= 0 && shown < i) await settle(shown);
   if (i !== step) return;
+  const s = await prepare(i);
+  if (i !== step || !terminal) return;
+  if (s.closed) return perform();
   if (!i && !small) { small = true; layout(); }
   terminal.show(s);
+  if (typing) terminal.input.focus({ preventScroll: true });
+  typing = false;
   if (shown !== i) leave(shown);
   shown = i;
-  if (!s.began) s.began = s.play(STEPS[i].play, 60).then((done) => { s.ready = done; });
+  active = performance.now();
+  if (!s.began) {
+    s.opening = true;
+    s.began = s.play([...STEPS[i].play(), ...(STEPS[i].again?.() ? STEPS[i].on() : [])], 60).then((done) => { s.opening = false; s.ready = done; });
+  }
   await s.began;
   if (i !== step) return;
-  if (s.ready && STEPS[i].turn) offer(STEPS[i].turn);
-  if (i + 1 < STEPS.length) prepare(i + 1);
+  active = performance.now();
+  guide();
+  if (i < LAST) prepare(i + 1);
 }
 // A step that was left early gets to its end behind the scenes.
 async function leave(i) {
@@ -230,34 +333,80 @@ async function leave(i) {
   s.fast = false;
 }
 
-// The best part of a step is the visitor's.
-function offer(turn) {
-  $('turn').hidden = !turn;
-  if (!turn) return;
-  const [key, label, keys] = turn;
-  $('turn').replaceChildren('Your turn ', Object.assign(document.createElement('kbd'), { textContent: key }), ' ' + label);
-  $('turn').onclick = () => {
+// One button above the terminal says what to do now, and once that is done it
+// leads to the next step. A click always gets on with it. Whoever does nothing
+// is offered the next step as well: soon, or later where a click would do it.
+const SOON = 8000, LATER = 20000;
+let active = 0, offered = '', asked = '', way = false, turned = 0, done = false;
+const further = () => step < LAST && ({ way: true, say: 'Next: ' + links[step + 1].textContent, key: idle() && (document.activeElement === terminal.input || loose()) ? '↵' : '' });
+function guide() {
+  const { hint, turn } = STEPS[step] ?? {}, s = terminal.scene;
+  const now = !s || moving || shown !== step || s.opening || !s.began ? null : hint ? hint(s) : true;
+  if (now === true && !done && step < LAST) prepare(step + 1);
+  done = now === true;
+  const what = !done ? now || null : turn && s.ready ? { say: 'Try it', key: turn[0], label: turn[1], keys: turn[2] } : s.codex.busy ? null : further();
+  offer(performance.now() - active > (!done && what?.keys ? LATER : SOON) ? further() : what);
+}
+setInterval(() => { if (terminal?.seen) guide(); }, 200);
+function offer(what) {
+  const now = what ? [what.say, what.key, what.label].join() : '';
+  if (now === offered) return;
+  offered = now;
+  const box = $('turn');
+  box.hidden = !what;
+  if (!what) return;
+  // It has just become another button, so a click may have been for the old one.
+  if (way !== !!what.way) { way = !way; turned = performance.now(); }
+  box.classList.toggle('way', way);
+  box.replaceChildren(what.say, ...(what.key ? [' ', Object.assign(document.createElement('kbd'), { textContent: what.key })] : []), what.label ? ' ' + what.label : '');
+  const aloud = way ? what.say : box.textContent;
+  if (aloud !== $('told').textContent) $('told').textContent = aloud;
+  box.onclick = () => {
+    if (performance.now() - turned < 400) return;
+    if (what.way) return onward();
     const s = terminal.scene;
     taken();
     s.touched = true;
-    terminal.input.focus({ preventScroll: true });
-    s.play(keys, 60);
+    // Without keys to press for them, visitors have something to type. Asking
+    // twice means they would rather go on.
+    if (!what.keys && asked === offered) { active = -LATER; return guide(); }
+    asked = offered;
+    if (roomy.matches || !what.keys) terminal.input.focus({ preventScroll: true });
+    if (what.keys) s.play(typeof what.keys === 'function' ? what.keys() : what.keys, 60).then(guide);
   };
 }
-function taken() {
+function taken(kind = '') {
+  // The letter after Ctrl-X is no text.
+  last = kind === 'text' && last === 'chord' ? 'key' : kind;
+  active = performance.now();
   if (terminal.scene) terminal.scene.ready = false;
-  offer(null);
 }
-
-const SPELL = 'Spell check';
-const TRY = [
-  ['Ask for a fix', [...typed('fix the retry loop'), 300, '\r']],
-  ['Draw a diagram', [...typed('draw it'), 300, '\r']],
-  ['Ask on the side', [...typed('/side what is this?'), 300, '\r']],
-  [SPELL, [...typed('teh retry loop dosen’t stop wehn the the server is gone'), 900, '\x07']],
-  ['Read the diff', [X, 'd']],
-  ['Swap the pet', [...typed('/pets'), 200, '\r', 700, DOWN, 900, DOWN]],
-];
+// Enter does what the button says, where it has nothing else to do: it sends what
+// was just typed, and opens what the arrows just chose.
+let last = '';
+function idle() {
+  const s = terminal?.scene, { hint, turn } = STEPS[step] ?? {};
+  if (!s || !done || step >= LAST || s.codex.busy) return false;
+  const text = s.text();
+  return hint ? /› ?Ask Codex or type/.test(text) && ![WRITING, EDITS, ASKS].some((r) => r.test(text)) : last !== 'text' && !(last === 'move' && turn[0] === 'Enter');
+}
+function enter() {
+  const box = $('turn');
+  if (box.hidden || !idle() || performance.now() - turned < 400) return false;
+  if (!way && STEPS[step].turn[0] === 'Enter') return false;
+  box.click();
+  return true;
+}
+// With the keyboard nowhere in particular, Enter means the button too.
+const loose = () => roomy.matches && [document.body, null, ...panels.map((p) => p.querySelector('h1, h2'))].includes(document.activeElement);
+addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.defaultPrevented) return;
+  if (!touring() || !terminal || $('turn').hidden || !loose() || pin.getBoundingClientRect().bottom < tall * 0.6) return;
+  e.preventDefault();
+  $('turn').click();
+});
+// It arrives at once, and the check can start right away.
+const MISTAKES = ['\x1b[200~teh patient dosen’t need the the tour\x1b[201~', '\x07'];
 
 // One pet at a time, by a composer as in Forel. Each mood is a row of its sheet,
 // from a frame.
@@ -319,10 +468,6 @@ new IntersectionObserver((l) => {
 
 new IntersectionObserver((l, o) => { if (l.at(-1).isIntersecting) { l[0].target.classList.add('beat'); o.disconnect(); } }, { threshold: 0.6 }).observe(document.querySelector('.trace'));
 
-// Says where messages go before anybody writes one.
-root.classList.toggle('model', !!REPLIES);
-if (REPLIES) for (const b of document.querySelectorAll('[data-model]')) b.textContent = b.dataset.model;
-
 layout();
 go(Math.max(0, named(location.hash)));
 
@@ -333,10 +478,11 @@ try {
   terminal = new Terminal($('term'), {
     size: 11.5,
     room: () => room,
-    file,
+    wide: () => wide,
     spell: async (request) => (await import('./spelling.js?v=dev')).answer(request),
     onwish(wish, from) { if (wish.theme) wear(wish.theme, from); },
     onkey: taken,
+    onenter: enter,
   });
   window.forel = terminal;
   $('term').classList.add('live');
@@ -352,29 +498,26 @@ try {
     b.onclick = () => wear(name);
     return b;
   }));
-  $('chips').append(...TRY.map(([label, keys]) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.textContent = label;
-    if (label === SPELL) $('proof').onclick = () => { scrollTo({ top: 0 }); go(STEPS.length - 1); b.click(); };
-    b.onclick = async () => {
-      // This step may still be on its way.
-      const i = step;
-      if (moving) perform();
-      const s = await prepare(i);
-      if (i !== step) return;
-      s.touched = true;
-      // Leave whatever is open first, as a person would.
-      // If somebody types or picks another one meanwhile, that wins.
-      if (!await s.play([CLOSED, ALONE])) return;
-      // Ctrl-C clears a draft. With none it would ask to quit.
-      if (/› .*\S/.test(s.text()) && !/› (Ask Codex|Answer above|Or type|Tab to reply)/.test(s.text()) && !await s.play(['\x03'], 120)) return;
-      if (matchMedia('(hover: hover)').matches) terminal.input.focus({ preventScroll: true });
-      s.play(keys, 38);
-    };
-    return b;
-  }));
+  $('proof').onclick = async () => {
+    scrollTo({ top: 0 });
+    go(LAST);
+    // This step may still be on its way.
+    if (moving) perform();
+    const s = await prepare(LAST);
+    if (step !== LAST) return;
+    s.touched = true;
+    // Leave whatever is open first, as a person would. If somebody types
+    // meanwhile, that wins.
+    if (!await s.play([CLOSED]) || !await s.play([ALONE])) return;
+    // Ctrl-C clears a draft. With none it would ask to quit.
+    if (/› .*\S/.test(s.text()) && !/› (Ask Codex|Answer above|Esc to write|Or type|Tab to reply)/.test(s.text()) && !await s.play(['\x03'], 120)) return;
+    if (roomy.matches) terminal.input.focus({ preventScroll: true });
+    s.play(MISTAKES, 38);
+  };
   layout();
+  // Its words take a moment to load, so they are here before anybody asks.
+  const words = () => import('./spelling.js?v=dev').then((m) => m.answer({ op: 'check', text: 'ready' })).catch(() => {});
+  new IntersectionObserver((l, o) => { if (l.at(-1).isIntersecting) { o.disconnect(); words(); } }, { rootMargin: '600px' }).observe($('proof'));
   // What to do with it, next to the pointer.
   $('term').addEventListener('pointermove', (e) => {
     const box = $('term').getBoundingClientRect();

@@ -16,9 +16,23 @@ struct Tab {
 priv const SPIN: u64 = 150_000_000
 priv const NONE: u32 = 0xffff_ffff
 // The only folder there is.
-priv const PROJECT: str = "/work/relay"
+priv const PROJECT: str = "/work/demo"
 
 priv fn caps() -> terminal.Caps { terminal.caps_for_env("xterm-kitty","truecolor",.None,.Some("kitty"),false) }
+
+// No model runs on the page, and its name says so. `site/codex.js` uses the same one.
+priv fn scripted(name: str) -> str { name.replace("gpt-5.4","gpt-scripted-dummy") }
+priv fn name_models(mut a: session.App) {
+    a.model = scripted(a.model)
+    for one in mut a.catalog.models { one.name = scripted(one.name) }
+    for one in mut a.info.agents { one.model = scripted(one.model) }
+    if a.ledger.cost is .Some(found) {
+        let cost = found.clone()
+        for part in mut cost.parts { part.model = scripted(part.model) }
+        a.ledger.cost = .Some(move cost)
+    }
+    for r in mut a.ledger.reports { for name in mut r.names { name = scripted(name) } }
+}
 
 // `live` lets the sample conversation go on, with a script on the page as Codex.
 @export("forel_open")
@@ -29,6 +43,9 @@ pub fn forel_open(cols: u32,rows: u32,live: bool) -> u64 {
     let w = desk.create(move settings,true)
     let sides = desk.Sides {}
     desk.sample(mut w)
+    name_models(mut w.a)
+    w.project = "demo"
+    w.a.project = PROJECT
     if live { w.a.demo = false }
     w.a.began = PROJECT
     w.a.launched = PROJECT
@@ -75,6 +92,7 @@ priv fn settle(mut w: desk.Workspace) {
     w.pets.color = true
     w.pets.bundled = critters.names()
     w.pets.serial = 1
+    w.term.ctrl_enter = true
     w.focused = true
 }
 
@@ -195,10 +213,7 @@ pub fn forel_give(handle: u64,kind: [u8],path: [u8],line: u64,data: [u8]) -> boo
         }
         "diff" => {
             t.w.a.working_diff = text.clone()
-            t.w.load.diff = false
-            t.w.diff_turn = if t.w.a.busy { "running" } else { t.w.a.last_turn.clone() }
-            desk.revalidate(mut t.w)
-            t.w.a.version += 1
+            desk.tree_read(mut t.w)
         }
         // The version comes back in `line`, so an old answer changes nothing.
         "spelling" => {
