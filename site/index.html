@@ -98,14 +98,14 @@ import("./page.js?v=dev").catch((error) => {
         <h2>Take a blood sample</h2>
         <div>
           <div class="try" id="chips" role="group" aria-label="Things to try in the terminal"></div>
-          <p class="note">Or click the terminal and type. No model is called and nothing is run.</p>
+          <p class="note" data-model="Or click the terminal and type. A small AI model on Cloudflare reads what you send. Nothing is run.">Or click the terminal and type. No model is called and nothing is run.</p>
         </div>
       </section>
     </div>
     <section class="term" id="term" aria-label="Forel, running on this page">
       <div class="bar">
-        <span class="idle"><b>This is live. <i class="touch">Tap</i><i class="click">Click</i> and type</b> <span>The real Forel, with a script playing Codex</span></span>
-        <span class="held"><b>You have the keyboard.</b> <span>Ctrl-Q gives it back</span></span>
+        <span class="idle"><b>This is live. <i class="touch">Tap</i><i class="click">Click</i> and type</b> <span data-model="The real Forel, with a small AI model playing Codex">The real Forel, with a script playing Codex</span></span>
+        <span class="held"><b>You have the keyboard.</b> <span data-model="Messages go to a small AI model on Cloudflare. Ctrl-Q gives the keys back">Ctrl-Q gives it back</span></span>
         <button type="button" class="turn" id="turn" hidden></button>
       </div>
       <div class="screen"><canvas aria-hidden="true"></canvas><canvas class="ghost" aria-hidden="true"></canvas>

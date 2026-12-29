@@ -253,6 +253,9 @@ footer .small { margin: 0 }
   .js .pin .term { inset-inline: 8px }
   .bar { padding-left: 12px }
   .bar b + span { display: none }
+  /* Where messages go matters more than who has the keyboard. */
+  .model .held b { display: none }
+  .model .held b + span { display: inline; margin: 0 }
   .bar:has(.turn:not([hidden])) > span { display: none }
   .turn { max-width: 100% }
   .links a:nth-child(-n+3) { display: none }

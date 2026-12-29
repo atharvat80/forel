@@ -1,6 +1,26 @@
 // A stand-in for `codex app-server`. It speaks enough of the same protocol for
-// Forel to run a turn, but there is no model behind it and nothing is run.
-// Every reply is written out below.
+// Forel to run a turn, but nothing is run. The replies are written out below,
+// except for those to visitors' own messages when there is a model for them.
+
+// Where worker/ is deployed, such as https://forel-replies.example.workers.dev.
+// Without an address every reply comes from here, and no message leaves the page.
+export const REPLIES = '';
+
+// The reply to a conversation, piece by piece. It has ten seconds to begin.
+async function* words(messages, stop) {
+  const late = setTimeout(() => stop.abort(), 10000);
+  try {
+    // Plain text needs no permission first, which saves a request.
+    const res = await fetch(REPLIES, { method: 'POST', body: JSON.stringify({ messages }), signal: stop.signal });
+    if (!res.ok) throw new Error('replies: ' + res.status);
+    for (const reader = res.body.pipeThrough(new TextDecoderStream()).getReader(); ;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      clearTimeout(late);
+      yield value;
+    }
+  } finally { clearTimeout(late); }
+}
 
 // The sample conversation changed lines 42 to 46 and 86 of the first one.
 const REPO = {
@@ -289,7 +309,8 @@ const ANSWERS = {
 export const file = (path) => REPO[path.replace('/work/relay/', '')] ?? '// This file only exists on your computer.';
 
 export class Codex {
-  constructor() { this.count = 0; this.waiting = new Map(); this.runs = new Map(); }
+  // `lines` are the messages that the page itself writes.
+  constructor(lines = new Set()) { Object.assign(this, { count: 0, waiting: new Map(), runs: new Map(), past: new Map(), lines }); }
   attach(terminal) { this.terminal = terminal; }
   tell(message) { this.terminal.receive(message); }
   pause(ms) { return this.terminal.rest(ms); }
@@ -320,6 +341,7 @@ export class Codex {
       ok({});
       if (run) {
         run.stopped = true;
+        run.stop?.abort();
         if (this.waiting.delete(run.ask)) this.note(run.thread, run.id, 'serverRequest/resolved', { requestId: run.ask });
         this.finish(run, 'interrupted');
       }
@@ -355,7 +377,15 @@ export class Codex {
     this.tell({ id, result: { turn } });
     say('turn/started', { turn });
     say('item/completed', { item: { type: 'userMessage', id: 'user-' + n, clientId: p.clientUserMessageId, content: p.input } });
-    const text = (p.input ?? []).map((part) => part.text ?? '').join(' ').toLowerCase();
+    const said = (p.input ?? []).map((part) => part.text ?? '').join(' '), text = said.toLowerCase();
+    const past = this.past.get(run.thread) ?? (SAVED[run.thread]?.[2] ?? []).slice(-1).flat().map((content, i) => ({ role: i ? 'assistant' : 'user', content }));
+    this.past.set(run.thread, past);
+    // The two take turns, also after a reply that never came.
+    const keep = (role, content) => { if (past.at(-1)?.role === role) past.at(-1).content += '\n' + content; else past.push({ role, content }); };
+    keep('user', said);
+    // What visitors write themselves goes to the model, if there is one.
+    const able = () => REPLIES && !this.resting && this.terminal.touched;
+    let own = able() && !this.lines.has(said);
     const stream = async (method, itemId, words) => {
       const list = words.match(/\S+\s*|\s+/g);
       while (list.length && !run.stopped) {
@@ -363,9 +393,43 @@ export class Codex {
         await pause(22);
       }
     };
+    const finished = (text) => {
+      keep('assistant', text);
+      say('item/completed', { item: { type: 'agentMessage', id: 'reply-' + n, text } });
+    };
     const reply = async (words) => {
       await stream('item/agentMessage/delta', 'reply-' + n, words);
-      say('item/completed', { item: { type: 'agentMessage', id: 'reply-' + n, text: words } });
+      finished(words);
+    };
+    const thought = (words) => say('item/completed', { item: { type: 'reasoning', id: 'why-' + n, summary: ['**Taking its pulse**\n\n' + words] } });
+    // Answers whether the model had anything to say.
+    const think = async () => {
+      let text = '';
+      run.stop = new AbortController();
+      const recent = past.slice(-5).map(({ role, content }) => ({ role, content: content.slice(0, 600) }));
+      if (recent[0].role === 'assistant') recent.shift();
+      try {
+        for await (const delta of words(recent, run.stop)) {
+          if (!text) thought('A small model on Cloudflare is answering, not Codex.');
+          text += delta;
+          say('item/agentMessage/delta', { itemId: 'reply-' + n, delta });
+        }
+      } catch (error) {
+        // Its free allowance is for a day, so there is no point in asking again soon.
+        if (/503/.test(error.message)) this.resting = true;
+      }
+      if (text) finished(text);
+      return !!text;
+    };
+    // What came in meanwhile gets a word too.
+    const later = async () => {
+      while (run.added.length && !run.stopped) {
+        keep('user', run.added.splice(0).flat().map((part) => part.text ?? '').join('\n'));
+        n = ++this.count;
+        if (able()) say('item/started', { item: { type: 'reasoning', id: 'why-' + n } });
+        if (!able() || !await think() && !run.stopped) await reply('I saw what you added while I was busy. The real Codex would work it in. I only know my lines.');
+      }
+      this.finish(run);
     };
     const run_command = async (command, output, commandActions) => {
       const item = { type: 'commandExecution', id: `cmd-${++this.count}`, command, commandActions, status: 'inProgress' };
@@ -375,16 +439,21 @@ export class Codex {
     };
 
     say('item/started', { item: { type: 'reasoning', id: 'why-' + n } });
-    await pause(900);
-    say('item/completed', { item: { type: 'reasoning', id: 'why-' + n, summary: ['**Taking its pulse**\n\nThere is no model here, so this thought was written in advance.'] } });
+    const planning = p.collaborationMode?.mode === 'plan';
+    // The script knows one bug and how to fix it. Questions about it are the model's.
+    const known = /\b(fix|change|edit|implement|add|retry|test|run|plan|feedback)\b/.test(text);
+    if (planning || known && /\b(retr|reconnect|feedback|comment)/.test(text) && !/\?\s*$|^(who|what|why|how|when|where|which|is|are|do|does|can|could|should|tell|explain)\b/.test(text)) own = false;
+    if (own && (await think() || run.stopped)) return later();
+    if (!own) await pause(900);
+    thought(own ? 'The model that answers here is resting, so this was written in advance.' : 'This thought was written in advance.');
 
-    if (p.collaborationMode?.mode === 'plan') {
+    if (planning) {
       await run_command('sed -n 1,9p src/transport/retry.ts', file('src/transport/retry.ts'), [{ type: 'read', name: 'retry.ts', path: '/work/relay/src/transport/retry.ts' }]);
       await stream('item/plan/delta', 'plan-' + n, PLAN);
       say('item/completed', { item: { type: 'plan', id: 'plan-' + n, text: PLAN } });
     } else if (/\b(draw|chart|diagram|flow)/.test(text)) {
       await reply(CHART());
-    } else if (/\b(fix|change|edit|implement|add|retry|test|run|plan|feedback)\b/.test(text)) {
+    } else if (known) {
       await run_command("rg -n 'connect|cursor' src", 'src/client.ts:20:let cursor = 0\nsrc/transport/retry.ts:1:export async function connect(url: string, cursor = 0) {', [{ type: 'search', query: 'connect|cursor', path: 'src' }]);
       if (run.stopped) return;
       const ask = 'ask-' + n, answer = new Promise((r) => this.waiting.set(ask, r));
@@ -410,11 +479,6 @@ export class Codex {
       say('turn/diff/updated', { diff: PATCH });
       await reply(DONE);
     } else await reply(HELLO);
-    // What came in meanwhile gets a word too.
-    if (run.added.length && !run.stopped) {
-      n = ++this.count;
-      await reply('I saw what you added while I was busy. The real Codex would work it in. I only know my lines.');
-    }
-    this.finish(run);
+    return later();
   }
 }

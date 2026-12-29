@@ -1,5 +1,5 @@
 import { load, palette, Terminal } from './terminal.js?v=dev';
-import { Codex, file } from './codex.js?v=dev';
+import { Codex, file, REPLIES } from './codex.js?v=dev';
 import { dye, Pool, Pour } from './blood.js?v=dev';
 
 const $ = (id) => document.getElementById(id);
@@ -7,7 +7,9 @@ const still = matchMedia('(prefers-reduced-motion: reduce)');
 const root = document.documentElement;
 const THEMES = ['Blood', 'Monokai', 'Midnight', 'Umber', 'Rose', 'Harbor', 'Linen', 'Paper'];
 const ESC = '\x1b[27u', X = '\x18', DOWN = '\x1b[B', SHIFT_TAB = '\x1b[9;2u';
-const typed = (text) => [...text];
+// The messages that the page types, which get their scripted replies.
+const lines = new Set();
+const typed = (text) => { lines.add(text.replace(/^\/\w+ /, '')); return [...text]; };
 const mix = (a, b, t) => a + (b - a) * Math.min(1, Math.max(0, t));
 
 const pin = $('pin'), panels = [...$('copy').children], dock = $('dock');
@@ -192,7 +194,7 @@ const scenes = [];
 // So any step can come first, and going back finds it as it was left.
 function prepare(i) {
   return scenes[i] ??= (async () => {
-    const s = terminal.open(new Codex());
+    const s = terminal.open(new Codex(lines));
     if (theme !== 'Blood') s.set('theme', theme);
     s.set('panes', 'Chat only');
     s.fast = true;
@@ -316,6 +318,10 @@ new IntersectionObserver((l) => {
 }
 
 new IntersectionObserver((l, o) => { if (l.at(-1).isIntersecting) { l[0].target.classList.add('beat'); o.disconnect(); } }, { threshold: 0.6 }).observe(document.querySelector('.trace'));
+
+// Says where messages go before anybody writes one.
+root.classList.toggle('model', !!REPLIES);
+if (REPLIES) for (const b of document.querySelectorAll('[data-model]')) b.textContent = b.dataset.model;
 
 layout();
 go(Math.max(0, named(location.hash)));
