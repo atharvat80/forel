@@ -421,6 +421,20 @@ priv fn typed_run(text: str) -> Vec<terminal.Event> {
     list
 }
 
+test "raw Ctrl-J matches Kitty Ctrl-J beside a split paste and Enter" {
+    let caps = terminal.caps_for_env("xterm-256color","truecolor",.None,.None,false)
+    let rt = tui.Runtime.new<u32>(80,24,ui.tokens.Theme.Dark,caps,tui.RunConfig {})
+    let events: Vec<terminal.Event> = []
+    read_input(mut rt,"x\u{1b}[200~one\n",1,mut events)
+    assert events.len() == 1
+    read_input(mut rt,"two\u{1b}[201~\n\r\u{1b}[106;5u\n",2,mut events)
+    assert events.len() == 5
+    assert events[0] is .Paste { span } && (rt.rx.to_str_range(span.off.to_u64(),span.off.to_u64()+span.len.to_u64()) ?? "") == "one\ntwo"
+    assert events[1] == events[3] && events[1] == events[4]
+    assert events[1] is .Key { code,mods,.. } && code == 'j' && mods == terminal.MOD_CTRL
+    assert events[2] is .Key { code,mods,.. } && code == terminal.KEY_ENTER && mods == 0
+}
+
 test "several lines that arrive as keys at once are one paste" {
     let b = idle_bench()
     let run = typed_run("Fix A\nthen B\n")

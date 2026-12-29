@@ -13,7 +13,7 @@ priv fn snapshot(mut w: desk.Workspace, args: Vec<str>) -> u8 needs { std.os.Lib
     desk.set_flat(mut w,mut sides,caps.color == .Mono)
     if args.len() > 3 && !args[3].is_empty() {
         let events: Vec<terminal.Event> = []
-        rt.step_bytes(args[3],0,mut events)
+        desk.read_input(mut rt,args[3],0,mut events)
         // Each key acts on the frame that the ones before it left.
         for ev in events {
             let scene = desk.screen(mut w,mut sides,cols,rows)

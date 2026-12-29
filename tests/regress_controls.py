@@ -21,6 +21,26 @@ def preferences(codex, *values):
     (codex.home / "prefs").write_text(json.dumps(dict(version=2, values=list(values))))
 
 
+def ctrl_j_after_paste(binary, home):
+    """Ctrl-J after a multiline paste adds a line and only Enter sends the draft."""
+    codex = Codex(home, threads=dict(main=dict(turns=TALK)))
+    with Terminal([binary, "resume", "main"], codex.env, columns=110, rows=36) as t:
+        t.see("Reply to Third")
+        t.idle()
+        pasted = "Uploaded\nDeployed\n  example.org\nCurrent version"
+        t.send(f"\x1b[200~{pasted}\x1b[201~")
+        t.see("Current version")
+        t.send("\x0a")  # A terminal without the Kitty keyboard protocol.
+        t.settle()
+        assert not codex.calls("turn/start")
+        t.send("next line")
+        t.see("next line")
+        t.send("\r")
+        t.until(lambda s: codex.calls("turn/start"))
+        assert [p["input"][0]["text"] for p in codex.calls("turn/start")] == [pasted + "\nnext line"]
+        leave(t)
+
+
 def new_line_key(binary, home):
     """One more key for a new line goes through the settings and leaves Enter to sending."""
     codex = Codex(home)
@@ -340,7 +360,7 @@ def slow_folders(binary, home):
         assert time.monotonic() - start < 1, "quitting waited for Git"
 
 
-TESTS = [new_line_key, leave_vim, own_editor, check_again, unseen_pet, slow_folders]
+TESTS = [ctrl_j_after_paste, new_line_key, leave_vim, own_editor, check_again, unseen_pet, slow_folders]
 
 
 def run(binary, test):
