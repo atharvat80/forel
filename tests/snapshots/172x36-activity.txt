@@ -3,7 +3,7 @@
   fix/reconnect
                                                                                                                                              Context                   10%
   Open                   1                                                                                                              ▌    █████████████████████████████
-  ◐ Fix reconnect handling     › The activity list sometimes duplicates a command when I wake my Mac. Can you reproduce that in   14:32 ▌    12.4k of 128k       Details ›
+▌ ◐ Fix reconnect handling     › The activity list sometimes duplicates a command when I wake my Mac. Can you reproduce that in   14:32 ▌    12.4k of 128k       Details ›
   + New thread                   the reconnect test, keep the public API unchanged and show me the smallest safe fix?                   ▌    Thread total            14.7k
                                                                                                                                         ▌
   ⌕ Search sessions                                                                                                                     ▌    Agents                      3

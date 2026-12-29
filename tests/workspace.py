@@ -366,7 +366,7 @@ def demo(binary, env):
         t.see("Replay")
         assert b"\x1b[?1003h" in t.raw and b"\x1b[?1006h" in t.raw
         screen = t.see("Changed 2 files")
-        thumb = next(i + 1 for i, row in enumerate(screen.splitlines()) if "▌" in row)
+        thumb = next(i + 1 for i, row in enumerate(screen.splitlines()) if row.rstrip().endswith("▌"))
         t.send(f"\x1b[<35;108;{thumb}M")
         t.see("█")
         t.send(f"\x1b[<0;107;{thumb}M\x1b[<32;91;1M\x1b[<0;91;1m")

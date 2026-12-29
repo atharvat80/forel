@@ -338,3 +338,47 @@ test "the open session's name goes on to a second row that acts as the first" {
     let at = pane_row(d.panes.left,"thread",w.a.thread_id)
     assert short[at].ends_with("…") && !d.panes.left.lines[at+1].continuation && rows > 0
 }
+
+// How the row of a session is painted: what lies behind it and what is at its edge.
+priv fn session_look(s: paint.Scene,p: Panel,row: u64) -> (paint.Ink,str) {
+    let y = s.header_height+1+row-p.top
+    let under: paint.Ink = .Panel
+    let edge = ""
+    for r in s.runs {
+        if r.y != y { continue }
+        if r.x == 0 && (r.text == "▌" || r.text == paint.FOCUS) { edge = r.text.clone() }
+        if r.x == 2 && !r.text.is_empty() { under = r.bg }
+    }
+    (under,edge)
+}
+
+test "the open session stands on a background of its own" {
+    let w = fixture()
+    let d = Sides {}
+    w.prefs.set(.Theme,"Midnight")
+    w.a.busy = true
+    let s = windows(mut w,mut d,108,26)
+    let row = pane_row(d.panes.left,"thread",w.a.thread_id)
+    assert d.panes.left.lines[row].current && d.panes.left.lines[row+1].continuation
+    let look = session_look(s,d.panes.left,row)
+    assert look.0 == .Active && look.1.is_empty()
+    // Its second row belongs to it.
+    let below = s.header_height+1+row+1-d.panes.left.top
+    let second = for r in s.runs { if r.y == below && r.x < 8 && r.text.contains("handling") { break r.bg == .Active } } else { false }
+    assert second
+    // The keyboard and the pointer say more than that.
+    d.panes.focus = "left"
+    d.panes.left.cursor = row
+    let chosen = windows(mut w,mut d,108,26)
+    assert session_look(chosen,d.panes.left,row).0 == .Select
+    // No tint shows here, so a bar does it.
+    d.panes.focus = ""
+    set_flat(mut w,mut d,true)
+    let flat = windows(mut w,mut d,108,26)
+    let plain = session_look(flat,d.panes.left,row)
+    assert plain.0 == .Panel && plain.1 == "▌"
+    set_flat(mut w,mut d,false)
+    w.prefs.set(.Theme,"Terminal")
+    let own = windows(mut w,mut d,108,26)
+    assert session_look(own,d.panes.left,row).1 == "▌"
+}

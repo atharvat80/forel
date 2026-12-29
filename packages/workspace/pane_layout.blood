@@ -231,9 +231,14 @@ priv fn paint_line(mut s: paint.Scene,panel: Panel,j: u64,x: u64,width: u64,focu
     // Below a heading, bars and swatches need their own colors.
     let icon = hover && panel.over_icon
     let tint = i == owner || !panel.lines[owner].heading
-    let bg = paint.surface(tint && hover && !icon,if tint && active { .Select } else { .Panel })
+    // The conversation that is open, on every row it has. Where tints don't
+    // show, a bar at the edge stands for it.
+    let open = panel.lines[owner].current
+    let bar = open && s.theme.framed()
+    let bg = paint.surface(tint && hover && !icon,if tint && active { .Select } else if open && !bar { .Active } else { .Panel })
     if bg != .Panel { s.fill(x,y,width-1,1,bg) }
     if active && i == owner { s.put(x,y,1,paint.FOCUS,.Bright,bg,true) }
+    else if bar { s.put(x,y,1,"▌",.Accent,bg) }
     // A heading keeps clear of its control by itself.
     let room = if r.icon.is_empty() || r.heading { width-4 } else { width-7 }
     if r.visual.parts.is_empty() { s.put(x+2,y,room,r.label,r.ink,bg,r.heading || r.current || r.title) }

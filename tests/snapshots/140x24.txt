@@ -2,8 +2,8 @@
   fix/reconnect            › The activity list sometimes duplicates a command when I wake my Mac. Can you rep…
                              41. I moved the cursor outside the retry loop and added a guard before publish.        Context            10% ▌
   Open               1                                                                                              ██▏███████████████████ ▌
-  ◐ Fix reconnect              ts                                                                                   12.4k/128k   Details › ▌
-    handling                   if (event.id <= cursor) continue                                                     Thread total     14.7k ▌
+▌ ◐ Fix reconnect              ts                                                                                   12.4k/128k   Details › ▌
+▌   handling                   if (event.id <= cursor) continue                                                     Thread total     14.7k ▌
   + New thread                 cursor = event.id                                                                                           ▌
                                publish(event)                                                                       Agents               3 ▌
   ⌕ Search sessions                                                                                                 ○ Main                 ▌

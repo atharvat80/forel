@@ -1,7 +1,7 @@
   relay                    Fix reconnect handling                                                                   Inspector
   fix/reconnect            › The activity list sometimes duplicates a command when I wake my Mac. Can you rep…
   Open               1     ▸ Steps  2 of 4 done  Preserve the event cursor                                          Context            10% ▌
-  ◐ Fix reconnect han…                                                                                              ██▏███████████████████ ▌
+▌ ◐ Fix reconnect han…                                                                                              ██▏███████████████████ ▌
   + New thread               ▸ Thought for 8s  Tracing the retry path                                               12.4k/128k   Details › ▌
   ⌕ Search sessions          ▸ Edited src/client.ts  +2  −1                                                         Thread total     14.7k ▌
                              ▸ Ran 1 command  1 failed                                                                                     ▌

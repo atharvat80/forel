@@ -3,8 +3,8 @@
   fix/reconnect               › The activity list sometimes duplicates a command when I wake my Mac. Can you reprodu…
 
   Open                  1       ▸ Ran 1 command  1 failed
-  ◐ Fix reconnect
-    handling                  ◐ Main  3 agents  1 working, 1 failed, 1 done
+▌ ◐ Fix reconnect
+▌   handling                  ◐ Main  3 agents  1 working, 1 failed, 1 done
   + New thread                  ├ ● Atlas  Explorer  Inspecting the event cursor                   42s   18.2k   Open
                                 ├ ✓ Nova   Tester    All three regression tests passed.         1m 04s   22.4k   Open
   ⌕ Search sessions             └ ✗ Vega   Worker    The websocket suite needs a free port.        38s     31k   Open

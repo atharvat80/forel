@@ -3,8 +3,8 @@
   fix/reconnect            › The activity list sometimes duplicates a command when I wake my Mac. Can yo…
 
   Open               1         ts
-  ◐ Fix reconnect              if (event.id <= cursor) continue
-    handling                   cursor = event.id
+▌ ◐ Fix reconnect              if (event.id <= cursor) continue
+▌   handling                   cursor = event.id
   + New thread                 publish(event)
 
   ⌕ Search sessions          Scenario          Before         After

@@ -9,13 +9,16 @@ test "text, status and muted colors stay readable in every theme" {
     let inks: Vec<Ink> = [.Text,.Bright,.Muted,.Accent,.Green,.Error,.Gold,.Blue,.Mauve,.Plan,.Number,.Cached,.Heading,.Soft,.Reads,.Edits,.Runs]
     for t in themes {
         for ink in inks {
-            for under in [Ink.Base,Ink.Panel,Ink.Hover,Ink.Select,Ink.Chip] {
+            for under in [Ink.Base,Ink.Panel,Ink.Hover,Ink.Select,Ink.Chip,Ink.Active] {
                 let ratio = ui.tokens.contrast_ratio(on_surface(t,ink,under),t.rgb(under))
                 assert ratio >= 4.5
             }
         }
         // Inline code, which stays blue in a link.
         for ink in [Ink.Text,Ink.Bright,Ink.Blue] { assert ui.tokens.meets_aa(t.rgb(ink),t.rgb(.Chip)) }
+        // What is open stands out from its pane, and less than the selection does.
+        let step = ui.tokens.contrast_ratio(t.rgb(.Active),t.rgb(.Panel))
+        assert step >= 1.08 && step < ui.tokens.contrast_ratio(t.rgb(.Select),t.rgb(.Panel))
         // Line numbers are muted, on tinted diff rows too.
         for under in [Ink.Added,Ink.Removed] { assert ui.tokens.meets_aa(t.rgb(.Muted),t.rgb(under)) }
         for under in [Ink.Select,Ink.Added,Ink.Removed] {

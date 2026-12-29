@@ -1,6 +1,7 @@
 namespace paint
 
-// Hover is a lighter tint than Select. Accent marks keyboard focus.
+// Hover is a lighter tint than Select. Accent marks keyboard focus. Active is
+// gray and lies behind the row of what is open, wherever the focus is.
 // Green is success or added, Error is failure or removed, Gold needs the user.
 // Blue, Mauve and Number belong to syntax and artwork. Plan marks Plan mode and
 // its proposals with whichever of the first two is farther from the accent.
@@ -9,7 +10,7 @@ namespace paint
 // the part of the context that Codex reused. Reads, Edits and Runs tint the verb
 // of a tool by what it does, never by its result.
 @derive(Copy, std.Eq)
-pub enum Ink { Text, Muted, Edge, Bright, Accent, Error, Green, Gold, Blue, Mauve, Base, Panel, Select, Added, Removed, Plan, AddedWord, RemovedWord, Heading, Soft, Chip, Number, Cached, Reads, Edits, Runs, Low, Mid, High, Rest, Hover, Aside }
+pub enum Ink { Text, Muted, Edge, Bright, Accent, Error, Green, Gold, Blue, Mauve, Base, Panel, Select, Added, Removed, Plan, AddedWord, RemovedWord, Heading, Soft, Chip, Number, Cached, Reads, Edits, Runs, Low, Mid, High, Rest, Hover, Active, Aside }
 
 pub struct Theme {
     name: str = "Monokai"
@@ -93,6 +94,7 @@ pub fn Theme.rgb(t: Theme,ink: Ink) -> u32 {
         .Base => s.base
         .Chip => blend(s.text,s.base,s.pick(9,14))
         .Panel => blend(s.text,s.base,s.pick(5,7))
+        .Active => blend(s.text,s.base,s.pick(11,15))
         .Hover => blend(s.accent,s.base,s.pick(10,16))
         .Select => blend(s.accent,s.base,s.pick(18,30))
         .Added => blend(green,s.base,s.pick(14,15))
@@ -111,6 +113,7 @@ priv fn on_surface(t: Theme,fg: Ink,bg: Ink) -> u32 {
     let strength = match bg {
         .Select => 40u32
         .Chip => 22u32
+        .Active => 28u32
         .Hover => 10u32
         _ => 0u32
     }
@@ -129,5 +132,5 @@ pub fn Theme.plain(t: Theme) -> bool { t.name == "Terminal" || t.name == "Auto" 
 priv fn color(t: Theme,ink: Ink) -> terminal.Color {
     if t.plain() || t.name == "Auto" && ink == .Base { return .Default }
     // With 16 colors a tint this faint would turn into a solid block.
-    terminal.hex_color(t.rgb(if t.flat && ink == .Chip { .Base } else { ink }))
+    terminal.hex_color(t.rgb(if t.flat && (ink == .Chip || ink == .Active) { .Base } else { ink }))
 }

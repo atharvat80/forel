@@ -3,8 +3,8 @@
   fix/reconnect               › The activity list sometimes duplicates a command when I wake my Mac. Can you reproduce that…
                                                                                                                                    Context                 10%
   Open                  1     ▌ □ Compare output byte for byte                                                                     ███████████████████████████
-  ◐ Fix reconnect             ▌ □ Run the integration suite                                                                        12.4k of 128k     Details ›
-    handling                  ▌                                                                                                    Thread total          14.7k
+▌ ◐ Fix reconnect             ▌ □ Run the integration suite                                                                        12.4k of 128k     Details ›
+▌   handling                  ▌                                                                                                    Thread total          14.7k
   + New thread                ▌ Implement plan   Edit   Comment   Versions
                               ▌                                                                                                    Agents                    3
   ⌕ Search sessions                                                                                                                ○ Main
