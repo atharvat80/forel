@@ -1,0 +1,34 @@
+# Publishes site/. Nothing is built here: forel.wasm is made by `make site`.
+name: Website
+on:
+  push:
+    branches: [main]
+    paths: ["site/**", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      # Browsers keep files for a while, and must not mix old ones with new ones.
+      # forel.wasm is by far the largest, so its link only changes when it does.
+      - run: |
+          wasm=$(sha256sum site/forel.wasm | cut -c1-12)
+          sed -i "s/forel.wasm?v=dev/forel.wasm?v=$wasm/" site/index.html
+          sed -i "s/?v=dev/?v=${GITHUB_SHA::12}/g" site/index.html site/page.js
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v5

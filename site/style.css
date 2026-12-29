@@ -1,0 +1,332 @@
+@font-face { font-family: "Jacquard 24"; src: url(fonts/jacquard-24.woff2) format("woff2"); font-display: swap }
+@font-face { font-family: "Hanken Grotesk"; src: url(fonts/hanken-grotesk.woff2) format("woff2"); font-weight: 100 900; font-display: swap }
+@font-face { font-family: "JetBrains Mono"; src: url(fonts/jetbrains-mono.woff2) format("woff2"); font-weight: 100 800; font-display: swap }
+
+/* Forel's Blood theme. page.js replaces these with whichever one is chosen. */
+:root {
+  color-scheme: dark;
+  --base: #1a0d10; --text: #eee0de; --accent: #ff4456; --panel: #291c1e; --edge: #4d4041;
+  --muted: #aea1a0; --bright: #fbf7f7; --heading: #ff8c97; --select: #5f1e25;
+  --title: "Jacquard 24", "UnifrakturCook", Georgia, serif;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --gutter: max(4vw, 16px); --wide: 1180px; --bar: 52px;
+  --side: max(var(--gutter), calc((100vw - var(--wide)) / 2));
+}
+* { box-sizing: border-box; min-width: 0 }
+html { scroll-behavior: smooth; scroll-padding-top: var(--bar); -webkit-text-size-adjust: 100% }
+body { margin: 0; background: var(--base); color: var(--text); font: 18px/1.5 "Hanken Grotesk", system-ui, sans-serif; overflow-x: clip }
+body, .field, .term, .tile { transition: background-color .35s, color .35s }
+h1, h2, h3 { font-family: var(--title); font-weight: 400; line-height: .92; margin: 0; text-wrap: balance }
+h2 { font-size: clamp(48px, 7vw, 104px); color: var(--bright) }
+h3 { font-size: clamp(34px, 3.2vw, 46px); color: var(--bright) }
+p { margin: 0 0 1em; text-wrap: pretty }
+a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: 3px }
+a:hover { text-decoration-thickness: 2px }
+code, kbd, pre { font-family: var(--mono); font-size: .86em }
+kbd { padding: .1em .45em; border-radius: 4px; background: var(--select); color: var(--bright) }
+.small { font-size: 15px; color: var(--muted); max-width: 82ch }
+:focus-visible { outline: 3px solid var(--bright); outline-offset: 3px }
+.skip { position: absolute; left: -999px }
+.skip:focus { position: fixed; left: 16px; top: 64px; z-index: 9; padding: 8px 14px; background: var(--base); color: var(--text) }
+button { font: 600 16px/1.2 "Hanken Grotesk", system-ui, sans-serif; cursor: pointer }
+.button { display: inline-block; padding: 14px 22px; border-radius: 6px; background: var(--base); color: var(--text); font-weight: 600; font-size: 16px; line-height: 1.2; text-decoration: none }
+main > section, footer { padding-inline: var(--side) }
+.field { background: var(--accent); color: var(--base) }
+.field h2, .field .small { color: inherit }
+.field :focus-visible { outline-color: var(--base) }
+
+/* The bar on top. It is part of the red until the red has run off. */
+.nav { position: sticky; top: 0; z-index: 5; height: var(--bar); margin-bottom: calc(-1 * var(--bar)); padding-inline: var(--side); display: flex; align-items: center; justify-content: space-between; gap: 16px; background: color-mix(in srgb, var(--base) 97%, transparent); transition: background-color .25s, color .25s }
+.nav .mark { font: 32px/1 var(--title); text-decoration: none }
+.links { display: flex; align-items: center; gap: clamp(14px, 2.4vw, 30px); font-size: 16px; font-weight: 600 }
+.links a { text-decoration: none }
+.links a:not(.button) { padding-block: 12px }
+.links a:not(.button):hover { text-decoration: underline }
+.links .button { padding: 9px 16px; background: var(--accent); color: var(--base) }
+.js .nav.wet { background: none; color: var(--base) }
+.js .nav.wet.over { background: var(--accent) }
+.js .nav.wet .button { background: var(--base); color: var(--text) }
+
+/* The tour: one screen, one terminal, ten steps. */
+.pin { padding: calc(var(--bar) + 24px) var(--side) 24px }
+.panel { display: grid; grid-template-columns: minmax(0, .68fr) minmax(0, 1fr); gap: 12px 40px; align-items: center; padding-block: 8px 12px }
+.panel p { margin: 0; font-size: 17px; line-height: 1.4 }
+.hero p { font-size: clamp(17px, 1.4vw, 19px) }
+.hero > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px 48px; align-items: center }
+.panel.hero { grid-template-columns: minmax(0, 1fr); gap: 16px }
+.js .hero { padding-block: 14px 14px }
+/* As large as the longest of these can be on one line. */
+.panel h2 { font-size: min(calc((min(92vw, var(--wide)) - 40px) * .0465), 9svh); white-space: nowrap }
+h1 { font-size: min(calc(min(92vw, var(--wide)) * .108), 15svh) }
+.hero { font-weight: 500 }
+.js .hero { color: var(--base) }
+.js .panel.hero { transform: none; transition: none }
+.go { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; font-size: 16px !important }
+.go .button:hover { color: var(--accent) }
+.go .line { background: none; color: inherit; box-shadow: inset 0 0 0 2px }
+.go .line:hover { background: var(--base); box-shadow: none }
+
+.term { background: var(--base); color: var(--text); border-radius: 12px; overflow: hidden; border: 1px solid var(--edge) }
+.term { transition: background-color .35s, color .35s, border-color .2s, box-shadow .2s, top .9s cubic-bezier(.3, 0, .15, 1) }
+.term.live:hover { border-color: var(--muted) }
+.term.on, .term.on:hover { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 40%, transparent) }
+.bar { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 6px 20px; height: 34px; padding: 0 4px 0 16px; font-size: 13.5px; line-height: 19px; color: var(--muted); border-bottom: 1px solid var(--edge); white-space: nowrap; overflow: hidden }
+.bar b { font-weight: 600; color: var(--bright) }
+.bar b + span { margin-left: 14px }
+.bar i { font-style: normal }
+.held, .on .idle, .touch { display: none }
+.on .held { display: inline }
+.on .held b { color: var(--accent) }
+.turn { flex: none; padding: 3px 6px 3px 12px; border: 0; border-radius: 6px; background: var(--accent); color: var(--base); font-size: 14px; animation: beat 1.1s ease-out 3 }
+.turn:not([hidden]) { display: flex; align-items: center; gap: 8px; padding-right: 12px }
+.turn kbd { background: var(--base); color: var(--text); font-size: 12.5px; line-height: 18px }
+.turn:hover { background: var(--bright) }
+@keyframes beat { 0% { transform: scale(.94) } 18% { transform: scale(1.04) } 36%, 100% { transform: none } }
+.tag { position: absolute; left: 0; top: 0; z-index: 1; padding: 4px 10px; border-radius: 5px; background: var(--bright); color: var(--base); font-size: 13px; font-weight: 600; line-height: 18px; pointer-events: none; opacity: 0; transition: opacity .15s }
+.live:not(.on):has(.screen:hover) .tag { opacity: 1 }
+.screen { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden }
+.screen canvas { flex: none; display: block; margin-inline: auto; cursor: text; touch-action: pan-y }
+.screen .ghost { position: absolute; inset: auto 0 0; margin-inline: auto; pointer-events: none }
+.screen textarea { position: absolute; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; resize: none }
+.aloud { position: absolute; width: 1px; height: 1px; margin: 0; padding: 0; overflow: hidden; clip-path: inset(50%) }
+.wait { position: absolute; inset: 0; display: grid; place-content: center; margin: 0; padding: 16px; text-align: center; font: 34px/1.1 var(--title); color: var(--accent) }
+
+.drops { display: flex; gap: 14px; margin-bottom: 8px }
+.drops button { width: 36px; height: 36px; padding: 0; border: 3px solid var(--edge); border-radius: 0 50% 50% 50%; transform: rotate(45deg); background: linear-gradient(135deg, var(--ink) 50%, var(--paper) 50%); transition: border-color .2s, transform .2s }
+.drops button:hover { transform: rotate(45deg) scale(1.1) }
+.drops [aria-pressed=true] { border-color: var(--bright) }
+.panel p b { color: var(--bright) }
+.try { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 5px }
+.panel .try button { min-height: 32px; padding: 3px 9px; font-size: 14px }
+.try button, .moods button { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 6px 14px; border: 1px solid var(--edge); border-radius: 6px; background: var(--panel); color: var(--text) }
+.try button:hover, .moods button:hover { border-color: var(--accent); color: var(--bright) }
+.panel .note { font-size: 14px; color: var(--muted) }
+
+.dock { display: none }
+/* A link to a step must not scroll what is in here. */
+.js .pin { position: relative; height: max(100svh, var(--tall, 0px)); padding-block: 0; overflow: hidden; overflow: clip }
+.js .copy { position: absolute; inset: var(--bar) var(--side) auto; display: grid; align-items: start }
+.js .panel { grid-area: 1 / 1; opacity: 0; transform: translateX(40px); pointer-events: none; transition: opacity .22s, transform .4s cubic-bezier(.2, .7, .2, 1) }
+.js .panel.past { transform: translateX(-40px) }
+.js .panel.now { opacity: 1; transform: none; pointer-events: auto; transition-delay: .12s }
+/* The words wait until the red has gone past them. */
+.js .fresh .panel.now { transition-delay: .55s }
+html:not(.js) .hero .button { background: var(--accent); color: var(--base) }
+html:not(.js) .panel:nth-last-child(-n+2) { display: none }
+html:not(.js) :is(.pour, .drops, .try, .note, .moods, .names, .perch, .term, .line) { display: none }
+.pour { position: absolute; inset: 0; width: 100%; height: 100% }
+.pour, .pool { image-rendering: pixelated }
+.js .pin .term { position: absolute; inset: var(--top, 230px) var(--side) var(--foot, 60px); display: flex; flex-direction: column }
+.js .pin.open .term { top: var(--first, 380px) }
+.js .dock { position: absolute; inset: auto var(--side) 9px; display: flex; align-items: center; justify-content: space-between; gap: 16px; font-size: 14.5px; font-weight: 600 }
+.steps, .steps div { display: flex; align-items: center }
+.steps { margin-left: -6px; border-radius: 8px; background: var(--base) }
+.steps div + div { margin-left: 9px; padding-left: 9px; border-left: 1px solid var(--edge) }
+.steps a { padding: 5px 10px; border-radius: 6px; color: var(--muted); text-decoration: none; white-space: nowrap }
+.steps a:hover { color: var(--bright) }
+.steps [aria-current] { background: var(--select); color: var(--bright) }
+.count { display: none; margin-left: 10px; white-space: nowrap; color: var(--muted); font-weight: 500 }
+/* Three keys from a Mac's keyboard: flat, close together, with small triangles.
+   They are black, or white in a light theme. */
+.keys { --cap: #1c1c1e; --cap-top: #29292b; --rim: #000; --glint: #ffffff2b; --ring: #ffffff1c; --legend: #f5f5f7; display: flex; gap: 5px }
+:root[style*="color-scheme: light"] .keys { --cap: #f8f8fa; --cap-top: #fff; --rim: #c4c4ca; --glint: #fff; --ring: #0000000d; --legend: #1d1d1f }
+.keys button { display: grid; place-items: center; width: 42px; height: 36px; padding: 0; border: 1px solid var(--rim); border-radius: 7px; background: linear-gradient(var(--cap-top), var(--cap) 45%); color: var(--legend); box-shadow: inset 0 1px 0 var(--glint), 0 0 0 1px var(--ring), 0 1.5px 2px #0007; transition: transform .06s, box-shadow .06s }
+.keys svg { width: 11px; fill: currentColor; stroke: currentColor; stroke-width: .9; stroke-linejoin: round }
+.keys button:not(:disabled):hover { --cap-top: color-mix(in srgb, var(--legend) 16%, var(--cap)) }
+.keys button:is(:active, .down) { transform: scale(.955); box-shadow: inset 0 1px 2px #0005, 0 0 0 1px var(--ring) }
+.keys button:disabled { cursor: default }
+.keys button:disabled svg { opacity: .3 }
+/* The next step is lit from behind. */
+#next:not(:disabled) svg { color: var(--accent); filter: drop-shadow(0 0 5px var(--accent)) }
+
+/* Everything else, in tiles. */
+.more { padding-block: clamp(88px, 12vw, 176px) }
+.tiles { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 16px; margin-top: clamp(36px, 5vw, 64px) }
+.tile { grid-column: span 2; padding: 32px; border-radius: 16px; background: var(--panel); overflow: hidden; display: flex; flex-direction: column }
+.tile h3 { margin-bottom: 12px }
+.tile p { margin: 0 }
+.tile .path, .queue ol { margin-bottom: auto }
+.pets { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1fr); gap: 32px 56px; align-items: center }
+.pets h3 { font-size: clamp(40px, 4.6vw, 64px); margin-bottom: 18px }
+.pets .say p { max-width: 38ch }
+.names, .moods { display: flex; flex-wrap: wrap; gap: 6px }
+.names { margin: 22px -10px 0; gap: 2px }
+.moods { margin-bottom: 24px }
+.names button { padding: 7px 10px; border: 0; border-radius: 6px; background: none; color: var(--muted) }
+.names button:hover { color: var(--bright) }
+.names [aria-pressed=true] { background: var(--select); color: var(--bright) }
+.moods button { padding: 6px 11px; background: none; font-size: 15px }
+.moods [aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--base) }
+/* The pet stands where it does in Forel, and about as large. */
+.pets .scene { padding: 24px; border-radius: 12px; background: var(--base) }
+.perch { display: grid; grid-template-columns: 62px minmax(0, 1fr); column-gap: 8px; align-items: end; font-family: var(--mono); font-size: 14px }
+.perch div { display: contents }
+/* Each frame has some air around the pet, which is cut off here. */
+.pet { grid-area: 3 / 1; width: 72px; height: 78px; margin: -30px -5px -5px; background-size: 800% 900% }
+.said { grid-area: 1 / 1 / 2 / 3 }
+.doing { grid-area: 2 / 2 }
+.ask { grid-area: 3 / 2 }
+.said, .ask { padding: 16px 14px; background: var(--panel); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.said { color: var(--bright) }
+.ask { color: var(--muted) }
+.said b, .ask b { color: var(--accent) }
+.doing { padding: 36px 14px 12px; color: var(--accent) }
+.doing.needs { color: #e8c15a }
+.proof { grid-column: span 3; background: var(--bright); color: var(--base); min-height: 440px }
+.proof h3 { color: inherit }
+.draft { margin-bottom: auto !important; font: 500 clamp(28px, 3.1vw, 42px)/1.35 var(--mono); letter-spacing: -.03em }
+.draft code { font-size: 1em }
+.draft s { text-decoration: underline wavy #d3202f 3px; text-underline-offset: 7px; text-decoration-skip-ink: none }
+.pixels { grid-column: span 3; background: var(--accent); color: var(--base); position: relative; justify-content: end }
+.pixels h3 { color: inherit }
+.pixels canvas { position: absolute; right: 50%; transform: translateX(50%); top: 12px; height: calc(100% - 170px) }
+.queue, .mouse, .back { min-height: 380px }
+.queue ol { list-style: none; padding: 0; margin-top: 0; display: grid; gap: 8px; font-size: 16px }
+.queue li { display: flex; justify-content: space-between; gap: 12px; padding: 11px 14px; border-radius: 6px; background: var(--base) }
+.queue li span { color: var(--accent); font-weight: 600; white-space: nowrap }
+.queue .cut { background: none; box-shadow: inset 0 0 0 1px var(--edge); color: var(--muted) }
+.path { font: 500 clamp(22px, 2.1vw, 29px)/1.3 var(--mono); letter-spacing: -.03em; color: var(--bright) }
+.path b { font-weight: 500; color: var(--accent) }
+.mouse .path { text-decoration: underline 2px; text-underline-offset: 8px; text-decoration-color: var(--accent) }
+
+.vitals { text-align: center; padding-bottom: clamp(88px, 12vw, 176px) }
+.vitals > p:first-of-type { margin: 20px 0 0; font-size: clamp(19px, 1.8vw, 24px) }
+.trace { display: block; width: 100vw; height: clamp(120px, 16vw, 220px); margin: 24px calc(-1 * var(--side)) 48px }
+.trace path { fill: none; stroke: var(--accent); stroke-width: 3; vector-effect: non-scaling-stroke; stroke-linejoin: round }
+.js .trace path { stroke-dasharray: 1; stroke-dashoffset: 1 }
+.js .trace.beat path { stroke-dashoffset: 0; transition: stroke-dashoffset 2.6s linear }
+.vitals dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px 48px; margin: 0 0 56px }
+.vitals dl div { display: flex; flex-direction: column }
+.vitals dd { margin: 0 0 10px; font-size: clamp(44px, 5.4vw, 76px); font-weight: 700; line-height: 1; letter-spacing: -.035em; white-space: nowrap; color: var(--bright) }
+.vitals dt { max-width: 30ch; margin-inline: auto; text-wrap: balance }
+.vitals .small { margin: 0 auto }
+
+.blood { display: grid; grid-template-columns: minmax(0, .85fr) minmax(0, 1fr); gap: 40px 64px; align-items: center; padding-bottom: clamp(88px, 12vw, 176px) }
+.words h2 { margin-bottom: 28px }
+.code > p { margin: 0 0 8px; font-size: 15px; color: var(--muted) }
+pre { margin: 0 0 24px; padding: 20px; overflow-x: auto; border-radius: 8px; background: var(--panel); font-size: 13.5px; line-height: 1.6 }
+pre code { font-size: inherit }
+pre i { font-style: normal; color: var(--heading) }
+pre b { color: var(--base); background: var(--accent); font-weight: 600; padding: 2px 4px; border-radius: 3px }
+
+.compare > p:first-of-type { margin: 24px 0 48px; max-width: 62ch; font-size: clamp(18px, 1.5vw, 21px) }
+table { width: 100%; border-collapse: collapse; margin-bottom: 28px }
+th, td { padding: 18px 24px 18px 0; text-align: left; vertical-align: baseline; border-bottom: 1px solid var(--edge); font-weight: 400; color: var(--muted) }
+thead th { font: 34px/1 var(--title); color: var(--bright); width: 39% }
+tbody th { font-weight: 600; color: var(--text) }
+tr:not(.stock) td:nth-child(2), .stock td:nth-child(3) { color: var(--bright); font-weight: 600 }
+
+.pool { display: block; width: 100%; height: 220px; margin-top: 40px; margin-bottom: -1px }
+.install { padding-block: 24px clamp(64px, 8vw, 120px) }
+.cmd { display: flex; align-items: stretch; margin: 36px 0; border-radius: 8px; overflow: hidden; background: var(--base); color: var(--text) }
+.cmd code { flex: 1; padding: 22px; font-size: 15px; overflow-wrap: anywhere }
+.cmd button { flex: none; min-width: 100px; border: 0; background: var(--panel); color: var(--accent) }
+.cmd button:hover { background: var(--select); color: var(--bright) }
+.install ol { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px 48px; margin: 0 0 28px; padding: 0; list-style: none }
+.install .small { margin: 0; font-weight: 500 }
+
+footer { padding-block: 56px 64px }
+.entry { font-size: 21px; max-width: 58ch }
+.entry b { font: 34px/1 var(--title); color: var(--accent) }
+footer .small { margin: 0 }
+
+@media (max-width: 960px) {
+  .panel { grid-template-columns: minmax(0, 1fr); gap: 12px }
+  .js .panel:not(.hero) { padding-block: 8px 12px; gap: 8px }
+  .hero > div { grid-template-columns: minmax(0, 1fr) }
+  .panel h2 { font-size: min(calc(92vw * .114), 52px, 7svh) }
+  .blood { grid-template-columns: minmax(0, 1fr) }
+  .tile, .proof, .pixels { grid-column: span 3 }
+  .tile.back { grid-column: 1 / -1; min-height: 260px }
+  .pets { grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) }
+}
+@media (max-width: 1000px) {
+  /* Only the step that is on, and how many there are. */
+  .steps { margin: 0 }
+  .steps a:not([aria-current]) { display: none }
+  .steps div + div { margin: 0; padding: 0; border: 0 }
+  .count { display: inline }
+}
+@media (max-width: 640px) {
+  .js .pin .term { inset-inline: 8px }
+  .bar { padding-left: 12px }
+  .bar b + span { display: none }
+  .bar:has(.turn:not([hidden])) > span { display: none }
+  .turn { max-width: 100% }
+  .links a:nth-child(-n+3) { display: none }
+  h1 { font-size: min(17.5vw, 11svh) }
+  .js .hero { padding-block: 22px 14px }
+  .panel p { font-size: 15px; line-height: 1.4 }
+  .hero p { font-size: 16px }
+  .panel .note { font-size: 14px }
+  .drops { gap: 9px; justify-content: space-between; max-width: 350px }
+  .drops button { width: 32px; height: 32px }
+  .try { gap: 6px }
+  .panel .try button { font-size: 14px; padding: 3px 10px }
+  .js .try { flex-wrap: nowrap; overflow-x: auto; margin-right: calc(-1 * var(--gutter)); scrollbar-width: none }
+  .js .try button { flex: none }
+  .js .dock { inset-inline: 12px }
+  .keys button { width: 50px; height: 42px }
+  .tile, .proof, .pixels, .tile.back { grid-column: 1 / -1; padding: 24px; min-height: 0 }
+  .tile .path, .queue ol, .draft { margin-bottom: 32px !important }
+  .pixels { padding-top: 330px }
+  .pixels canvas { height: 320px }
+  .pets .scene { padding: 14px }
+  .perch { font-size: 12.5px }
+  .said, .ask { padding: 12px 10px }
+  .doing { padding: 30px 10px 10px }
+  .moods { margin-bottom: 20px }
+  .moods button { min-height: 36px; padding: 4px 10px; font-size: 14px }
+  .vitals dl, .install ol { grid-template-columns: minmax(0, 1fr) }
+  tr { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 20px; padding-block: 14px; border-bottom: 1px solid var(--edge) }
+  th, td { padding: 0; border: 0; font-size: 16px }
+  tbody th { grid-column: 1 / -1 }
+  thead td { display: none }
+  thead th { width: auto; font-size: 28px }
+  .cmd { flex-direction: column }
+  .cmd button { min-height: 48px }
+  .pool { height: 130px }
+}
+@media (max-width: 640px) and (max-height: 720px) {
+  .js .hero { padding-block: 12px 6px; gap: 12px }
+  .hero h1 { font-size: min(17.5vw, 9.4svh) }
+  .js .go span { display: none }
+}
+@media (hover: none) { .tag, .click { display: none } .touch { display: inline } }
+@media (max-height: 520px) {
+  :root { --bar: 42px }
+  .bar { height: 26px; font-size: 12.5px }
+  .turn { padding-block: 0 }
+  .links .button { padding-block: 7px }
+  .panel .note { display: none }
+  .js .panel:not(.hero) p { font-size: 13.5px; line-height: 1.35 }
+  .keys button { height: 30px }
+  .js .hero { grid-template-columns: minmax(0, 1fr) auto; padding-block: 4px 0; gap: 0 24px }
+  h1 { font-size: 34px }
+  .js .hero p:first-child, .go span { display: none }
+  .go { margin: 0 !important; justify-content: flex-end }
+  .hero .button { padding: 9px 14px }
+  .js .panel:not(.hero) { grid-template-columns: auto minmax(0, 1fr); gap: 8px 24px; padding-block: 4px 10px }
+  .panel h2 { font-size: 30px }
+  .drops { margin: 0; gap: 8px }
+  .drops button { width: 28px; height: 28px }
+  .try { margin: 0; flex-wrap: nowrap; overflow-x: auto }
+  .try button { flex: none; min-height: 32px; padding: 4px 10px; font-size: 14px }
+}
+/* Beside its title the text needs some width. */
+@media (max-height: 520px) and (max-width: 799px) { .js .panel:not(.hero) p, .bar b + span { display: none } }
+/* Small things to tap reach a little further than they look. */
+@media (pointer: coarse) {
+  :is(.links .button, .turn, .keys button, .drops button, .try button, .moods button) { position: relative }
+  :is(.links .button, .turn, .keys button, .drops button, .try button, .moods button)::after { content: ""; position: absolute; inset: min(0px, (100% - 44px) / 2) }
+  .drops button::after { transform: rotate(-45deg) }
+  .turn::after { translate: 0 5px }
+  .moods { row-gap: 8px }
+  .try { padding-block: 6px; margin-block: -6px }
+  .names button { min-height: 44px }
+  .bar:has(.turn:not([hidden])) { position: relative; z-index: 1; overflow: visible }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto }
+  *, ::before { transition: none !important; animation: none !important }
+}
