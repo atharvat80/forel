@@ -490,8 +490,6 @@ export class Codex {
     say('item/completed', { item: { type: 'userMessage', id: 'user-' + n, clientId: p.clientUserMessageId, content: p.input } });
     const said = (p.input ?? []).map((part) => part.text ?? '').join(' '), text = said.toLowerCase();
     const planning = p.collaborationMode?.mode === 'plan', plan = said.match(/^Implement the following plan:\n+([^]+)/)?.[1];
-    // Comments were about the page that an older plan made.
-    if (plan && plan !== this.story.plan) this.learn({ plan, note: undefined, page: undefined });
     const notes = this.page ? notesIn(said) : [];
     const stream = (method, itemId, words) => this.stream(run, method, itemId, words);
     const reply = async (words) => {
@@ -555,22 +553,30 @@ export class Codex {
       say('item/completed', { item: { type: 'plan', id: 'plan-' + n, text: words } });
     } else if (plan) {
       const changed = plan.trim() !== planFor(name).trim();
-      this.page = pageFrom(plan, name);
+      const page = pageFrom(plan, name), { title, more } = page;
       await run_command('cat welcome.md', STUB.join('\n'), [{ type: 'read', name: 'welcome.md', path: '/work/demo/welcome.md' }]);
-      await edit('welcome.md', pagePatch(this.page.text));
+      if (run.stopped) return;
+      await edit('welcome.md', pagePatch(page.text));
+      // A turn that was stopped changes nothing, so what it did counts only now.
+      if (run.stopped) return;
+      this.page = page;
       this.built = true;
-      const { title, more } = this.page;
+      // Comments were about the page that an older plan made.
+      if (plan !== this.story.plan) this.learn({ plan, note: undefined, page: undefined });
       await reply(`Done${changed ? ', your way' : ''}. The page opens with “${title}”${more.length ? ` and has what you added: “${more[0]}”` : ''}.${this.free ? '' : `
 
 Press **Next** to see what changed.`}`);
     } else if (notes.length) {
       const before = this.page.text, now = revise(before, notes, name);
       // A later step tells it again, with the first comment for all of them.
-      if (this.story.page && !this.terminal.touched) now.text = this.story.page;
-      else this.learn({ note: notes[0].body, page: now.text });
-      this.page = { ...this.page, text: now.text };
+      const told = this.story.page && !this.terminal.touched;
+      if (told) now.text = this.story.page;
       await run_command('cat welcome.md', before, [{ type: 'read', name: 'welcome.md', path: '/work/demo/welcome.md' }]);
+      if (run.stopped) return;
       await edit('welcome.md', patchOf('welcome.md', before, now.text));
+      if (run.stopped) return;
+      this.page = { ...this.page, text: now.text };
+      if (!told) this.learn({ note: notes[0].body, page: now.text });
       this.reviewed = (this.reviewed ?? 0) + 1;
       await reply(`Done. ${now.did}${this.free ? '' : `
 

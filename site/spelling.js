@@ -1,6 +1,7 @@
 // Checks writing in Forel's place. Forel uses the Mac's own checker, which a
 // page can't reach: this knows a list of words and a few rules. Which text to
-// check, the marks and the list of fixes are Forel's.
+// check, the marks and the list of fixes are Forel's. It runs in a worker, since
+// a search takes longer than a frame.
 
 const enc = new TextEncoder();
 const SHORT = `don't doesn't didn't isn't aren't wasn't weren't hasn't haven't hadn't won't wouldn't can't couldn't
@@ -10,6 +11,8 @@ const NAMES = `monday tuesday wednesday thursday friday saturday sunday january 
   august september october november december english american british european codex openai github forel ghostty`.split(/\s+/);
 
 let ranks;
+// The search for a word goes through the whole list, so it happens once.
+const guessed = new Map();
 async function load() {
   // The same version as this file.
   const res = await fetch(new URL('words.txt' + new URL(import.meta.url).search, import.meta.url));
@@ -45,6 +48,14 @@ const sorted = (word) => [...word].sort().join('');
 const bare = (word) => word.replace(/(.)\1/g, '$1');
 
 function guess(word) {
+  let found = guessed.get(word);
+  if (!found) {
+    if (guessed.size >= 2000) guessed.clear();
+    guessed.set(word, found = search(word));
+  }
+  return [...found];
+}
+function search(word) {
   const low = word.toLowerCase().replace('’', "'"), most = low.length < 5 ? 1 : 2, letters = sorted(low), found = [];
   for (const [other, rank] of ranks) {
     if (Math.abs(other.length - low.length) > most || other.length < 2) continue;
@@ -104,4 +115,10 @@ export async function answer({ op, text, language }) {
   let end = 0;
   const apart = issues.filter((one) => one.from >= end && (end = one.from + one.word.length));
   return { source: 'Page', issues: apart.slice(0, 64).map(({ from, ...one }) => ({ ...one, offset: at(from) })) };
+}
+
+if (globalThis.WorkerGlobalScope && globalThis instanceof WorkerGlobalScope) {
+  addEventListener('message', async ({ data: { id, request } }) => {
+    postMessage({ id, result: await answer(request).catch(() => ({ source: 'Unavailable' })) });
+  });
 }

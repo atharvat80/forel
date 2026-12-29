@@ -147,12 +147,16 @@ bench: build
 # Visitors download it, so size counts. wasm-opt comes with `brew install binaryen`.
 WASM_OPT ?= wasm-opt
 WASM_FLAGS := -Oz --enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals
-.PHONY: site serve-site
+.PHONY: site serve-site test-site
 site: prepare
 	$(BLOOD) build web --cdylib --target wasm32-unknown-unknown --opt=z -o site/forel.wasm
 	@if command -v $(WASM_OPT) >/dev/null; then $(WASM_OPT) $(WASM_FLAGS) site/forel.wasm -o site/forel.wasm; \
 	else echo "Install binaryen for a smaller and faster site/forel.wasm"; fi
 	@chmod 644 site/forel.wasm
+
+# The bundle and the page together, in Node.
+test-site: site
+	node tests/site_bridge.mjs
 
 serve-site:
 	python3 tools/serve_site.py

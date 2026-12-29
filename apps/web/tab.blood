@@ -11,10 +11,20 @@ struct Tab {
     now: u64 = 0
     // Diagrams drawn so far. Each drawing gets a number of its own.
     drawn: u32 = 0
+    // What the page has not taken yet, because it had too little room.
+    wish: str = ""
+    // Characters made of several, like flags and letters with a separate accent.
+    // Each keeps its number, so equal cells stay equal numbers.
+    clusters: Vec<str> = []
 }
 
 priv const SPIN: u64 = 150_000_000
 priv const NONE: u32 = 0xffff_ffff
+// Above every character. What follows is a place in `Tab.clusters`.
+priv const CLUSTER: u32 = 0x8000_0000
+// Stands where a picture goes. The marks on it say which part, which
+// `forel_tiles` tells better.
+priv const HOLDER: u32 = 0x10_eeee
 // The only folder there is.
 priv const PROJECT: str = "/work/demo"
 
@@ -116,7 +126,14 @@ pub fn forel_receive(handle: u64,line: [u8]) -> bool {
     let text = std.text.from_utf8_slice(line) ?? { return false }
     desk.route(mut t.w,mut t.sides,text)
 }
-// The lines for it since the last call. Zero when `out` is too small, which keeps them.
+// Everything that writes text for the page answers with how many bytes there
+// are. With more than fit in `out` nothing is written or forgotten, and the page
+// asks again with more room.
+priv fn hand_out(text: str,mut out: [u8]) -> u32 {
+    if text.len() <= out.len() { for i in 0..text.len() { out[i] = text.byte(i) } }
+    text.len().to_u32()
+}
+// The lines for it since the last call.
 @export("forel_sent")
 pub fn forel_sent(handle: u64,mut out: [u8]) -> u32 {
     let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return 0u32 }
@@ -124,9 +141,10 @@ pub fn forel_sent(handle: u64,mut out: [u8]) -> u32 {
     desk.collect(mut t.w,mut t.sides)
     let all = std.bytes.Bytes.new()
     for line in t.w.a.outbox { all.push_str(line); all.push_byte('\n') }
-    if all.len() > out.len() { return 0u32 }
-    for i in 0..all.len() { out[i] = all.byte(i) }
-    t.w.a.outbox.clear()
+    if all.len() <= out.len() {
+        for i in 0..all.len() { out[i] = all.byte(i) }
+        t.w.a.outbox.clear()
+    }
     all.len().to_u32()
 }
 
@@ -134,25 +152,40 @@ pub fn forel_sent(handle: u64,mut out: [u8]) -> u32 {
 // links and the made-up project.
 @derive(std.Json)
 struct Wish {
-    theme: str, pet: str, copy: str = "", open: str = "", line: u64 = 0, read: str = "", quit: bool = false
-    // Writing to check, and which version of it.
-    spell: session.SpellRequest = session.SpellRequest { op:"" }, serial: u64 = 0
+    theme: str, pet: str, copy: str = "", quit: bool = false
+    wants: Vec<Want> = []
+    // Writing to check, which version of it, and whose it is.
+    spell: session.SpellRequest = session.SpellRequest { op:"" }, serial: u64 = 0, chat: str = ""
+}
+// What one conversation wants to read: a file or an address, and one of the lists.
+@derive(std.Json)
+struct Want { chat: str, open: str = "", line: u64 = 0, read: str = "" }
+
+// Names a conversation for as long as it is open, so that an answer finds it
+// wherever it is by then.
+priv fn name_of(w: desk.Workspace) -> str {
+    if w.a.side.serial > 0 { "side/${w.a.side.serial}" } else { "main/${w.a.client}" }
 }
 
 @export("forel_wish")
 pub fn forel_wish(handle: u64,mut out: [u8]) -> u32 {
     let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return 0u32 }
     defer { std.hot.box_put<Tab>(handle,move t) }
+    if t.wish.is_empty() {
+        let text = gather(mut t)
+        t.wish = move text
+    }
+    let n = hand_out(t.wish,mut out)
+    if n.to_u64() <= out.len() { t.wish = "" }
+    n
+}
+priv fn gather(mut t: Tab) -> str {
     let wish = Wish { theme:t.w.prefs.value(.Theme),pet:t.w.prefs.value(.Pet) }
-    if !t.sides.chats.is_empty() && t.sides.focused { ask_page(mut t.sides.chats[t.sides.current],mut wish) }
-    ask_page(mut t.w,mut wish)
+    desk.front_and_sides(mut t.w,mut t.sides) { one => ask_page(mut one,mut wish) }
     if t.sides.focused { ask_writing(mut t.sides.chats[t.sides.current],mut wish,t.now) } else { ask_writing(mut t.w,mut wish,t.now) }
     // Nothing here can end the program, so leaving only closes the question.
     if t.w.a.quit { wish.quit = true; t.w.a.quit = false; t.w.exit_confirmed = false }
-    let text = std.json.encode(wish)
-    if text.len() > out.len() { return 0u32 }
-    for i in 0..text.len() { out[i] = text.byte(i) }
-    text.len().to_u32()
+    std.json.encode(wish)
 }
 priv fn ask_page(mut w: desk.Workspace,mut wish: Wish) {
     while w.next() is .Some(e) {
@@ -162,16 +195,18 @@ priv fn ask_page(mut w: desk.Workspace,mut wish: Wish) {
             _ => { w.a.hint = "Not on this page. Try it in the real thing." }
         }
     }
+    let want = Want { chat:name_of(w) }
     if w.take_link() is .Some(.Open { link,.. }) {
         let to = paint.target(link)
-        wish.open = if to.url.is_empty() { to.path.clone() } else { to.url.clone() }
-        wish.line = to.line
+        want.open = if to.url.is_empty() { to.path.clone() } else { to.url.clone() }
+        want.line = to.line
     }
     w.external = false
     w.load.branch = false
-    if !w.load.review.is_empty() { wish.read = w.load.review.clone() }
-    else if w.load.diff { wish.read = "diff" }
-    else if w.load.files { wish.read = "files" }
+    if !w.load.review.is_empty() { want.read = w.load.review.clone() }
+    else if w.load.diff { want.read = "diff" }
+    else if w.load.files { want.read = "files" }
+    if !want.open.is_empty() || !want.read.is_empty() { wish.wants.push(move want) }
 }
 // Asks again on every call until the answer is in. Forel's own checker is a
 // program, which a page can't start, so the page has one instead.
@@ -184,6 +219,7 @@ priv fn ask_writing(mut w: desk.Workspace,mut wish: Wish,now: u64) {
         desk.receive_languages(mut w,session.Spelling { source:"Page",languages:[session.Language { code:"en",name:"English" }] })
     }
     wish.serial = w.spell.generation
+    wish.chat = name_of(w)
     if w.spell.wanted && w.spell.selected < w.spell.issues.len() {
         wish.spell = session.SpellRequest { op:"suggest",text:w.spell.issues[w.spell.selected].word.clone(),language:desk.writing_language(w) }
     } else if w.spell.due != 0 && now >= w.spell.due {
@@ -196,32 +232,35 @@ priv fn hear_writing(mut w: desk.Workspace,op: str,serial: u64,text: str) {
     let result = std.json.decode<session.Spelling>(text) ?? session.Spelling { source:"Unavailable" }
     if op == "suggest" { desk.receive_guesses(mut w,serial,result) } else { desk.receive_spelling(mut w,serial,result) }
 }
-// The answer to a wish: a file that was opened, or what `read` named.
+// The answer to a wish, for the conversation that had it: a file that was
+// opened, or what `read` named.
 @export("forel_give")
-pub fn forel_give(handle: u64,kind: [u8],path: [u8],line: u64,data: [u8]) -> bool {
+pub fn forel_give(handle: u64,kind: [u8],path: [u8],line: u64,chat: [u8],data: [u8]) -> bool {
     let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return false }
     defer { std.hot.box_put<Tab>(handle,move t) }
     let what = std.text.from_utf8_slice(kind) ?? { return false }
     let name = std.text.from_utf8_slice(path) ?? { return false }
+    let whose = std.text.from_utf8_slice(chat) ?? { return false }
     let text = std.text.from_utf8_slice(data) ?? { return false }
+    // `path` names a preference, as in the settings file.
+    if what == "set" { t.w.prefs.set(prefs.key_of(name) ?? { return false },text); return true }
+    desk.any_mut(mut t.w,mut t.sides) { one => name_of(one) == whose && take_answer(mut one,what,name,line,text) }
+}
+priv fn take_answer(mut w: desk.Workspace,what: str,name: str,line: u64,text: str) -> bool {
     match what {
-        "file" => { return desk.show_file(mut t.w,desk.Linked { link:name.clone(),path:"$PROJECT/$name",label:name.clone(),line,col:0 },text) }
+        "file" => { return desk.show_file(mut w,desk.Linked { link:name.clone(),path:"$PROJECT/$name",label:name.clone(),line,col:0 },text) }
         "files" => {
-            t.w.files.list.clear()
-            for one in text.lines() { t.w.files.list.push(session.Choice { label:one.clone(),description:"" }) }
-            desk.files_ready(mut t.w)
+            w.files.list.clear()
+            for one in text.lines() { w.files.list.push(session.Choice { label:one.clone(),description:"" }) }
+            desk.files_ready(mut w)
         }
         "diff" => {
-            t.w.a.working_diff = text.clone()
-            desk.tree_read(mut t.w)
+            w.a.working_diff = text.clone()
+            desk.tree_read(mut w)
         }
         // The version comes back in `line`, so an old answer changes nothing.
-        "spelling" => {
-            if t.sides.focused { hear_writing(mut t.sides.chats[t.sides.current],name,line,text) } else { hear_writing(mut t.w,name,line,text) }
-        }
-        // `path` names a preference, as in the settings file.
-        "set" => { t.w.prefs.set(prefs.key_of(name) ?? { return false },text) }
-        _ => { desk.targets_ready(mut t.w,text,"") }
+        "spelling" => { hear_writing(mut w,name,line,text) }
+        _ => { desk.targets_ready(mut w,text,"") }
     }
     true
 }
@@ -236,6 +275,23 @@ pub fn forel_ink(theme: [u8],ink: u32) -> u32 {
 
 priv fn rgb(c: terminal.Color) -> u32 {
     match c { .Rgb { r,g,b } => (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32(), _ => NONE }
+}
+// One character as a number: itself, or its place among those made of several.
+priv fn number_of(mut clusters: Vec<str>,text: str) -> u32 {
+    if text.is_empty() { return 0u32 }
+    let first = std.text.decode_char(text,0).c
+    if first == HOLDER || std.text.from_scalar(first) == text { return first }
+    for i in 0..clusters.len() { if clusters[i] == text { return CLUSTER+i.to_u32() } }
+    clusters.push(text.clone())
+    CLUSTER+(clusters.len()-1).to_u32()
+}
+// The text of a number from CLUSTER on.
+@export("forel_cluster")
+pub fn forel_cluster(handle: u64,number: u32,mut out: [u8]) -> u32 {
+    let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Tab>(handle,move t) }
+    if number < CLUSTER || (number-CLUSTER).to_u64() >= t.clusters.len() { return 0u32 }
+    hand_out(t.clusters[(number-CLUSTER).to_u64()],mut out)
 }
 // Four numbers for each cell: its character, both colors, and its attributes
 // with its width above them. Answers with the time of the next frame that
@@ -280,7 +336,7 @@ pub fn forel_frame(handle: u64,now: u64,mut cells: [u32]) -> u64 {
             let at = 4*(y*t.grid.cols+x)
             let style = terminal.cell_style(t.grid,x,y)
             let text = terminal.cell_text(t.grid,x,y)
-            cells[at] = if text.is_empty() { 0 } else { std.text.decode_char(text,0).c }
+            cells[at] = number_of(mut t.clusters,text)
             cells[at+1] = rgb(style.fg)
             cells[at+2] = rgb(style.bg)
             cells[at+3] = style.attr.bits.to_u32() | (terminal.cell_width(t.grid,x,y).to_u32() << 16)
@@ -326,9 +382,7 @@ pub fn forel_art(handle: u64,id: u32,mut out: [u8]) -> u32 {
     defer { std.hot.box_put<Tab>(handle,move t) }
     let svg = art_of(t.w.diagrams,id)
     for side in t.sides.chats { if svg.is_empty() { svg = art_of(side.diagrams,id) } }
-    if svg.len() > out.len() { return 0u32 }
-    for i in 0..svg.len() { out[i] = svg.byte(i) }
-    svg.len().to_u32()
+    hand_out(svg,mut out)
 }
 priv fn art_of(book: transcript.Diagrams,id: u32) -> str {
     for v in book.views { if v.art.id == id { return diagrams.svg(v.source,v.art.colors,v.art.w,v.art.h) } }

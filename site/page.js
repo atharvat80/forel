@@ -40,7 +40,7 @@ function layout() {
   // The opening screen has less to show, so it is narrower as well.
   wide = (innerWidth > 640 ? dock.offsetWidth : pin.clientWidth - 16) - 2;
   if (small) wide = Math.min(wide, 858);
-  terminal?.fit();
+  if (terminal?.fit()) retry();
   pour.set(far, line);
 }
 
@@ -254,16 +254,36 @@ const scenes = [];
 function prepare(i) {
   if (scenes[i]) return scenes[i];
   const mine = scenes[i] = (async () => {
-    await handed;
-    const s = terminal.open(new Codex({ story, free: i === LAST, onstory: (now) => learn(i, now, scenes[i] === mine) }));
-    if (theme !== 'Blood') s.set('theme', theme);
-    s.set('panes', 'Chat only');
-    s.fast = true;
-    await s.play(['/new\r', ready, ...STEPS.slice(0, i).flatMap(({ play, on }) => [...play(), ...on()])]);
-    s.fast = false;
-    return s;
+    // One that never got there is no use, and may do better in another size.
+    try { return await make(i, () => scenes[i] === mine, () => lost.add(mine)); }
+    catch (error) { lost.add(mine); throw error; }
   })();
   return mine;
+}
+async function make(i, current, fail) {
+  await handed;
+  const s = terminal.open(new Codex({ story, free: i === LAST, onstory: (now) => learn(i, now, current()) }));
+  if (theme !== 'Blood') s.set('theme', theme);
+  s.set('panes', 'Chat only');
+  s.fast = true;
+  const done = await s.play(['/new\r', ready, ...STEPS.slice(0, i).flatMap(({ play, on }) => [...play(), ...on()])]);
+  s.fast = false;
+  if (!done && !s.closed) fail();
+  return s;
+}
+// Steps that could not be made. A window of another size gives them another try,
+// unless a visitor has done something with what there is.
+const lost = new Set();
+async function retry() {
+  const again = [...lost];
+  lost.clear();
+  for (const old of again) {
+    const s = await old.catch(() => null), i = scenes.indexOf(old);
+    if (i < 0 || !terminal || s?.touched) continue;
+    delete scenes[i];
+    if (s) terminal.close(s);
+    if (shown === i || step === i) { shown = -1; perform(); }
+  }
 }
 // The steps after this one were made from an older story. What a visitor began
 // in them becomes part of it before they are made again.
@@ -471,6 +491,25 @@ new IntersectionObserver((l, o) => { if (l.at(-1).isIntersecting) { l[0].target.
 layout();
 go(Math.max(0, named(location.hash)));
 
+// Checks writing in a worker. Its words take a moment to load, so it stays.
+let checker, checks = 0;
+const checking = new Map();
+function forget() {
+  for (const done of checking.values()) done({ source: 'Unavailable' });
+  checking.clear();
+  checker?.terminate();
+  checker = null;
+}
+async function spell(request) {
+  if (!checker) {
+    checker = new Worker(new URL('./spelling.js?v=dev', import.meta.url), { type: 'module' });
+    checker.onmessage = ({ data: { id, result } }) => { checking.get(id)?.(result); checking.delete(id); };
+    checker.onerror = forget;
+  }
+  const id = ++checks;
+  return new Promise((done) => { checking.set(id, done); checker.postMessage({ id, request }); });
+}
+
 try {
   const wait = document.querySelector('.wait');
   await load((n) => { wait.textContent = `Drawing blood… ${(n / 1e6).toFixed(1)} MB`; });
@@ -479,7 +518,7 @@ try {
     size: 11.5,
     room: () => room,
     wide: () => wide,
-    spell: async (request) => (await import('./spelling.js?v=dev')).answer(request),
+    spell,
     onwish(wish, from) { if (wish.theme) wear(wish.theme, from); },
     onkey: taken,
     onenter: enter,
@@ -516,7 +555,7 @@ try {
   };
   layout();
   // Its words take a moment to load, so they are here before anybody asks.
-  const words = () => import('./spelling.js?v=dev').then((m) => m.answer({ op: 'check', text: 'ready' })).catch(() => {});
+  const words = () => spell({ op: 'check', text: 'ready' }).catch(() => {});
   new IntersectionObserver((l, o) => { if (l.at(-1).isIntersecting) { o.disconnect(); words(); } }, { rootMargin: '600px' }).observe($('proof'));
   // What to do with it, next to the pointer.
   $('term').addEventListener('pointermove', (e) => {

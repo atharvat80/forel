@@ -44,6 +44,7 @@ A plain-text snapshot is available with `.build/forel --snapshot 108 26`. [The d
 
 - `make site` rebuilds `site/forel.wasm`. Run it after changing `apps/web` or `packages/`, and commit the result. It needs `wasm-ld`, from `brew install lld`. `BLOOD_WASM_LD` names another copy. With `wasm-opt`, from `brew install binaryen`, the file is a tenth smaller and draws faster. `WASM_OPT` names another copy.
 - `site/spelling.js` checks writing on the page, where the Mac's checker is out of reach. Its words come from `site/words.txt`, which `python3 tools/site_words.py` writes from SCOWL and `packages/terminal/words`. Visitors only load them once they write something.
+- `make test-site` rebuilds that file and checks it together with the page’s scripts, in Node. `make test` leaves it out.
 - `make serve-site` serves the page at `http://127.0.0.1:8000`. Opening the file directly does not work, because browsers don't load modules from disk. This server tells the browser to keep no copies, so a reload never mixes old and new files.
 
 A push to `main` that changes `site/` publishes it with `.github/workflows/pages.yml`, which puts the commit in place of `?v=dev` in the page's own links so that nobody gets old and new files together. The link to `forel.wasm` gets a hash of the file instead, so it is only downloaded again when it changed. In the repository's settings, set **Pages → Source** to **GitHub Actions** first. The sprite sheets in `site/pets` are half-size copies of `assets/pets`.

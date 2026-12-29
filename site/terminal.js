@@ -2,8 +2,9 @@
 // the mouse, and holds the clipboard. Everything on screen comes from Forel
 // itself, built for WebAssembly from apps/web.
 
-const PET_IDS = 0x800000, NONE = 0xffffffff, HOLDER = 0x10eeee;
+const PET_IDS = 0x800000, NONE = 0xffffffff, HOLDER = 0x10eeee, CLUSTER = 0x80000000;
 const PETS = ['codex', 'dewey', 'fireball', 'rocky', 'seedy', 'stacky', 'bsod', 'null-signal', 'boba', 'luma', 'poppy'];
+const COLUMNS = 36;
 const BOLD = 1, DIM = 2, ITALIC = 4, UNDERLINE = 8, STRIKE = 128, CURL = 256;
 const MONO = '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
@@ -63,6 +64,7 @@ export class Scene {
   constructor(view, codex = null) {
     this.view = view;
     this.art = new Map();
+    this.clusters = new Map();
     this.codex = codex;
     // How far its clock runs before the page's, from the waits it skipped.
     this.ahead = 0n;
@@ -99,9 +101,24 @@ export class Scene {
     for (let i = 0; i < 8; i++) wasm.forel_frame(this.handle, now, view.cells, view.cols * view.rows * 4);
     return (performance.now() - from) / 8;
   }
+  // Forel answers with how many bytes there are. When they don't fit it keeps
+  // them, for a second try with more room.
   read(call) {
-    const { out } = this.view, n = call(out, 1 << 20);
-    return n ? dec.decode(new Uint8Array(wasm.memory.buffer, out, n)) : '';
+    const { view } = this;
+    let n = call(view.out, view.room) >>> 0;
+    if (n > view.room) {
+      view.widen(n);
+      n = call(view.out, view.room) >>> 0;
+      if (n > view.room) throw new Error(`Forel wants ${n} bytes at once`);
+    }
+    return n ? dec.decode(new Uint8Array(wasm.memory.buffer, view.out, n)) : '';
+  }
+  // The characters behind one cell: a flag, an emoji of several, or a letter
+  // with its accent. Forel never gives a number to another one.
+  cluster(code) {
+    let text = this.clusters.get(code);
+    if (text === undefined) this.clusters.set(code, text = this.read((p, n) => wasm.forel_cluster(this.handle, code, p, n)));
+    return text;
   }
   // A diagram, which Forel draws as SVG. The last one stands in for a new one
   // until the browser has it ready.
@@ -125,22 +142,25 @@ export class Scene {
     const wish = JSON.parse(this.read((p, n) => wasm.forel_wish(this.handle, p, n)) || '{}');
     if (wish.copy) navigator.clipboard?.writeText(wish.copy).catch(() => {});
     if (wish.quit) this.view.input.blur();
-    if (/^https?:/.test(wish.open || '')) window.open(wish.open, '_blank', 'noopener');
-    else if (wish.open) this.give('file', wish.open, this.codex?.file(wish.open) ?? '', wish.line);
-    if (wish.read) this.give(wish.read, '', this.codex?.read(wish.read) ?? '');
+    // Each conversation gets its own answer, also when two ask at once.
+    for (const { chat, open, line, read } of wish.wants ?? []) {
+      if (/^https?:/.test(open || '')) window.open(open, '_blank', 'noopener');
+      else if (open) this.give('file', open, this.codex?.file(open) ?? '', line, chat);
+      if (read) this.give(read, '', this.codex?.read(read) ?? '', 0, chat);
+    }
     // Only what visitors write, so nobody loads the words for a script.
     if (wish.spell?.op && this.touched && !this.checking) this.proof(wish);
     this.view.onwish(wish, this);
   }
   // One question at a time. Forel asks the next one as long as it needs an answer.
-  async proof({ spell, serial }) {
+  async proof({ spell, serial, chat }) {
     this.checking = true;
     const result = await this.view.spell(spell).catch(() => ({ source: 'Unavailable' }));
     this.checking = false;
-    this.give('spelling', spell.op, JSON.stringify(result), serial);
+    this.give('spelling', spell.op, JSON.stringify(result), serial, chat);
   }
-  give(kind, path, data, line = 0) {
-    lend([kind, path, data], (a, b, c, d, e, f) => wasm.forel_give(this.handle, a, b, c, d, BigInt(line), e, f));
+  give(kind, path, data, line = 0, chat = '') {
+    lend([kind, path, chat, data], (a, b, c, d, e, f, g, h) => wasm.forel_give(this.handle, a, b, c, d, BigInt(line ?? 0), e, f, g, h));
     this.wake();
   }
   set(name, value) { this.give('set', name, value); }
@@ -193,7 +213,7 @@ export class Scene {
   }
   text() {
     this.frame();
-    return this.view.text();
+    return this.view.text(this);
   }
 }
 
@@ -208,7 +228,7 @@ export class Terminal {
     this.input = box.querySelector('textarea');
     this.aloud = box.querySelector('pre.aloud');
     this.ctx = this.canvas.getContext('2d');
-    this.out = wasm.blood_alloc(1 << 20, 16) >>> 0;
+    this.widen(1 << 20);
     this.measure();
     this.grow();
     this.listen();
@@ -261,14 +281,23 @@ export class Terminal {
     scene.frame();
   }
 
+  // Room for what Forel writes. It never gets smaller again.
+  widen(bytes) {
+    if (this.out) wasm.blood_free(this.out, this.room);
+    this.room = Math.max(bytes, 2 * (this.room ?? 0));
+    this.out = wasm.blood_alloc(this.room, 16) >>> 0;
+  }
   // Whole device pixels for a cell keep the block characters free of seams.
+  // Forel needs 36 columns, so in a very narrow window the letters get smaller.
   measure() {
     this.dpr = Math.min(3, Math.max(1, devicePixelRatio || 1));
     this.font = this.size * this.dpr;
     this.cw = Math.round(this.font * 0.6);
+    const most = Math.max(4, Math.floor((this.wide() * this.dpr) / COLUMNS));
+    if (this.wide() > 0 && this.cw > most) { this.cw = most; this.font = most / 0.6; }
     this.ch = Math.round(this.font * 1.36);
     const fit = (px, cell) => Math.floor((px * this.dpr) / cell);
-    this.cols = Math.max(34, Math.min(220, fit(this.wide(), this.cw)));
+    this.cols = Math.max(COLUMNS, Math.min(220, fit(this.wide(), this.cw)));
     this.rows = Math.max(13, Math.min(90, fit(this.space(), this.ch)));
     this.canvas.width = this.cols * this.cw;
     this.canvas.height = this.rows * this.ch;
@@ -281,24 +310,29 @@ export class Terminal {
     this.bytes = this.cols * this.rows * 16;
     this.cells = wasm.blood_alloc(this.bytes, 16) >>> 0;
   }
+  // Answers whether there is now another number of columns or rows.
   fit() {
     const { cols, rows } = this;
     this.ghost.getAnimations().forEach((a) => a.finish());
     this.measure();
-    if (cols !== this.cols || rows !== this.rows) {
+    const changed = cols !== this.cols || rows !== this.rows;
+    if (changed) {
       this.grow();
       for (const s of this.scenes) wasm.forel_resize(s.handle, this.cols, this.rows);
     }
     this.scene?.frame();
+    return changed;
   }
-  text() {
-    const c = new Uint32Array(wasm.memory.buffer, this.cells, this.cols * this.rows * 4);
+  // A copy of what is on screen. Asking Forel for more can move its memory.
+  shot() { return new Uint32Array(wasm.memory.buffer, this.cells, this.cols * this.rows * 4).slice(); }
+  text(scene = this.scene) {
+    const c = this.shot();
     const rows = [];
     for (let y = 0; y < this.rows; y++) {
       let row = '';
       for (let x = 0; x < this.cols; x++) {
         const code = c[4 * (y * this.cols + x)];
-        if (code) row += code === HOLDER ? ' ' : String.fromCodePoint(code);
+        if (code) row += code === HOLDER ? ' ' : code >= CLUSTER ? scene.cluster(code) : String.fromCodePoint(code);
       }
       rows.push(row.trimEnd());
     }
@@ -342,8 +376,7 @@ export class Terminal {
 
   paint() {
     const { ctx, cols, rows, cw, ch } = this;
-    const c = new Uint32Array(wasm.memory.buffer, this.cells, cols * rows * 4);
-    const old = this.prev, tiles = this.tiles();
+    const c = this.shot(), old = this.prev, tiles = this.tiles();
     ctx.textBaseline = 'alphabetic';
     let changed = false, font = '';
     const base = Math.round(ch * 0.74), ground = c[2];
@@ -371,10 +404,11 @@ export class Terminal {
         if (attr & STRIKE) ctx.fillRect(x * cw, y * ch + Math.round(ch * 0.52), cw, Math.max(1, Math.round(this.dpr)));
         if (code <= 32) continue;
         ctx.globalAlpha = attr & DIM ? 0.6 : 1;
-        if (!this.block(code, x * cw, y * ch)) {
+        const cluster = code >= CLUSTER ? this.scene.cluster(code) : '';
+        if (cluster || !this.block(code, x * cw, y * ch)) {
           const face = `${attr & ITALIC ? 'italic ' : ''}${attr & BOLD ? 700 : 400} ${this.font}px ${MONO}`;
           if (face !== font) ctx.font = font = face;
-          ctx.fillText(String.fromCodePoint(code), x * cw, y * ch + base);
+          ctx.fillText(cluster || String.fromCodePoint(code), x * cw, y * ch + base);
         }
         ctx.globalAlpha = 1;
       }
@@ -402,8 +436,7 @@ export class Terminal {
       ctx.drawImage(img, (frame % 8) * fw, Math.floor(frame / 8) * fh, fw, fh, (x - skip) * cw + (w * cw - dw) / 2, (y - line) * ch + (h * ch - dh) / 2, dw, dh);
       ctx.restore();
     }
-    if (old) old.set(c);
-    else this.prev = c.slice();
+    this.prev = c;
     if (changed) this.telling ??= setTimeout(() => this.tell(), 700);
     return changed;
   }
