@@ -321,6 +321,15 @@ priv fn parse(mut d: Document,text: str,source_only: bool = false) {
         i += 1
     }
 }
+// A file that only moved has no lines of source, so its header is the one place
+// that names both paths. A copy leaves the first file where it was.
+priv fn renamed(lines: Vec<str>,at: u64) -> bool {
+    for i in at+1..lines.len() {
+        if lines[i].starts_with("diff --git ") || lines[i].starts_with("@@") { return false }
+        if lines[i].starts_with("rename from ") { return true }
+    }
+    false
+}
 // Takes a line that says what follows. False for the source itself.
 priv fn read_header(mut d: Document,mut at: Reading,lines: Vec<str>,i: u64) -> bool {
     let line = lines[i]
@@ -333,7 +342,10 @@ priv fn read_header(mut d: Document,mut at: Reading,lines: Vec<str>,i: u64) -> b
         if line.starts_with("+++ ") && !at.file.after.is_empty() { return true }
         at.file = session.patch_paths(lines,i)
         at.context = ""
-        if at.source_only { return true }
+        if at.source_only {
+            if renamed(lines,i) { append_line(mut d,Line { path:at.file.after.clone(),old_path:at.file.before.clone(),comparison:at.comparison.clone() },true) }
+            return true
+        }
         let path = if at.file.before == at.file.after { at.file.after.clone() } else { "${at.file.before} → ${at.file.after}" }
         let label = if at.comparison.is_empty() { path.clone() } else { "${at.comparison}  $path" }
         d.paths.push(at.file.after.clone())

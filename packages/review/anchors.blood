@@ -105,8 +105,10 @@ pub fn carry(mut c: session.Comment,d: Document) -> bool {
     let inside = false
     let taken = false
     for line in d.lines {
-        if line.old == 0 && line.new_line == 0 || line.old_path != c.path { continue }
+        if line.old_path != c.path || line.path.is_empty() { continue }
         path = line.path.clone()
+        // Only the new name of the file.
+        if line.old == 0 && line.new_line == 0 { continue }
         let same = line.old > 0 && !line.left.is_empty() && line.left[1..] == text
         if line.new_line == 0 && same { taken = true }
         if line.old == c.position {

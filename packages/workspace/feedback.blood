@@ -308,8 +308,39 @@ priv fn batch_prompt(w: Workspace,b: Batch) -> str {
     if !more.is_empty() { prompt.push("\n\nAdditional instructions:\n$more") }
     prompt
 }
-// A send that waits for the working tree, and where it was asked for.
-priv struct Waiting { batch: Batch, count: u64, open: bool, key: str }
+// A send that waits for the working tree: what it takes, and where and in
+// which mode it was asked for.
+priv struct Waiting { batch: Batch, notes: Vec<session.Comment>, extra: str, planning: bool, open: bool, key: str }
+priv fn batch_notes(w: Workspace,b: Batch) -> Vec<session.Comment> {
+    let out: Vec<session.Comment> = []
+    for c in w.a.book.comments { if takes(b,c) { out.push(c.clone()) } }
+    out
+}
+// A read can move a comment to other line numbers, but not change what it says
+// or what it is about.
+priv fn same_note(a: session.Comment,b: session.Comment) -> bool {
+    a.key == b.key && a.side == b.side && a.path == b.path && a.comparison == b.comparison && a.quote == b.quote && a.body == b.body
+}
+// How many of the comments that waited would not go now, and how many of those
+// lost their line.
+priv fn lost_notes(w: Workspace,s: Waiting) -> (u64,u64) {
+    let left = batch_notes(w,s.batch)
+    let used: Vec<bool> = []
+    for _ in 0..left.len() { used.push(false) }
+    let lost = 0u64
+    let gone = 0u64
+    for one in s.notes {
+        let found = for i in 0..left.len() {
+            if used[i] || !same_note(one,left[i]) { continue }
+            used[i] = true
+            break true
+        } else { false }
+        if found { continue }
+        lost += 1
+        for c in w.a.book.comments { if c.outdated && same_note(one,c) { gone += 1; break } }
+    }
+    (lost,gone)
+}
 priv fn still_there(w: Workspace,s: Waiting) -> bool { w.feedback.open == s.open && w.feedback.writing.is_empty() && (s.open || w.view.key == s.key) }
 // The files can change at any time, also by other hands. So comments on the
 // working tree go only with lines that were read just now.
@@ -328,10 +359,14 @@ pub fn tree_read(mut w: Workspace) {
     let found = std.mem.take(mut w.feedback.waiting)
     if found is .Some(s) {
         if !still_there(w,s) { return }
+        if s.planning != w.a.planning { mode_changed(mut w); return }
         let now = batch_size(w,s.batch)
-        if now == s.count && now > 0 { send_batch(mut w,s.batch,true) }
+        let (lost,gone) = lost_notes(w,s)
+        let same = lost == 0 && s.extra == extra_text(w,CODE)
+        if same && now == s.notes.len() && now > 0 { send_batch(mut w,s.batch,true) }
         else if now == 0 && unverified(w) > 0 { w.a.hint = held_label(w) }
-        else if now < s.count { w.a.hint = changed_label(w,s.count-now,now) }
+        else if gone > 0 { w.a.hint = changed_label(w,gone,now) }
+        else if !same { w.a.hint = if now > 0 { "Your comments have changed    ${send_key(w)} Send" } else { "Your comments have changed" } }
         else { w.a.hint = "Lines checked    ${send_key(w)} Send" }
     }
 }
@@ -339,11 +374,21 @@ priv fn changed_label(w: Workspace,lost: u64,left: u64) -> str {
     if left == 0 { return if w.feedback.open { "The line has changed" } else { "The line has changed    f Comments" } }
     "${if lost == 1 { "1 line has" } else { "$lost lines have" }} changed    ${send_key(w)} Send the rest"
 }
-// A read that was given up, or a page that was left, sends nothing later.
+// Codex would get another request than the one you sent, so you decide again.
+priv fn mode_changed(mut w: Workspace) {
+    // The queue can have more to say about it.
+    if w.a.hint.is_empty() || w.a.hint == LOADING { w.a.hint = "Mode changed, nothing sent    ${send_key(w)} Send" }
+}
+// A read that was given up, a page that was left or another mode sends nothing later.
 priv fn drop_waiting(mut w: Workspace) {
-    if w.feedback.waiting is .Some(s) { if w.load.diff && still_there(w,s) { return } } else { return }
+    let moved = false
+    if w.feedback.waiting is .Some(s) {
+        let there = w.load.diff && still_there(w,s)
+        moved = there && s.planning != w.a.planning
+        if there && !moved { return }
+    } else { return }
     w.feedback.waiting = .None
-    if w.a.hint == LOADING { w.a.hint = "" }
+    if moved { mode_changed(mut w) } else if w.a.hint == LOADING { w.a.hint = "" }
 }
 const LOADING: str = "Loading working tree…"
 // Why the page has nothing to send.
@@ -360,7 +405,7 @@ priv fn send_batch(mut w: Workspace,b: Batch,checked: bool = false) {
     if !w.a.ready || w.a.demo { w.a.hint = "Requires an idle live connection"; return }
     if engine.settling(w.a) { w.a.hint = engine.SETTLING; return }
     if !checked && reads_tree(w,b) {
-        w.feedback.waiting = .Some(Waiting { batch:b.clone(),count:batch_size(w,b),open:w.feedback.open,key:w.view.key.clone() })
+        w.feedback.waiting = .Some(Waiting { batch:b.clone(),notes:batch_notes(w,b),extra:extra_text(w,CODE),planning:w.a.planning,open:w.feedback.open,key:w.view.key.clone() })
         w.load.diff = true
         w.a.hint = LOADING.clone()
         return

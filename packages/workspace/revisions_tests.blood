@@ -555,3 +555,100 @@ test "Send names Ctrl-Enter only where the terminal reports it" {
     b.click(.SendNotes)
     assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("Say why")
 }
+
+test "another comment never goes in place of the one that was sent" {
+    let b = idle_bench()
+    b.w.a.working_diff = TWO_FILES
+    b.w.a.book.comments = [tree_note("a.ts",9,"+new line","Stale one"),tree_note("b.ts",1,"+two","Fresh one")]
+    b.w.a.book.comments[1].context = "@@ -1 +1 @@"
+    revalidate(mut b.w)
+    let at = TWO_FILES.find("diff --git a/b.ts") ?? 0
+    b.w.a.working_diff = TWO_FILES[at..].clone()
+    b.w.a.working_issue = PARTIAL.clone()
+    revalidate(mut b.w)
+    b.w.feedback.open = true
+    b.w.feedback.selected = 1
+    assert reads(b.draw(),"Ctrl-X c Send comment")
+    b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert b.w.a.outbox.is_empty() && b.w.load.diff
+    b.w.a.working_issue = ""
+    b.w.a.working_diff = TWO_FILES.replace("+two","+two changed")
+    tree_read(mut b.w)
+    assert b.w.a.book.comments[1].outdated
+    assert b.w.a.outbox.is_empty() && b.w.a.hint.contains("1 line has changed")
+}
+
+test "a comment follows its file through renames without other changes" {
+    let later = "diff --git a/last.ts b/last.ts\n--- a/last.ts\n+++ b/last.ts\n@@ -9 +9 @@\n"
+    let cases: Vec<(str,bool)> = [
+        ("",true),
+        ("$later-new line\n+newer line\n",false),
+        ("$later-other line\n+newer line\n",true)]
+    for (change,stays) in cases {
+        // One rename, and two in a row.
+        for names in ["a.ts|last.ts","a.ts|b/middle.ts|last.ts"] {
+            let b = diff_bench(100,"Unified")
+            b.w.a.book.comments = [session.Comment { key:"diff/t",side:"new",path:"a.ts",position:9,quote:"+new line",body:"Why",context:"@@ -8,3 +8,3 @@" }]
+            let list = names.split("|")
+            for i in 1..list.len() {
+                let (from,to) = (list[i-1].clone(),list[i].clone())
+                b.w.a.entries.push(session.Entry { role:.Changes,key:"diff/rename$i",text:"diff --git a/$from b/$to\nsimilarity index 100%\nrename from $from\nrename to $to\n",turn:"rename$i",status:.Completed })
+            }
+            if !change.is_empty() { b.w.a.entries.push(session.Entry { role:.Changes,key:"diff/later",text:change.clone(),turn:"later",status:.Completed }) }
+            b.w.a.version += 1
+            let _ = b.draw()
+            b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+            assert b.w.a.outbox.len() == (if stays { 1u64 } else { 0 }) && b.w.a.book.comments[0].outdated == !stays
+        }
+    }
+}
+
+test "changing the mode while comments wait for the working tree sends nothing" {
+    for planning in [true,false] {
+        for drawn in [true,false] {
+            let b = idle_bench(180)
+            mode(mut b.w,planning)
+            b.w.a.working_diff = TWO_FILES
+            b.w.a.book.comments = [tree_note("a.ts",9,"+new line","Why")]
+            execute(mut b.w,"diff","tree")
+            tree_read(mut b.w)
+            let _ = b.draw()
+            assert b.w.a.planning == planning && beside(b.w) && reads(b.draw(),"Ctrl-X c Send comment")
+            b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+            assert b.w.a.outbox.is_empty() && b.w.load.diff
+            // The read can come in before the next frame, or some frames later.
+            if drawn { b.tap(terminal.KEY_TAB,terminal.MOD_SHIFT); let _ = b.draw() } else { mode(mut b.w,!planning) }
+            assert b.w.a.planning != planning
+            tree_read(mut b.w)
+            assert b.w.a.outbox.is_empty() && b.w.a.planning != planning && !b.w.a.book.comments[0].sent
+            assert b.w.a.hint == "Mode changed, nothing sent    Ctrl-X c Send"
+            // Sent again, it goes in the new mode.
+            send_notes(mut b.w)
+            tree_read(mut b.w)
+            assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("Address the following code review feedback") == planning
+        }
+    }
+}
+
+test "comments that wait for the working tree go unchanged or not at all" {
+    for way in ["same","moved","reworded","instructions","unchecked"] {
+        let b = idle_bench()
+        b.w.a.working_diff = TWO_FILES
+        b.w.a.book.comments = [tree_note("a.ts",9,"+new line","One"),tree_note("b.ts",1,"+two","Two")]
+        b.w.a.book.comments[1].context = "@@ -1 +1 @@"
+        execute(mut b.w,"diff","tree")
+        tree_read(mut b.w)
+        let _ = b.draw()
+        b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+        assert b.w.a.outbox.is_empty() && b.w.load.diff
+        if way == "moved" { b.w.a.working_diff = TWO_FILES.replace("@@ -8,3 +8,3 @@","@@ -18,3 +18,3 @@") }
+        else if way == "reworded" { b.w.a.book.comments[0].body = "Three" }
+        else if way == "instructions" { set_extra(mut b.w,CODE,"Be brief") }
+        else if way == "unchecked" { b.w.a.book.comments[1].checked = false }
+        tree_read(mut b.w)
+        if way == "same" || way == "moved" {
+            assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("One") && b.w.a.outbox[0].contains("Two")
+            if way == "moved" { assert b.w.a.outbox[0].contains("a.ts:19") }
+        } else { assert b.w.a.outbox.is_empty() && b.w.a.hint == "Your comments have changed    Ctrl-X c Send" }
+    }
+}
