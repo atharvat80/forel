@@ -1,0 +1,298 @@
+/// The exports that a page calls. Each works on one open tab, named by its handle.
+namespace web
+
+struct Tab {
+    w: desk.Workspace
+    sides: desk.Sides
+    rt: tui.Runtime<u32>
+    grid: terminal.Grid
+    scene: paint.Scene
+    spin: u64 = 0
+    // Diagrams drawn so far. Each drawing gets a number of its own.
+    drawn: u32 = 0
+}
+
+priv const SPIN: u64 = 150_000_000
+priv const NONE: u32 = 0xffff_ffff
+// The only folder there is.
+priv const PROJECT: str = "/work/relay"
+
+priv fn caps() -> terminal.Caps { terminal.caps_for_env("xterm-kitty","truecolor",.None,.Some("kitty"),false) }
+
+// `live` lets the sample conversation go on, with a script on the page as Codex.
+@export("forel_open")
+pub fn forel_open(cols: u32,rows: u32,live: bool) -> u64 {
+    let settings = prefs.defaults()
+    settings.set(.Theme,"Blood")
+    // The checker is a program of its own, which a page can't start.
+    settings.set(.Spell,"Off")
+    settings.dirty = false
+    let w = desk.create(move settings,true)
+    let sides = desk.Sides {}
+    desk.sample(mut w)
+    if live { w.a.demo = false }
+    w.a.began = PROJECT
+    w.a.launched = PROJECT
+    settle(mut w)
+    desk.set_flat(mut w,mut sides,false)
+    std.hot.box_new<Tab>(Tab {
+        w, sides
+        rt:tui.Runtime.new<u32>(cols.to_u16(),rows.to_u16(),ui.tokens.Theme.Dark,caps(),tui.RunConfig {})
+        grid:terminal.new_grid(cols.to_u64(),rows.to_u64())
+        scene:paint.Scene { cols:cols.to_u64(),rows:rows.to_u64() }
+    })
+}
+@export("forel_close")
+pub fn forel_close(handle: u64) -> bool { std.hot.try_box_drop<Tab>(handle) }
+
+@export("forel_resize")
+pub fn forel_resize(handle: u64,cols: u32,rows: u32) -> bool {
+    let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return false }
+    defer { std.hot.box_put<Tab>(handle,move t) }
+    t.rt.resize(cols.to_u16(),rows.to_u16())
+    t.grid = terminal.new_grid(cols.to_u64(),rows.to_u64())
+    true
+}
+
+// What a terminal would send: keys, the mouse and pastes, as bytes.
+@export("forel_input")
+pub fn forel_input(handle: u64,now: u64,data: [u8]) -> bool {
+    let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return false }
+    defer { std.hot.box_put<Tab>(handle,move t) }
+    let events: Vec<terminal.Event> = []
+    t.rt.step_bytes(data,now,mut events)
+    for ev in events {
+        // Each key acts on the frame that the ones before it left.
+        desk.dispatch(mut t.w,mut t.sides,t.scene,ev,t.rt.rx,now)
+        t.scene = desk.screen(mut t.w,mut t.sides,t.grid.cols,t.grid.rows,now)
+    }
+    true
+}
+
+// What the page can draw, for the first conversation and each new one.
+priv fn settle(mut w: desk.Workspace) {
+    if w.pets.serial == 1 { return }
+    w.pets.pixels = true
+    w.pets.color = true
+    w.pets.bundled = critters.names()
+    w.pets.serial = 1
+    w.focused = true
+}
+
+// Forel looks a folder up before a conversation opens in it.
+priv fn find_folder(mut a: session.App) {
+    if a.gate.stage == .Find {
+        let cwd = a.gate.cwd.clone()
+        if cwd == PROJECT { engine.folder_found(mut a,cwd,[cwd.clone()],true) } else { engine.folder_found(mut a,"",[]) }
+    }
+    if a.seek.compare {
+        let same = a.seek.cwd == a.seek.here
+        engine.folders_compared(mut a,same)
+    }
+}
+
+// One line from whatever answers as Codex.
+@export("forel_receive")
+pub fn forel_receive(handle: u64,line: [u8]) -> bool {
+    let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return false }
+    defer { std.hot.box_put<Tab>(handle,move t) }
+    let text = std.text.from_utf8_slice(line) ?? { return false }
+    desk.route(mut t.w,mut t.sides,text)
+}
+// The lines for it since the last call. Zero when `out` is too small, which keeps them.
+@export("forel_sent")
+pub fn forel_sent(handle: u64,mut out: [u8]) -> u32 {
+    let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Tab>(handle,move t) }
+    desk.collect(mut t.w,mut t.sides)
+    let all = std.bytes.Bytes.new()
+    for line in t.w.a.outbox { all.push_str(line); all.push_byte('\n') }
+    if all.len() > out.len() { return 0u32 }
+    for i in 0..all.len() { out[i] = all.byte(i) }
+    t.w.a.outbox.clear()
+    all.len().to_u32()
+}
+
+// What the workspace wants from the page. The page has the clipboard, the
+// links and the made-up project.
+@derive(std.Json)
+struct Wish { theme: str, pet: str, copy: str = "", open: str = "", line: u64 = 0, read: str = "", quit: bool = false }
+
+@export("forel_wish")
+pub fn forel_wish(handle: u64,mut out: [u8]) -> u32 {
+    let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Tab>(handle,move t) }
+    let wish = Wish { theme:t.w.prefs.value(.Theme),pet:t.w.prefs.value(.Pet) }
+    if !t.sides.chats.is_empty() && t.sides.focused { ask_page(mut t.sides.chats[t.sides.current],mut wish) }
+    ask_page(mut t.w,mut wish)
+    // Nothing here can end the program, so leaving only closes the question.
+    if t.w.a.quit { wish.quit = true; t.w.a.quit = false; t.w.exit_confirmed = false }
+    let text = std.json.encode(wish)
+    if text.len() > out.len() { return 0u32 }
+    for i in 0..text.len() { out[i] = text.byte(i) }
+    text.len().to_u32()
+}
+priv fn ask_page(mut w: desk.Workspace,mut wish: Wish) {
+    while w.next() is .Some(e) {
+        match e {
+            .Copy(text) => { wish.copy = text.clone(); w.a.hint = "Copied" }
+            .Links => { let links = desk.conversation_links(w); desk.show_links(mut w,move links) }
+            _ => { w.a.hint = "Not on this page. Try it in the real thing." }
+        }
+    }
+    if w.take_link() is .Some(.Open { link,.. }) {
+        let to = paint.target(link)
+        wish.open = if to.url.is_empty() { to.path.clone() } else { to.url.clone() }
+        wish.line = to.line
+    }
+    w.external = false
+    w.load.branch = false
+    if !w.load.review.is_empty() { wish.read = w.load.review.clone() }
+    else if w.load.diff { wish.read = "diff" }
+    else if w.load.files { wish.read = "files" }
+}
+// The answer to a wish: a file that was opened, or what `read` named.
+@export("forel_give")
+pub fn forel_give(handle: u64,kind: [u8],path: [u8],line: u64,data: [u8]) -> bool {
+    let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return false }
+    defer { std.hot.box_put<Tab>(handle,move t) }
+    let what = std.text.from_utf8_slice(kind) ?? { return false }
+    let name = std.text.from_utf8_slice(path) ?? { return false }
+    let text = std.text.from_utf8_slice(data) ?? { return false }
+    match what {
+        "file" => { return desk.show_file(mut t.w,desk.Linked { link:name.clone(),path:"$PROJECT/$name",label:name.clone(),line,col:0 },text) }
+        "files" => {
+            t.w.files.list.clear()
+            for one in text.lines() { t.w.files.list.push(session.Choice { label:one.clone(),description:"" }) }
+            desk.files_ready(mut t.w)
+        }
+        "diff" => {
+            t.w.a.working_diff = text.clone()
+            t.w.load.diff = false
+            t.w.diff_turn = if t.w.a.busy { "running" } else { t.w.a.last_turn.clone() }
+            desk.revalidate(mut t.w)
+            t.w.a.version += 1
+        }
+        // `path` names a preference, as in the settings file.
+        "set" => { t.w.prefs.set(prefs.key_of(name) ?? { return false },text) }
+        _ => { desk.targets_ready(mut t.w,text,"") }
+    }
+    true
+}
+// One color of a theme, from the program's own table.
+@export("forel_ink")
+pub fn forel_ink(theme: [u8],ink: u32) -> u32 {
+    let name = std.text.from_utf8_slice(theme) ?? { return NONE }
+    let inks: Vec<paint.Ink> = [.Base,.Text,.Accent,.Panel,.Edge,.Muted,.Bright,.Heading,.Green,.Error,.Gold,.Select,.Low,.Mid,.High,.Hover]
+    if ink.to_u64() >= inks.len() { return NONE }
+    paint.Theme { name }.rgb(inks[ink.to_u64()])
+}
+
+priv fn rgb(c: terminal.Color) -> u32 {
+    match c { .Rgb { r,g,b } => (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32(), _ => NONE }
+}
+// Four numbers for each cell: its character, both colors, and its attributes
+// with its width above them. Answers with the time of the next frame that
+// nobody has to ask for, or zero.
+@export("forel_frame")
+pub fn forel_frame(handle: u64,now: u64,mut cells: [u32]) -> u64 {
+    let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return 0u64 }
+    defer { std.hot.box_put<Tab>(handle,move t) }
+    // The sample happens at a fixed time, and goes on from there.
+    if !t.w.a.demo { t.w.a.now_ms = 300_000+now/1_000_000 }
+    settle(mut t.w)
+    find_folder(mut t.w.a)
+    for other in mut t.sides.mains { find_folder(mut other.a) }
+    // These would come from OpenAI. The made-up ones never get old.
+    for r in mut t.w.a.ledger.reports { r.read = t.w.a.now_ms }
+    let _ = desk.tick_editor(mut t.w,now)
+    let _ = desk.tick_panes(mut t.w,mut t.sides,now)
+    let busy = t.w.a.busy || t.w.replay.playing || desk.pending_sides(t.sides)
+    if busy && now >= t.spin {
+        t.w.animation += 1
+        if t.w.replay.playing { desk.step(mut t.w) }
+        t.spin = now+(if t.w.replay.playing { 85_000_000u64 } else { SPIN })
+    }
+    desk.sync(mut t.w)
+    desk.sync_sides(mut t.w,mut t.sides)
+    desk.share_prefs(mut t.w,mut t.sides)
+    desk.send_waiting(mut t.w)
+    // Laying out a new diagram measures it. Then it can be drawn, and laid out again.
+    for _ in 0..3 {
+        t.scene = desk.screen(mut t.w,mut t.sides,t.grid.cols,t.grid.rows,now)
+        let fresh = draw_charts(mut t.w,mut t.drawn)
+        for side in mut t.sides.chats { fresh = draw_charts(mut side,mut t.drawn) || fresh }
+        if !fresh { break }
+    }
+    paint.draw(t.scene,mut t.grid,true,.Truecolor,paint.Gallery { pixels:true })
+    let n = t.grid.cols*t.grid.rows
+    if cells.len() < 4*n { return 0u64 }
+    for y in 0..t.grid.rows {
+        for x in 0..t.grid.cols {
+            let at = 4*(y*t.grid.cols+x)
+            let style = terminal.cell_style(t.grid,x,y)
+            let text = terminal.cell_text(t.grid,x,y)
+            cells[at] = if text.is_empty() { 0 } else { std.text.decode_char(text,0).c }
+            cells[at+1] = rgb(style.fg)
+            cells[at+2] = rgb(style.bg)
+            cells[at+3] = style.attr.bits.to_u32() | (terminal.cell_width(t.grid,x,y).to_u32() << 16)
+        }
+    }
+    let due = desk.pet_deadline(t.w)
+    let asked = desk.requests_deadline(t.w,t.sides)
+    if asked != 0 && (due == 0 || asked < due) { due = asked }
+    if busy && (due == 0 || t.spin < due) { due = t.spin }
+    due
+}
+
+// A browser draws SVG itself, so a diagram is ready as soon as it has a number.
+// A new theme gives it another one.
+priv fn draw_charts(mut w: desk.Workspace,mut last: u32) -> bool {
+    let colors = transcript.colors(desk.chart_theme(w))
+    let fresh = !w.diagrams.drawn
+    w.diagrams.drawn = true
+    w.diagrams.colors = colors
+    // About the shape of a cell on the page.
+    w.diagrams.images.cell_w = 8
+    w.diagrams.images.cell_h = 19
+    for v in mut w.diagrams.views {
+        if v.stale || !v.measured || !v.size.issue.is_empty() || v.art.id != 0 && v.art.colors == colors { continue }
+        last += 1
+        v.art = transcript.Art { id:last,w:v.size.w,h:v.size.h,colors }
+        fresh = true
+    }
+    if fresh { w.history.width = 0; w.view.doc.width = 0 }
+    fresh
+}
+// The SVG behind a picture's number. Zero when there is none any more.
+@export("forel_art")
+pub fn forel_art(handle: u64,id: u32,mut out: [u8]) -> u32 {
+    let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Tab>(handle,move t) }
+    let svg = art_of(t.w.diagrams,id)
+    for side in t.sides.chats { if svg.is_empty() { svg = art_of(side.diagrams,id) } }
+    if svg.len() > out.len() { return 0u32 }
+    for i in 0..svg.len() { out[i] = svg.byte(i) }
+    svg.len().to_u32()
+}
+priv fn art_of(book: transcript.Diagrams,id: u32) -> str {
+    for v in book.views { if v.art.id == id { return diagrams.svg(v.source,v.art.colors,v.art.w,v.art.h) } }
+    ""
+}
+
+// Eight numbers for each row of a picture on screen: which one, the row, its
+// size in cells, where it stands, and the first of its columns that shows with
+// how many follow.
+@export("forel_tiles")
+pub fn forel_tiles(handle: u64,mut out: [u32]) -> u32 {
+    let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Tab>(handle,move t) }
+    let n = 0u64
+    for r in t.scene.runs {
+        if r.tile.id == 0 || out.len() < 8*(n+1) { continue }
+        let row = [r.tile.id,r.tile.line.to_u32(),r.tile.cols.to_u32(),r.tile.rows.to_u32(),r.x.to_u32(),r.y.to_u32(),r.tile.from.to_u32(),r.w.to_u32()]
+        for i in 0..8 { out[8*n+i] = row[i] }
+        n += 1
+    }
+    n.to_u32()
+}

@@ -1,0 +1,20 @@
+/// Forel's own workspace for a browser tab. No terminal, files or processes.
+/// The page is the terminal, and a script on it answers for Codex.
+Package {
+    name: "web"
+    caps: [.Env, .Process]
+    deps: [
+        Dep { name: "session" }
+        Dep { name: "desk", caps: [.Env, .Process] }
+        Dep { name: "engine", caps: [.Process] }
+        Dep { name: "terminal", caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "prefs" }
+        Dep { name: "paint", caps: [.Env] }
+        Dep { name: "critters" }
+        Dep { name: "transcript", caps: [.Env] }
+        Dep { name: "diagrams", caps: [.Env] }
+    ]
+    ffi: Ffi { symbols: ["forel_*"] }
+}

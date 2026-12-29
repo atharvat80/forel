@@ -37,3 +37,12 @@ A plain-text snapshot is available with `.build/forel --snapshot 108 26`. [The d
 ## What an installation contains
 
 `make shipped` lists the files, which all go in one folder: `forel`, `forel-finder`, `forel-words` and `forel-pets`, and on macOS also `forel-spell` and `forel-guard`. Without `forel-guard`, voice does not start on a Mac. `make install` copies them for you.
+
+## The website
+
+`site/` is a static page with no build step of its own. Its terminal is the real workspace: `apps/web` exports it to WebAssembly, `site/terminal.js` stands in for the terminal and `site/codex.js` for `codex app-server`, with scripted replies. `site/blood.js` draws the blood. The steps of the tour are `STEPS` in `site/page.js`. They are one conversation, and each step starts a workspace of its own that has quickly played the ones before it.
+
+- `make site` rebuilds `site/forel.wasm`. Run it after changing `apps/web` or `packages/`, and commit the result. It needs `wasm-ld`, from `brew install lld`. `BLOOD_WASM_LD` names another copy. With `wasm-opt`, from `brew install binaryen`, the file is a tenth smaller and draws faster. `WASM_OPT` names another copy.
+- `make serve-site` serves the page at `http://127.0.0.1:8000`. Opening the file directly does not work, because browsers don't load modules from disk. This server tells the browser to check for changes on every load.
+
+A push to `main` that changes `site/` publishes it with `.github/workflows/pages.yml`, which puts the commit in place of `?v=dev` in the page's own links so that nobody gets old and new files together. The link to `forel.wasm` gets a hash of the file instead, so it is only downloaded again when it changed. In the repository's settings, set **Pages → Source** to **GitHub Actions** first. The sprite sheets in `site/pets` are half-size copies of `assets/pets`.

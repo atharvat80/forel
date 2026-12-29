@@ -1,6 +1,6 @@
 Workspace {
     members: [
-        "apps/forel", "packages/*",
+        "apps/forel", "apps/web", "packages/*",
         "pkg/tui", "pkg/terminal", "pkg/ui/doc", "pkg/ui/tokens", "pkg/fuzzy", "pkg/ansi",
         "pkg/verify", "pkg/md", "pkg/html", "pkg/mermaid", "pkg/color", "pkg/xml", "pkg/toml", "pkg/syntax", "pkg/diff",
         "pkg/bfd", "pkg/git", "pkg/walk", "pkg/regex", "pkg/image"

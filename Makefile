@@ -5,7 +5,7 @@ export BLOOD_TOOLCHAIN := local
 export BLOOD_TOOLCHAIN_AUTO := 0
 BIN := .build/forel
 # Tests are not part of the app, so changing one does not rebuild it.
-SOURCES := $(shell find apps packages -type f -name '*.blood' ! -name '*_tests.blood') workspace.blood
+SOURCES := $(shell find apps/forel packages -type f -name '*.blood' ! -name '*_tests.blood') workspace.blood
 .PHONY: all fetch bootstrap prepare build dev check test test-native test-pty test-live snapshots demo run bench
 all: build
 
@@ -96,7 +96,7 @@ dev: prepare $(BESIDE)
 	$(BLOOD) build --dev forel.main -o .build/forel-dev
 
 check: prepare
-	$(BLOOD) --all-errors check packages apps/forel
+	$(BLOOD) --all-errors check packages apps/forel apps/web
 
 test-native: prepare
 	$(BLOOD) test packages/workspace packages/codex packages/transcript packages/ui packages/critters packages/terminal apps/forel
@@ -142,6 +142,21 @@ demo: build
 bench: build
 	python3 tests/bench.py $(BIN)
 
+# The website runs the workspace itself, built for WebAssembly. Linking needs
+# wasm-ld, which comes with `brew install lld`, or name one in BLOOD_WASM_LD.
+# Visitors download it, so size counts. wasm-opt comes with `brew install binaryen`.
+WASM_OPT ?= wasm-opt
+WASM_FLAGS := -Oz --enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals
+.PHONY: site serve-site
+site: prepare
+	$(BLOOD) build web --cdylib --target wasm32-unknown-unknown --opt=z -o site/forel.wasm
+	@if command -v $(WASM_OPT) >/dev/null; then $(WASM_OPT) $(WASM_FLAGS) site/forel.wasm -o site/forel.wasm; \
+	else echo "Install binaryen for a smaller and faster site/forel.wasm"; fi
+	@chmod 644 site/forel.wasm
+
+serve-site:
+	python3 tools/serve_site.py
+
 .PHONY: audit lint lint-blood lint-python format
 RUFF := uvx ruff@0.17.8
 audit: $(BIN) test-behavior
@@ -152,7 +167,7 @@ lint: lint-blood lint-python
 # Advice alone exits 0, so look for the line that says there is none as well.
 lint-blood: prepare
 	@mkdir -p .build
-	@$(BLOOD) lint packages apps/forel >.build/lint.log 2>&1; code=$$?; cat .build/lint.log; \
+	@$(BLOOD) lint packages apps/forel apps/web >.build/lint.log 2>&1; code=$$?; cat .build/lint.log; \
 		[ $$code = 0 ] || exit $$code; grep -q '^ok: 0 lint findings' .build/lint.log
 
 lint-python:
