@@ -718,3 +718,105 @@ test "a question leaves the keyboard with whatever is being written" {
     let _ = b.draw()
     assert taking(b.w)
 }
+
+test "a double click on Read more never answers" {
+    let b = bench(100,24)
+    let command = ""
+    for i in 0..14 { command.push("echo line-$i\\n") }
+    b.ask(run_request(1,command))
+    b.wait(100)
+    let hit = hit_of(b.draw(),.More)
+    assert hit.w > 0
+    for _ in 0..2 {
+        let s = b.draw()
+        let x = (hit.x+b.d.panes.dock_left+2).to_u32()
+        let ev = terminal.Event.Mouse { kind:terminal.MOUSE_PRESS,button:0,col:x,row:hit.y.to_u32(),mods:0 }
+        dispatch(mut b.w,mut b.d,s,ev,std.bytes.Bytes.new(),b.now)
+        b.wait(100)
+    }
+    assert unanswered(b)
+    // Allow took the place of Read more. It works once it stood there for a while.
+    assert taking(b.w) && hit_of(b.draw(),.Allow).w > 0
+    b.wait(700)
+    b.click(.Allow)
+    assert unanswered(b)
+    b.wait(200)
+    b.click(.Allow)
+    assert b.w.a.requests.is_empty() && b.w.a.outbox.len() == 1
+}
+
+priv fn many_rules(n: u64) -> str {
+    let rules = ""
+    for i in 0..n { rules.push("{\"acceptWithExecpolicyAmendment\":{\"execpolicy_amendment\":[\"echo\",\"$i\"]}},") }
+    "{\"id\":1,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"command\":\"echo hello\",\"availableDecisions\":[\"accept\",\"acceptForSession\",$rules\"decline\",\"cancel\"]}}"
+}
+test "choices that do not fit wait behind More, and their keys with them" {
+    for n in [3u64,9] {
+        let b = bench(36,13)
+        b.ask(many_rules(n))
+        b.turn()
+        assert taking(b.w) && unanswered(b)
+        for _ in 0..80 { if hit_of(b.draw(),.Allow).w == 0 { b.tap(terminal.KEY_PAGE_DOWN) } }
+        let choices = b.w.a.requests[0].choices.clone()
+        assert choices.len() == n+2
+        let seen: Vec<bool> = Vec.filled<bool>(choices.len(),false)
+        let groups = 0u64
+        for _ in 0..20 {
+            let s = b.draw()
+            for h in s.hits { assert h.y < 13 }
+            for i in 0..choices.len() {
+                let action = offered(choices[i].name)
+                if hit_of(s,action).w > 0 { seen[i] = true; continue }
+                b.tap(std.text.decode_char(choices[i].key,0).c)
+                assert unanswered(b) && b.w.guard.wider.is_empty()
+            }
+            if hit_of(s,.Allow).w == 0 { b.tap('y'); assert unanswered(b) }
+            else { assert hit_of(s,.Decline).w > 0 }
+            assert hit_of(s,.MoreOffers).w > 0
+            groups += 1
+            b.tap('m')
+            if !b.w.more_offers { break }
+        }
+        assert groups > 2 && !b.w.more_offers && hit_of(b.draw(),.Allow).w > 0
+        for one in seen { assert one }
+        // Esc closes them, whichever is open.
+        b.tap('m')
+        b.tap('m')
+        b.tap(terminal.KEY_ESCAPE)
+        assert !b.w.more_offers && taking(b.w) && unanswered(b)
+        // The last rule still takes its key and then Enter.
+        let last = choices[n].clone()
+        for _ in 0..20 { if hit_of(b.draw(),offered(last.name)).w == 0 { b.tap('m') } }
+        b.tap(std.text.decode_char(last.key,0).c)
+        assert unanswered(b)
+        b.tap(terminal.KEY_ENTER)
+        assert b.w.a.requests.is_empty() && b.w.a.outbox[0].contains("[\"echo\",\"${n-1}\"]")
+    }
+}
+
+test "Ctrl-X q turns to a request also where it is a key of Send" {
+    let b = bench()
+    set_keys(mut b.w,[remap("composer.submit",["ctrl-x q","enter"])])
+    b.ask(RUN)
+    b.write("unfinished")
+    assert reads(b.draw(),"Ctrl-X q to review")
+    b.turn()
+    assert taking(b.w) && unanswered(b) && b.w.prompt.text() == "unfinished"
+}
+
+test "leaving a question closes its discard prompt, so a paste reaches the draft" {
+    let b = bench()
+    b.ask(asks())
+    b.turn()
+    b.write("my answer")
+    b.tap(terminal.KEY_ESCAPE)
+    assert b.w.skip_confirm
+    b.click(.Cursor)
+    b.write("word ")
+    b.paste("pasted text")
+    b.write("tail")
+    assert b.w.prompt.text() == "word pasted texttail" && !b.w.skip_confirm
+    // The answer is still there.
+    b.turn()
+    assert taking(b.w) && b.w.answer.text() == "my answer" && !b.w.skip_confirm
+}

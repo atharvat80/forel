@@ -7,7 +7,7 @@ struct Transfer {
 }
 
 priv fn editor_field(w: Workspace) -> str {
-    if priority_menu(w) || w.skip_confirm { return "" }
+    if priority_menu(w) || w.skip_confirm && taking(w) { return "" }
     if taking(w) { return if engine.asking(w.a) { "answer-cursor" } else { "" } }
     if !w.menu.is_empty() || viewing(w) { return "" }
     if !w.feedback.writing.is_empty() { return "note-cursor" }

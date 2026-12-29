@@ -9,7 +9,8 @@ priv fn on_card(w: Workspace,hit: paint.Hit) -> bool {
 priv fn request_click(mut w: Workspace,hit: paint.Hit) {
     let action = hit.action
     if action == .CopyAnswer && engine.asking(w.a) { copy_answers(mut w); return }
-    // A new card can appear under the pointer between two clicks.
+    // A new card, or another choice, can appear under the pointer between two clicks.
+    if !engine.asking(w.a) && answers_request(action) && !settled(w) { return }
     if !ready(w) && !taking(w) && action != .More { return }
     if !taking(w) { focus_request(mut w) }
     if action == .Reach || engine.asking(w.a) && question_click(mut w,action,hit.index) { return }

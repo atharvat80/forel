@@ -116,6 +116,9 @@ priv struct RequestView {
     // Rows for its choices, whether or not it has the keyboard.
     foot: u64 = 0
     away: bool = false
+    // How many groups its choices have, and which are only in another one.
+    groups: u64 = 0
+    hidden: Vec<str> = []
 }
 
 // A choice of this request, by its name. "cancel" is also what the Cancel button
@@ -128,26 +131,110 @@ priv fn choice_offer(w: Workspace,choice: session.Decision) -> Offer {
     Offer { key:if again { "↵" } else { choice.key.clone() },label:if again { "to confirm${paint.repeat(" ",paint.sub(paint.width(label),10))}" } else { label },
         action:offered(choice.name),ink:if again { .Gold } else if choice.refuses { .Error } else { .Accent } }
 }
-priv fn approval_offers(w: Workspace,unread: bool) -> Vec<Offer> {
+// What answers this request, in the order of the card, and More after it.
+priv fn answer_offers(w: Workspace) -> Vec<Offer> {
     let pending = w.a.requests[0]
     let list: Vec<Offer> = []
-    let stop = Offer { key:"n",label:if engine.stops(pending) { "Decline and stop" } else { "Decline" },action:.Decline,ink:.Error }
-    if w.raw_approval { list.push(Offer { key:"r",label:"Back",action:.ApprovalRaw,ink:.Accent }); list.push(move stop); return list }
-    if w.more_offers {
-        list.push(Offer { key:"r",label:"Raw request",action:.ApprovalRaw,ink:.Accent })
-        if can_delegate(w) { list.push(Offer { key:"v",label:"${engine.TASK_APPROVALS}…",action:.Reviewer,ink:.Accent }) }
-        list.push(Offer { key:"m",label:"Back",action:.MoreOffers,ink:.Accent })
-        return list
-    }
-    if unread { list.push(Offer { key:"PgDn",label:"Read more",action:.More,ink:.Gold }) }
-    else {
-        if !pending.accept.is_empty() { list.push(Offer { key:"y",label:pending.allows.clone(),action:.Allow,ink:.Green }) }
-        for choice in pending.choices { if !choice.once || !choice.refuses { list.push(choice_offer(w,choice)) } }
-    }
-    list.push(move stop)
+    if !pending.accept.is_empty() { list.push(Offer { key:"y",label:pending.allows.clone(),action:.Allow,ink:.Green }) }
+    for choice in pending.choices { if !choice.once || !choice.refuses { list.push(choice_offer(w,choice)) } }
+    list.push(decline_offer(w))
     for choice in pending.choices { if choice.once && choice.refuses { list.push(Offer { key:choice.key.clone(),label:choice.label.clone(),action:offered(choice.name),ink:.Error }) } }
-    list.push(Offer { key:"m",label:"More",action:.MoreOffers,ink:.Accent })
+    list.push(more_offer("More"))
     list
+}
+priv fn decline_offer(w: Workspace) -> Offer { Offer { key:"n",label:if engine.stops(w.a.requests[0]) { "Decline and stop" } else { "Decline" },action:.Decline,ink:.Error } }
+priv fn more_offer(label: str) -> Offer { Offer { key:"m",label:label.clone(),action:.MoreOffers,ink:.Accent } }
+// How many rows they take, with the one that turns to the card.
+priv fn offer_lines(list: Vec<Offer>,width: u64) -> u64 {
+    let all: Vec<Offer> = []
+    for one in list { all.push(one.clone()) }
+    all.push(Offer { key:REVIEW_KEY.clone(),label:"to review",action:.Reach,ink:.Accent })
+    place_offers(mut all,width)
+}
+// These have a place in the first group, however small the window is.
+priv fn always_offered(action: paint.Action) -> bool { action == .Allow || action == .Decline || action == .MoreOffers }
+priv fn first_offers(all: Vec<Offer>,others: u64) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    let n = 0u64
+    for one in all {
+        if !always_offered(one.action) {
+            n += 1
+            if n > others { continue }
+        }
+        out.push(one.clone())
+    }
+    out
+}
+// The choices in groups of at most so many rows. Each press of More shows the
+// next one. The last has what looks at the request without answering it.
+priv fn offer_groups(w: Workspace,width: u64,lines: u64) -> Vec<Vec<Offer>> {
+    let all = answer_offers(w)
+    let others = all.len()
+    while others > 0 && offer_lines(first_offers(all,others),width) > lines { others -= 1 }
+    let groups: Vec<Vec<Offer>> = []
+    groups.push(first_offers(all,others))
+    let group: Vec<Offer> = []
+    let n = 0u64
+    for one in all {
+        if always_offered(one.action) { continue }
+        n += 1
+        if n <= others { continue }
+        group.push(one.clone())
+        group.push(more_offer("More"))
+        let over = group.len() > 2 && offer_lines(group,width) > lines
+        group.truncate(group.len()-1)
+        if over {
+            group.truncate(group.len()-1)
+            group.push(more_offer("More"))
+            groups.push(std.mem.take(mut group))
+            group.push(one.clone())
+        }
+    }
+    if !group.is_empty() { group.push(more_offer("More")); groups.push(move group) }
+    let last: Vec<Offer> = []
+    last.push(Offer { key:"r",label:"Raw request",action:.ApprovalRaw,ink:.Accent })
+    if can_delegate(w) { last.push(Offer { key:"v",label:"${engine.TASK_APPROVALS}…",action:.Reviewer,ink:.Accent }) }
+    last.push(more_offer("Back"))
+    groups.push(move last)
+    groups
+}
+// After the last group the first one comes back.
+priv fn next_offers(mut w: Workspace) {
+    let next = if w.more_offers { paint.max(1,w.guard.group)+1 } else { 1u64 }
+    w.more_offers = next < paint.max(2,w.guard.groups)
+    w.guard.group = if w.more_offers { next } else { 0 }
+}
+priv fn has_offer(list: Vec<Offer>,action: paint.Action) -> bool {
+    for one in list { if one.action == action { return true } }
+    false
+}
+// Until the end was on screen, nothing that allows something is offered.
+priv fn RequestView.offer(mut v: RequestView,w: Workspace,width: u64,lines: u64,unread: bool) {
+    v.offers = []
+    v.hidden = []
+    v.groups = 2
+    if w.raw_approval {
+        v.offers.push(Offer { key:"r",label:"Back",action:.ApprovalRaw,ink:.Accent })
+        v.offers.push(decline_offer(w))
+        return
+    }
+    let groups = offer_groups(w,width,lines)
+    let last = groups.len()-1
+    let at = if !w.more_offers { 0u64 } else if unread { last } else { paint.min(paint.max(1,w.guard.group),last) }
+    if unread && at == 0 { v.offers.push(Offer { key:"PgDn",label:"Read more",action:.More,ink:.Gold }) }
+    // What allows or lasts comes before Decline.
+    let shown = !unread || at > 0
+    for one in groups[at] {
+        if one.action == .Decline { shown = true }
+        if shown { v.offers.push(one.clone()) }
+    }
+    if unread && at == 0 { return }
+    if !unread { v.groups = groups.len() }
+    for group in groups {
+        for one in group {
+            if answers_request(one.action) && one.action != .Decline && !has_offer(v.offers,one.action) { v.hidden.push(one.action.name()) }
+        }
+    }
 }
 
 priv fn place_offers(mut list: Vec<Offer>,width: u64) -> u64 {
@@ -191,6 +278,7 @@ priv fn RequestView.fit(mut v: RequestView,fixed: u64,limit: u64) {
     // Blank rows go first when there is little room.
     let wanted = v.rows.len()+fixed
     v.space = if wanted+4 <= limit { 4 } else if wanted+2 <= limit || limit >= 14 { 2 } else if limit >= 9 { 1 } else { 0 }
+    v.space = paint.min(v.space,paint.sub(limit,fixed+1))
     // Options stand clear of the question instead of their own editor.
     if v.pad > 0 && v.space >= 4 {
         let _ = v.rows.insert(v.asked,paint.Row { spacer:true }) ?? {}
@@ -213,6 +301,9 @@ priv fn idle_offers(w: Workspace,list: Vec<Offer>) -> Vec<Offer> {
     out
 }
 
+// Rows for choices that even the smallest window has.
+const LEAST_OFFERS: u64 = 4
+
 // Measures the request before drawing it, so a docked card can take its rows
 // from the conversation. Choices that allow something appear only once the
 // end has been read, but their rows are always reserved.
@@ -220,7 +311,7 @@ priv fn request_view(w: Workspace,width: u64,limit: u64) -> RequestView {
     let inner = width-4
     let pending = w.a.requests[0]
     let v = if engine.asking(w.a) { question_view(w,inner) } else {
-        RequestView { title:if w.raw_approval { "Raw request" } else { pending.title.clone() },rows:approval_rows(pending,inner,w.raw_approval),offers:approval_offers(w,false),
+        RequestView { title:if w.raw_approval { "Raw request" } else { pending.title.clone() },rows:approval_rows(pending,inner,w.raw_approval),
             status:if !w.a.hint.is_empty() && w.a.hint != engine.REVIEW_ON { w.a.hint.clone() }
                 else if w.a.reviewers.updating { "Updating approvals…" }
                 else { review_note(w.a) } }
@@ -230,13 +321,15 @@ priv fn request_view(w: Workspace,width: u64,limit: u64) -> RequestView {
     v.editor = if v.question { paint.min(3,composer.wrap(w.answer,paint.max(1,inner-paint.max(2,v.pad)-1)).rows.len()) } else { 0 }
     if v.picked { v.editor = 1 }
     v.away = w.passive || !taking(w)
+    let note = if v.status.is_empty() { 0u64 } else { 1u64 }
+    // The title, a status and a few rows to read keep their place.
+    let lines = paint.max(LEAST_OFFERS,paint.sub(limit,v.head+note+3))
+    if !v.question { v.offer(w,inner,lines,w.more_offers && !w.guard.read) }
     // Turning to the card must not change its height.
     let all = idle_offers(w,v.offers)
     v.foot = paint.max(place_offers(mut v.offers,inner),place_offers(mut all,inner))
-    v.fit(v.head+v.editor+v.foot+(if v.status.is_empty() { 0u64 } else { 1u64 }),limit)
-    if !v.question && !w.guard.read && w.a.request_scroll < paint.sub(v.rows.len(),v.body) {
-        v.offers = approval_offers(w,true)
-    }
+    v.fit(v.head+v.editor+v.foot+note,limit)
+    if !v.question && !w.guard.read && w.a.request_scroll < paint.sub(v.rows.len(),v.body) { v.offer(w,inner,lines,true) }
     if v.away { v.offers = idle_offers(w,v.offers) }
     let _ = place_offers(mut v.offers,inner)
     v
@@ -319,13 +412,20 @@ priv fn draw_request(mut s: paint.Scene,mut w: Workspace,v: RequestView,x: u64,y
     let bottom = y+v.height-(if v.space >= 3 { 1u64 } else { 0u64 })
     at = bottom-v.foot
     if !v.status.is_empty() { s.put(left,at-1,inner,v.status,.Gold,.Panel) }
-    for offer in v.offers { draw_offer(mut s,offer,left,at) }
+    let places = ""
+    for offer in v.offers {
+        draw_offer(mut s,offer,left,at)
+        if !v.question && answers_request(offer.action) { places.push("${offer.action.name()} ${left+offer.x} ${at+offer.line}\n") }
+    }
+    if places != w.guard.places { w.guard.places = move places; w.guard.moved = w.guard.clock }
+    w.guard.groups = v.groups
+    w.guard.hidden = v.hidden.clone()
 }
 
 priv fn request_dialog(mut s: paint.Scene,mut w: Workspace) {
     let width = if w.request_full { paint.min(paint.COLUMN,s.cols-4) } else { dialog_width(s.cols,84,104) }
     let v = request_view(w,width-2,s.rows-4)
-    let h = v.height+2
+    let h = paint.min(v.height+2,s.rows)
     modal(mut s,width,h,if engine.asking(w.a) { "Question" } else { "Approval" },false,animated(w))
     draw_request(mut s,mut w,v,(s.cols-width)/2+1,(s.rows-h)/2+1,width-2)
 }

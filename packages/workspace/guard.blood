@@ -36,6 +36,15 @@ priv struct Guard {
     wider_at: u64 = 0
     // The end of the formatted details has been on screen.
     read: bool = false
+    // Where the last frame put the answers to an approval, and since when they
+    // stand there.
+    places: str = ""
+    moved: u64 = 0
+    // A small window shows the choices in groups. This is the one behind More,
+    // how many there are, and the choices that only another one has.
+    group: u64 = 0
+    groups: u64 = 0
+    hidden: Vec<str> = []
 }
 
 priv fn front_request(w: Workspace) -> str { if w.a.requests.is_empty() { "" } else { w.a.requests[0].id.clone() } }
@@ -46,6 +55,14 @@ priv fn ready(w: Workspace) -> bool {
     if w.a.requests.is_empty() || w.guard.clock == 0 { return true }
     w.guard.id == w.a.requests[0].id && w.guard.clock >= w.guard.from+QUIET
 }
+
+// Whether a click may answer an approval, also when it has the keyboard. The
+// second half of a double click must not answer what took the place of the
+// first, as Allow does after Read more.
+priv fn settled(w: Workspace) -> bool { ready(w) && (w.guard.clock == 0 || w.guard.clock >= w.guard.moved+QUIET) }
+priv fn answers_request(action: paint.Action) -> bool { action == .Allow || action == .Decline || action == .Cancel || (action is .Choice(_)) }
+// The frame has this choice in a group that is not on screen.
+priv fn hidden_choice(w: Workspace,name: str) -> bool { w.guard.id == front_request(w) && w.guard.hidden.contains(name) }
 
 // The request keeps the keyboard until it is answered or left. What had it
 // before stays open below and gets it back.
@@ -64,6 +81,8 @@ priv fn leave_request(mut w: Workspace) {
     w.request_full = false
     w.raw_approval = false
     w.more_offers = false
+    // The answer stays. Whether to discard it is asked again next time.
+    w.skip_confirm = false
 }
 // Nothing is being written that a question could take the next words of.
 priv fn idle_keyboard(w: Workspace) -> bool {

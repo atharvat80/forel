@@ -62,6 +62,71 @@ def wider_click(binary, home):
         leave(t)
 
 
+def double_click(binary, home):
+    """The second click of two must not allow what the first one revealed."""
+    codex = Codex(home, threads=dict(main=dict(turns=TALK)))
+    with Terminal([binary, "resume", "main"], codex.env, columns=100, rows=24) as t:
+        t.see("Reply to Third")
+        t.idle()
+        t.send("start\r")
+        t.see("Working")
+        command = "\n".join(f"echo line-{i}" for i in range(14))
+        ask(
+            codex,
+            "one",
+            threadId="main",
+            turnId="live",
+            itemId="i",
+            command=command,
+            availableDecisions=["accept", "decline"],
+        )
+        at = place(t.see("Read more"), "Read more")
+        for _ in range(2):
+            t.click(*at)
+            time.sleep(0.1)
+        screen = t.see("Allow once")
+        time.sleep(0.3)
+        assert not answers(codex, "one")
+        # Once it has been there for a while, a click means it.
+        time.sleep(1.2)
+        t.click(*place(screen, "Allow once"))
+        t.until(lambda s: answers(codex, "one"))
+        assert answers(codex, "one") == [dict(decision="accept")]
+        leave(t)
+
+
+def many_choices(binary, home):
+    """More choices than the smallest window has rows for wait behind More."""
+    codex = Codex(home, threads=dict(main=dict(turns=TALK)))
+    with Terminal([binary, "resume", "main"], codex.env, columns=36, rows=13) as t:
+        t.see("Ask Codex")
+        t.send("start\r")
+        t.see("Working")
+        rules = [dict(acceptWithExecpolicyAmendment=dict(execpolicy_amendment=["echo", str(i)])) for i in range(3)]
+        choices = ["accept", "acceptForSession", *rules, "decline", "cancel"]
+        ask(codex, "one", threadId="main", turnId="live", itemId="i", command="echo hello", availableDecisions=choices)
+        t.see("Ctrl-X q")
+        t.send("\x18q")
+        t.see("Read more")
+        for _ in range(8):
+            if "Allow once" not in t.screen():
+                t.send("\x1b[6~")
+                time.sleep(0.1)
+        t.see("Allow once")
+        t.send("m")
+        t.see("m More", absent="Allow once")
+        # What is out of sight takes no key.
+        t.send("y")
+        time.sleep(0.3)
+        assert not answers(codex, "one")
+        t.send("\x1b")
+        t.see("Allow once")
+        t.send("y")
+        t.until(lambda s: answers(codex, "one"))
+        assert answers(codex, "one") == [dict(decision="accept")]
+        leave(t)
+
+
 def typed_words(binary, home):
     """A message written beside an approval is a message, however it is typed."""
     codex = Codex(home, threads=dict(main=dict(turns=TALK)))
@@ -203,6 +268,8 @@ def access_taken_away(binary, home):
 
 cases = [
     (wider_click, "a wider approval takes two clicks"),
+    (double_click, "a double click on Read more allows nothing"),
+    (many_choices, "choices that do not fit a small window wait behind More"),
     (typed_words, "a message begun beside an approval answers nothing"),
     (refused_access, "a refused permission change keeps the queue back"),
     (outside_settings, "settings changed elsewhere are used by the next turn"),

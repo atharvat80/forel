@@ -332,7 +332,7 @@ priv fn view_request(mut w: Workspace,action: str) -> bool {
         w.a.request_end = w.a.request_scroll+1
         return true
     }
-    if action == "more-offers" && !w.a.requests.is_empty() { w.more_offers = !w.more_offers; return true }
+    if action == "more-offers" && !w.a.requests.is_empty() { next_offers(mut w); return true }
     if action == "reviewer" && can_delegate(w) && w.request_id == w.a.requests[0].id {
         w.more_offers = false
         remote(mut w,"reviewers","",engine.TASK_APPROVALS)
@@ -398,7 +398,7 @@ priv fn refuse_key(mut w: Workspace,k: tui.KeyEvent) {
     if k.kind != terminal.KEY_PRESS { return }
     let escape = k.code == terminal.KEY_ESCAPE
     if escape && w.raw_approval { decide(mut w,"approval-raw"); return }
-    if escape && w.more_offers { decide(mut w,"more-offers"); return }
+    if escape && w.more_offers { w.more_offers = false; return }
     if escape && awaits_approval(w) { leave_request(mut w); return }
     decide(mut w,"decline")
     if !escape { only_stop(mut w) }
@@ -433,12 +433,12 @@ priv fn approval_key(mut w: Workspace,c: u32) {
     else if c == 'r' { decide(mut w,"approval-raw") }
     else if c == 'm' { decide(mut w,"more-offers") }
     else if c == 'v' { decide(mut w,"reviewer") }
-    else if c == 'y' { decide(mut w,"allow") }
+    else if c == 'y' { if !hidden_choice(w,"allow") { decide(mut w,"allow") } }
     // Another key confirms, because a held one can look like a second press.
     else if c == terminal.KEY_ENTER {
         for choice in w.a.requests[0].choices.clone() { if wider_waits(w,choice.name) { decide(mut w,choice.name,true); return } }
     }
-    else { let name = extra_key(w,c); if !name.is_empty() && !wider_waits(w,name) { decide(mut w,name) } }
+    else { let name = extra_key(w,c); if !name.is_empty() && !hidden_choice(w,name) && !wider_waits(w,name) { decide(mut w,name) } }
 }
 priv fn answer_key(mut w: Workspace, k: tui.KeyEvent) {
     let c = k.code
@@ -740,7 +740,7 @@ priv fn prefix_over(mut w: Workspace,k: tui.KeyEvent) -> bool {
     if (k.mods & terminal.MOD_CTRL) != 0 && c == 'x' { w.a.prefix = true; return true }
     if !w.a.prefix { return false }
     w.a.prefix = false
-    if k.kind != terminal.KEY_PRESS || c == terminal.KEY_ESCAPE || c != 'c' && chord_sends(w,c) { return true }
+    if k.kind != terminal.KEY_PRESS || c == terminal.KEY_ESCAPE || c != 'c' && !(c == 'q' && !w.a.requests.is_empty()) && chord_sends(w,c) { return true }
     if c != '?' && c != 'r' && c != 'l' && c != 'c' && !(c == 'q' && !w.a.requests.is_empty()) { w.feedback.open = false }
     prefix_action(mut w,c)
     true
@@ -943,7 +943,7 @@ priv fn paste_prompt(mut w: Workspace,move text: str) {
 pub fn paste(mut w: Workspace, raw: str) {
     let text = raw.replace("\r\n","\n").replace("\r","\n")
     if fixing(w) { land(mut w); close_fixes(mut w) }
-    if priority_menu(w) || w.skip_confirm || w.menu == VIEW_SOURCE_MENU { return }
+    if priority_menu(w) || w.skip_confirm && taking(w) || w.menu == VIEW_SOURCE_MENU { return }
     if !taking(w) { if engine.asking(w.a) { w.guard.from = w.guard.clock } }
     else {
         if engine.asking(w.a) { let _ = typed_over(mut w); let _ = w.answer.paste(text); w.a.answer = w.answer.text(); w.reveal_option = true }

@@ -46,7 +46,7 @@ priv fn prefix_hint(w: Workspace,width: u64) -> str {
     // The full help still lists toggle keys separately.
     for rank in 0u64..4 {
         for b in keys {
-            let submit = !send.is_empty() && send.contains("ctrl-x ${key_name(b.code,0)}")
+            let submit = !send.is_empty() && send.contains("ctrl-x ${key_name(b.code,0)}") && !(b.code == 'q' && !w.a.requests.is_empty())
             if !submit && b.side != side { continue }
             let priority = if submit { 0u64 } else if b.code == 'i' || b.code == 'b' && !w.sessions_visible { 1 }
                 else if b.code == 'p' || b.code == 'd' { 2 } else { 3 }
@@ -101,6 +101,8 @@ priv fn prefix_action(mut w: Workspace,c: u32) {
     if c == 'c' && on_notes(w) { send_notes(mut w); return }
     // These leave the request alone. The others go somewhere else.
     if !among("q z a f [ ]",key_name(c,0)) && c != terminal.KEY_UP && c != terminal.KEY_DOWN { leave_request(mut w) }
+    // The card names this key, so it wins over a Send that has the same one.
+    if c == 'q' && !w.a.requests.is_empty() { let _ = pane_key(mut w,c); return }
     if chord_sends(w,c) { if composing(w) { primary_action(mut w) }; return }
     if tool_key(mut w,c) || pane_key(mut w,c) { return }
     if c == '?' { shortcuts(mut w) }

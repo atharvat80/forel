@@ -73,7 +73,7 @@ priv fn shortcuts(mut w: Workspace) {
         list.push(session.Choice { label: halves[0].clone(), description: halves[1].clone() })
     }
     for b in bindings() {
-        list.push(session.Choice { label:"Ctrl-X ${b.key}",description:if chord_sends(w,b.code) { "Send" } else { b.name.clone() } })
+        list.push(session.Choice { label:"Ctrl-X ${b.key}",description:if chord_sends(w,b.code) && (b.code != 'q' || w.a.requests.is_empty()) { "Send" } else { b.name.clone() } })
     }
     open(mut w,SHORTCUTS_MENU,move list)
 }
