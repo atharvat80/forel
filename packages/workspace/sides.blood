@@ -81,6 +81,7 @@ priv fn launch(mut w: Workspace,mut d: Sides) {
     let chat = create(w.prefs.clone(),false)
     chat.term.mac = w.term.mac
     chat.term.cmd = w.term.cmd
+    chat.term.ctrl_enter = w.term.ctrl_enter
     chat.term.still = w.term.still
     chat.term.ground = w.term.ground
     chat.term.flat = w.term.flat

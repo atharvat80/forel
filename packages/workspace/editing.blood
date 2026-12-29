@@ -8,8 +8,7 @@ struct Transfer {
 
 priv fn editor_field(w: Workspace) -> str {
     if priority_menu(w) || w.skip_confirm { return "" }
-    if !w.a.requests.is_empty() && !ready(w) { if !typing_below(w) { return "" } }
-    else if !w.a.requests.is_empty() && reachable(w) || w.a.focus == .Confirm { return if engine.asking(w.a) { "answer-cursor" } else { "" } }
+    if taking(w) { return if engine.asking(w.a) { "answer-cursor" } else { "" } }
     if !w.menu.is_empty() || viewing(w) { return "" }
     if !w.feedback.writing.is_empty() { return "note-cursor" }
     if w.feedback.open { return "" }

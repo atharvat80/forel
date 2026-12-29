@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from host import Terminal
@@ -58,14 +59,10 @@ def exercise(binary, root):
         t.see("1 selected")
         t.send("iPrioritize correctness\r")
         t.see("Instructions added")
-        t.send("\r")
-        screen = t.see("Feedback: Keep scope small")
-        assert "Feedback: Leave this out" not in screen and len(turns()) == 1
-        t.send("\x1b")
-        t.see("1 selected", absent="Request a revised plan")
-        t.send("\r")
-        t.see("Request a revised plan")
-        t.send("\r")
+        t.see("Send comment")
+        t.send("s")
+        assert len(turns()) == 1
+        t.send("\x18c")
         # An amended plan is announced and never streams in full again.
         t.see("Updating…", absent="Working proposal")
         t.idle(absent="Updating…")
@@ -100,11 +97,8 @@ def exercise(binary, root):
         t.see("app.ts:1 (new)")
         t.send("reject feedback\r")
         t.see("Comment saved")
-        t.send("f")
-        t.see("1 selected")
-        t.send("\r")
-        t.see("Fix these issues")
-        t.send("\r")
+        t.see("Send comment")
+        t.send("\x1b[13;5u")
         t.see("Failed feedback")
         assert "app.ts:1 (new)" in turns()[-1]["input"][0]["text"]
         assert "Prioritize correctness" not in turns()[-1]["input"][0]["text"]
@@ -113,9 +107,13 @@ def exercise(binary, root):
         t.see("reject feedback")
         t.send("e\x15Handle empty input\r")
         t.see("Handle empty input", absent="reject feedback")
-        t.send("p")
-        t.see("Discuss in Plan mode")
-        t.send("\r")
+        t.send("\x1b")
+        t.see("Ask Codex")
+        t.send("/plan\r")
+        t.see("Describe your plan")
+        t.send("/comments\r")
+        t.see("Handle empty input")
+        t.send("\x18c")
         # An amended plan is announced and never streams in full again.
         t.see("Updating…", absent="Working proposal")
         t.idle(absent="Updating…")
@@ -201,10 +199,29 @@ def exercise(binary, root):
         t.send("Use the saved cursor\r")
         t.see("Comment saved")
         sample.write_text("return another_value\n")
-        t.send("r")
-        t.see("+ return another_value")
+        before = len(turns())
+        # Send reads the file again, and what it finds is not what the comment is about.
+        t.send("\x18c")
+        t.see("The line has changed")
+        screen = t.see("+ return another_value")
         t.send("f")
         t.see("Outdated")
+        t.send("\x1b")
+        t.see("+ return another_value")
+        # Comments had the tree read again. A line can be chosen after that.
+        time.sleep(0.5)
+        row = next(i for i, line in enumerate(screen.splitlines()) if "+ return another_value" in line)
+        t.click(screen.splitlines()[row].index("+ return another_value"), row)
+        t.send("c")
+        t.see("↵ Save")
+        t.send("Name it\r")
+        t.see("Comment saved")
+        assert len(turns()) == before
+        t.send("\x1b[13;5u")
+        t.until(lambda s: len(turns()) == before + 1)
+        text = turns()[-1]["input"][0]["text"]
+        assert "Name it" in text and "+return another_value" in text and "Use the saved cursor" not in text
+        t.see("Plan ready", absent="Working")
         t.send("\x11")
     legacy = Path(root, "legacy.json")
     old = Path(str(legacy) + ".plan-thread-1")

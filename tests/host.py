@@ -243,15 +243,17 @@ class Terminal:
                 return screen
         raise AssertionError(f"The screen never settled\n{self.screen()}")
 
+    def turn(self, showing=""):
+        """Give a request the keyboard once its card is there."""
+        offers = ("Allow once", "Decline", "↵ Next", "↵ Send", "Esc Skip", "Esc Later")
+        screen = self.until(lambda s: showing in s and any(k in s for k in offers))
+        if "Ctrl-X q to" in screen:
+            self.send("\x18q")
+            screen = self.until(lambda s: "Ctrl-X q to" not in s)
+        return screen
+
     def answer(self, keys, showing=""):
-        """Answer a request once its card accepts keys."""
-        self.until(
-            lambda s: (
-                showing in s
-                and any(k in s for k in ("Allow once", "Decline", "↵ Next", "↵ Send", "Esc Skip", "Esc Later"))
-                and "stop typing" not in s.lower()
-            )
-        )
+        self.turn(showing)
         for key in [keys] if isinstance(keys, (str, bytes)) else keys:
             self.send(key)
             time.sleep(0.35)

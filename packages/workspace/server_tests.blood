@@ -41,7 +41,7 @@ test "a form whose limits cannot be kept is the user's to refuse" {
         "{\"type\":\"string\",\"enum\":[\"long\"],\"maxLength\":2}"] {
         let b = form("{\"ok\":$field}")
         assert !engine.asking(b.w.a) && b.w.a.outbox.is_empty() && !has(b.draw(),"Accept")
-        b.tap('n')
+        b.settle('n')
         assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("decline")
     }
 }

@@ -69,7 +69,7 @@ test "instructions belong to the code or the plan they were written for" {
     b.tap(terminal.KEY_ESCAPE)
     page(mut b)
     b.note(5,"Keep it")
-    b.tap('s')
+    b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
     assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("Keep it") && !b.w.a.outbox[0].contains("Only for code")
     session.complete_turn(mut b.w.a,true)
     session.finish_turn(mut b.w.a)
@@ -124,15 +124,16 @@ test "a failed read of the working tree changes no comment" {
     revalidate(mut b.w)
     assert b.w.a.book.comments[0].checked && !b.w.a.book.comments[0].outdated
     // Nothing unverified is sent either.
-    preview_feedback(mut b.w,true)
-    assert b.w.a.focus != .Confirm && b.w.load.diff
+    b.w.feedback.open = true
+    b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert b.w.a.outbox.is_empty() && b.w.load.diff
 }
 
 test "only the comments being sent are locked" {
     let b = doc_bench()
     page(mut b)
     b.note(5,"Keep it")
-    b.tap('s')
+    b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
     assert b.w.a.sending
     b.w.a.busy = true
     b.w.a.entries.push(session.Entry { role:.Changes,key:"diff/t",text:TWO_FILES,turn:"t",status:.Completed })

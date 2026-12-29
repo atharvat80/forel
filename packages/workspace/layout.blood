@@ -19,7 +19,7 @@ priv fn hint_bar(mut s: paint.Scene,y: u64,text: str,left: u64 = 2,action: paint
 // A question or approval sits above the composer when there is room to keep
 // reading the conversation. Otherwise it is a dialog.
 priv fn docked(w: Workspace) -> bool {
-    !w.a.requests.is_empty() && !w.request_full && (w.a.focus == .Chat || beside(w) && w.a.focus != .Confirm) && !w.feedback.open && w.feedback.writing.is_empty() &&
+    !w.a.requests.is_empty() && !w.request_full && (w.a.focus == .Chat || beside(w)) && !w.feedback.open && (w.feedback.writing.is_empty() || beside(w)) &&
         w.menu.is_empty() && !viewing(w) && w.a.rows >= 18
 }
 
@@ -74,7 +74,7 @@ priv fn activity_line(mut s: paint.Scene,w: Workspace,x: u64,y: u64,width: u64,p
 // Keys that act on the draft. They share the footer, so typing never reflows
 // the composer.
 priv fn draft_keys(mut s: paint.Scene,w: Workspace,y: u64,edge: u64) -> u64 {
-    if w.passive || w.a.closing || w.a.focus != .Chat || !w.a.requests.is_empty() || !w.menu.is_empty() || fixing(w) { return edge }
+    if w.passive || w.a.closing || w.a.focus != .Chat || taking(w) || !w.menu.is_empty() || fixing(w) { return edge }
     let text = w.prompt.text()
     if draft_free(w) { return edge }
     let command = commands.is_command(text)
@@ -474,7 +474,7 @@ priv fn draw_history(mut s: paint.Scene,w: Workspace,cols: u64) {
 priv fn prompt_tip(w: Workspace,g: Stage,answering: bool,plan: bool,issue: str) -> str {
     if w.a.closing { return "Closing…" }
     if beside(w) && (w.a.focus == .Plan || w.a.focus == .Changes || w.a.focus == .Usage || w.a.focus == .File) && w.feedback.writing.is_empty() { return "Tab to reply…" }
-    if answering { return "Answer above to continue" }
+    if answering { return if engine.asking(w.a) { "Answer above to continue" } else { "Esc to write here…" } }
     if !issue.is_empty() { return queue_tip(w) }
     if !w.a.away.is_empty() { return "Nothing can be sent here" }
     if w.a.busy { return if key_for(w,"composer.queue").is_empty() { "Send now…" } else { "Send now or ${queue_tip(w)}" } }
@@ -586,9 +586,9 @@ priv fn conversation(mut s: paint.Scene, mut w: Workspace, cols: u64, bottom: u6
         s.button(2,w.chat_top-1,ui.tokens.fit(w.background,cols-4,.Right),.Sessions,if w.background.contains("input") { .Gold } else { .Muted },.Base)
     } else if w.preview_thread.is_empty() { pinned_prompt(mut s,w,cols) }
 
-    let focused = !w.passive && !w.a.closing && !w.team.open && w.a.focus == .Chat && w.menu.is_empty() && (w.a.requests.is_empty() || !ready(w)) && !w.find.open && !viewing(w)
+    let focused = !w.passive && !w.a.closing && !w.team.open && w.a.focus == .Chat && w.menu.is_empty() && !taking(w) && !w.find.open && !viewing(w)
     let fixes = !w.spell.plan && !w.spell.note && fixing(w)
-    draw_composer(mut s,mut w,g,plan,focused,fixes,prompt_tip(w,g,dock && w.guard.shown,plan is .Some(_),issue))
+    draw_composer(mut s,mut w,g,plan,focused,fixes,prompt_tip(w,g,dock && taking(w),plan is .Some(_),issue))
     chat_foot(mut s,w,g,above,margin,focused,hinted,bare,issue)
     if fixes { fix_list(mut s,w,w.prompt,g.y) }
 }
@@ -605,7 +605,7 @@ priv fn base_frame(mut w: Workspace, cols: u64, rows: u64) -> paint.Scene {
         return s
     }
     let bottom = if status_visible(w) || w.prefs_failed { rows-1 } else { rows }
-    let focus = if w.a.focus == .Confirm { w.previous } else { w.a.focus }
+    let focus = w.a.focus
     w.divider = 0
     // The page can go away while you comment on it. Your text stays, in Comments.
     if !w.feedback.writing.is_empty() && (!writing_here(w) || focus == .Chat && !beside(w)) { w.feedback.open = true }
@@ -648,14 +648,17 @@ priv fn dialogs(mut s: paint.Scene,mut w: Workspace) {
     s.hover = w.hover.clone()
     s.dragging = w.drag_track.clone()
     if priority_menu(w) { popup(mut s,mut w) }
-    else if !w.a.requests.is_empty() || w.a.focus == .Confirm { decision(mut s,mut w) }
+    else if taking(w) { request_dialog(mut s,mut w) }
     else if w.diagrams.expanded > 0 { diagram_view(mut s,mut w) }
     else if w.diagrams.images.expanded > 0 { image_view(mut s,mut w) }
     else if !w.menu.is_empty() { popup(mut s,mut w) }
 }
 
 pub fn frame(mut w: Workspace, cols: u64, rows: u64) -> paint.Scene {
+    begin_frame(mut w)
     let s = base_frame(mut w,cols,rows)
     dialogs(mut s,mut w)
+    request_notice(mut s,mut w)
+    end_frame(mut w)
     s
 }

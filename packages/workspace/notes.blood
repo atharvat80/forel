@@ -121,15 +121,18 @@ priv fn note_editor(mut s: paint.Scene,mut w: Workspace,x: u64,y: u64,width: u64
     for j in 0..height { s.put(x,y+j,1,"▌",if focused { .Accent } else { .Edge },.Panel) }
     let lines = composer.wrap(w.note,paint.max(1,paint.sub(width,3)))
     let extra = w.feedback.writing == "Instructions"
-    let tip = if extra { if extra_group(w) == CODE { "Instructions for all code comments…" } else { "Instructions for this plan’s comments…" } } else { "What should change here?" }
+    let tip = if extra { if w.feedback.group == CODE { "Instructions for all code comments…" } else { "Instructions for this plan’s comments…" } } else { "What should change here?" }
     let fixes = w.spell.note && fixing(w)
     if fixes { let at = w.spell.issues[w.spell.selected].offset; aim(mut w.note,lines,text,at) }
     composer.draw(mut s,mut w.note,lines,x+2,y,paint.max(1,paint.sub(width,3)),text,focused && !fixes,.Panel,.NoteCursor,w.spell.issues,tip,caret_word(w.spell))
     if height < 2 { return }
     let row = y+height-1
     s.shortcut(x+1,row," ↵ Save ",.NoteSave,.Green,.Panel)
-    s.shortcut(x+9,row," Esc Cancel ",.NoteCancel,.Text,.Panel)
-    let at = x+21
+    let at = x+9
+    let send = " ${send_key(w)} Send "
+    if width >= 48 { s.shortcut(at,row,send,.SendNotes,.Green,.Panel); at += paint.width(send) }
+    s.shortcut(at,row," Esc Cancel ",.NoteCancel,.Text,.Panel)
+    at += 12
     if !extra && w.feedback.index < w.a.book.comments.len() && at+8 <= x+width { s.button(at,row," Delete ",.NoteDelete,.Error,.Panel); at += 8 }
     let place = if extra || w.feedback.pending.side == "plan" { "" } else { location(w.a,w.feedback.pending) }
     let room = paint.sub(x+width,at+2)
@@ -153,30 +156,8 @@ priv fn note_bar(mut s: paint.Scene,w: Workspace,y: u64,rows: u64) {
 priv fn sendable(c: session.Comment,key: str,revision: u64) -> bool {
     c.side == "plan" && c.key == key && c.revision == revision && c.checked && !c.resolved && !c.outdated && !c.sent
 }
-priv fn note_count(w: Workspace,key: str,revision: u64) -> u64 {
-    let n = 0u64
-    for c in w.a.book.comments { if sendable(c,key,revision) { n += 1 } }
-    n
-}
 priv fn send_label(n: u64) -> str { if n == 1 { "Send comment" } else { "Send $n comments" } }
 
-// You wrote these on the plan and can see them there, so nothing is previewed.
-priv fn send_notes(mut w: Workspace) {
-    if w.view.draft { w.a.hint = locked(w); return }
-    if w.a.busy || w.a.sending { w.a.hint = "Finish the current turn first"; return }
-    if !w.a.ready || w.a.demo { w.a.hint = "Requires an idle live connection"; return }
-    if engine.settling(w.a) { w.a.hint = engine.SETTLING; return }
-    if !writable(w) { w.a.hint = "This plan is read-only"; return }
-    let key = w.view.key.clone()
-    let revision = w.view.revision
-    if note_count(w,key,revision) == 0 { w.a.hint = "Press c to comment on a line"; return }
-    let text = plan_source(w.a,key,revision)
-    if text.is_empty() { w.a.hint = "This version is unavailable"; return }
-    w.sent_extra = key.clone()
-    let prompt = revision_prompt(w,key,revision,text)
-    for c in mut w.a.book.comments { c.sent = sendable(c,key,revision) }
-    send_feedback(mut w,prompt,true)
-}
 // Comments that no plan on screen or above the composer shows any more.
 priv fn stray_notes(w: Workspace) -> u64 {
     let last = session.latest(w.a,.Plan)

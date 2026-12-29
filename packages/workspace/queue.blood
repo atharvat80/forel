@@ -185,7 +185,7 @@ priv fn deliver_queue(mut w: Workspace,shown: bool) {
     if choosing(w) { return }
     if w.a.queued[0].recover_only { session.pause_queue(mut w.a,"Edit recovered draft"); return }
     if w.a.queued[0].kind != composer_kind(w) { session.pause_queue(mut w.a,"Mode changed"); return }
-    if w.a.focus == .Editing || w.a.focus == .Confirm || !w.feedback.writing.is_empty() ||
+    if w.a.focus == .Editing || !w.feedback.writing.is_empty() ||
         w.menu == QUEUE_MENU || is_confirm(w.menu) {
         session.pause_queue(mut w.a,"Editing or confirming")
         w.a.hint = "Queue paused  /queue to resume"

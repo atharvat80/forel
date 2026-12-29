@@ -39,7 +39,7 @@ const PER_KEY: u64 = 30_000_000
 // The composer that a key would reach now, if one would.
 priv fn takes_paste(w: Workspace) -> bool {
     !w.a.closing && w.a.focus == .Chat && !w.passive && !w.pane_focus && !w.vim_normal && !w.a.prefix && !w.find.open && !w.team.open &&
-        w.menu.is_empty() && w.a.requests.is_empty() && w.feedback.writing.is_empty() && !w.feedback.open && !w.view.preview && !viewing(w) && !fixing(w)
+        w.menu.is_empty() && !taking(w) && w.feedback.writing.is_empty() && !w.feedback.open && !w.view.preview && !viewing(w) && !fixing(w)
 }
 
 priv fn typed(ev: terminal.Event) -> bool {

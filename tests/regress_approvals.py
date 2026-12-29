@@ -48,14 +48,59 @@ def wider_click(binary, home):
             command="make clean",
             availableDecisions=["accept", "acceptForSession", "decline"],
         )
-        screen = t.until(lambda s: "Allow this session" in s and "stop typing" not in s)
+        t.see("Allow this session")
+        # A card that has just appeared takes no clicks.
+        time.sleep(1.2)
+        screen = t.screen()
         t.click(*place(screen, "Allow this session"))
-        screen = t.see("again to confirm")
+        screen = t.see("↵ to confirm")
         assert not answers(codex, "one")
         time.sleep(0.4)
-        t.click(*place(screen, "again to confirm"))
+        t.click(*place(screen, "to confirm"))
         t.until(lambda s: answers(codex, "one"))
         assert answers(codex, "one") == [dict(decision="acceptForSession")]
+        leave(t)
+
+
+def typed_words(binary, home):
+    """A message written beside an approval is a message, however it is typed."""
+    codex = Codex(home, threads=dict(main=dict(turns=TALK)))
+    with Terminal([binary, "resume", "main"], codex.env, columns=100, rows=34) as t:
+        t.see("Reply to Third")
+        t.idle()
+        t.send("start\r")
+        t.see("Working")
+        choices = ["accept", "acceptForSession", "decline"]
+        ask(codex, "one", threadId="main", turnId="live", itemId="i", command="make clean", availableDecisions=choices)
+        for words in ["yellow", "my plan", "apply it", "no, wait"]:
+            t.see("Ctrl-X q to review")
+            for letter in words:
+                t.send(letter)
+                time.sleep(0.08)
+            t.see(words)
+            time.sleep(1.2)
+            assert not answers(codex, "one"), words
+            for _ in words:
+                t.send("\x7f")
+            t.see("Ctrl-X q to review", absent=words)
+        t.send("half a message")
+        # Holding a key is no second step.
+        t.answer("a")
+        for _ in range(40):
+            t.send("a")
+            time.sleep(0.03)
+        t.see("↵ to confirm")
+        assert not answers(codex, "one")
+        t.send("\x1b")
+        t.see("y Allow once", absent="to confirm")
+        t.send("\x1b")
+        t.see("Ctrl-X q to review")
+        t.send("y")
+        t.see("half a messagey")
+        assert not answers(codex, "one")
+        t.answer("y")
+        t.until(lambda s: answers(codex, "one"))
+        assert answers(codex, "one") == [dict(decision="accept")]
         leave(t)
 
 
@@ -158,6 +203,7 @@ def access_taken_away(binary, home):
 
 cases = [
     (wider_click, "a wider approval takes two clicks"),
+    (typed_words, "a message begun beside an approval answers nothing"),
     (refused_access, "a refused permission change keeps the queue back"),
     (outside_settings, "settings changed elsewhere are used by the next turn"),
     (access_taken_away, "access taken away elsewhere stays away"),

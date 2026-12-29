@@ -36,7 +36,7 @@ def limited_form(binary, home):
         schema = dict(type="object", required=["count", "name"], properties=fields)
         ask(codex, 70, "mcpServer/elicitation/request", **form, requestedSchema=schema)
         t.see("From 1 to 5")
-        t.see("↵ Next", absent="stop typing")
+        t.see("↵ Next", absent="Ctrl-X q to")
         t.send("42\r")
         t.see("At most 5")
         assert not replies(codex)

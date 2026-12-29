@@ -6,6 +6,8 @@ priv fn fixture() -> Workspace {
     w.a.launched = w.a.project.clone()
     w
 }
+// Turns to the request in front.
+priv fn turn_to(mut w: Workspace) { press(mut w,'x',terminal.MOD_CTRL); press(mut w,'q') }
 priv fn press(mut w: Workspace, c: u32, mods: u8 = 0) {
     key(mut w,tui.KeyEvent { code: c,mods })
 }
@@ -178,6 +180,7 @@ test "approval requires explicit review, paste cannot choose or confirm" {
     w.a.requests.push(session.Pending { id: "1", title: "Command?", details: paint.repeat("echo hello\n",42) })
     sync(mut w)
     let _ = frame(mut w,80,24)
+    turn_to(mut w)
     press(mut w,'y')
     assert w.a.outbox.is_empty()
     w.a.request_scroll = w.a.request_end

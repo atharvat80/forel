@@ -95,7 +95,7 @@ priv fn approval_rows(pending: session.Pending,width: u64,raw: bool) -> Vec<pain
 
 // Questions and approvals share one card: what is asked, the details, then
 // every key that answers it.
-priv struct Offer { key: str, label: str, action: paint.Action, ink: paint.Ink, off: bool = false, x: u64 = 0, line: u64 = 0 }
+priv struct Offer { key: str, label: str, action: paint.Action, ink: paint.Ink, off: bool = false, idle: bool = false, x: u64 = 0, line: u64 = 0 }
 priv struct RequestView {
     title: str = ""
     rows: Vec<paint.Row> = []
@@ -113,6 +113,8 @@ priv struct RequestView {
     pad: u64 = 0
     editor: u64 = 0
     picked: bool = false
+    // Rows for its choices, whether or not it has the keyboard.
+    foot: u64 = 0
     away: bool = false
 }
 
@@ -121,7 +123,9 @@ priv struct RequestView {
 priv fn offered(name: str) -> paint.Action { if name == "cancel" { .Cancel } else { .Choice(name.clone()) } }
 priv fn choice_offer(w: Workspace,choice: session.Decision) -> Offer {
     let again = wider_waits(w,choice.name)
-    Offer { key:choice.key.clone(),label:if again { "again to confirm" } else { literal_line(choice.label) },
+    let label = literal_line(choice.label)
+    // It keeps its width, so a second click is still on it.
+    Offer { key:if again { "↵" } else { choice.key.clone() },label:if again { "to confirm${paint.repeat(" ",paint.sub(paint.width(label),10))}" } else { label },
         action:offered(choice.name),ink:if again { .Gold } else if choice.refuses { .Error } else { .Accent } }
 }
 priv fn approval_offers(w: Workspace,unread: bool) -> Vec<Offer> {
@@ -197,10 +201,16 @@ priv fn RequestView.fit(mut v: RequestView,fixed: u64,limit: u64) {
     v.height = paint.min(paint.max(limit,fixed+v.space+1),wanted+v.space)
     v.body = v.height-fixed-v.space
 }
-priv fn reach_offer(w: Workspace) -> Offer {
-    let editing = !w.passive && w.a.focus == .Editing
-    Offer { key:if editing { "Save or cancel" } else if w.passive { w.reach.clone() } else { "Tab" },
-        label:if editing { "your edit to answer" } else { "to answer" },action:.Reach,ink:.Accent }
+// Until the user turns to the request, its keys would go somewhere else. The
+// choices stay for the pointer, at the same place, so a second click never
+// lands on another one. After them stands how to turn to it.
+priv fn idle_offers(w: Workspace,list: Vec<Offer>) -> Vec<Offer> {
+    let elsewhere = w.passive && w.reach != REVIEW_KEY
+    let question = engine.asking(w.a)
+    let out: Vec<Offer> = []
+    if !elsewhere { for offer in list { let one = offer.clone(); one.idle = true; one.off = one.off || !ready(w) && one.action != .More; out.push(move one) } }
+    out.push(Offer { key:if elsewhere { w.reach.clone() } else { REVIEW_KEY },label:if question || elsewhere { "to answer" } else { "to review" },action:.Reach,ink:.Accent })
+    out
 }
 
 // Measures the request before drawing it, so a docked card can take its rows
@@ -219,28 +229,21 @@ priv fn request_view(w: Workspace,width: u64,limit: u64) -> RequestView {
     v.head = if v.title.is_empty() { 0 } else { 1 }
     v.editor = if v.question { paint.min(3,composer.wrap(w.answer,paint.max(1,inner-paint.max(2,v.pad)-1)).rows.len()) } else { 0 }
     if v.picked { v.editor = 1 }
-    let lines = place_offers(mut v.offers,inner)
-    v.fit(v.head+v.editor+lines+(if v.status.is_empty() { 0u64 } else { 1u64 }),limit)
+    v.away = w.passive || !taking(w)
+    // Turning to the card must not change its height.
+    let all = idle_offers(w,v.offers)
+    v.foot = paint.max(place_offers(mut v.offers,inner),place_offers(mut all,inner))
+    v.fit(v.head+v.editor+v.foot+(if v.status.is_empty() { 0u64 } else { 1u64 }),limit)
     if !v.question && !w.guard.read && w.a.request_scroll < paint.sub(v.rows.len(),v.body) {
         v.offers = approval_offers(w,true)
-        let _ = place_offers(mut v.offers,inner)
     }
-    // Keys that would go somewhere else are not offered here.
-    v.away = w.passive || !reachable(w)
-    if v.away {
-        v.offers = [reach_offer(w)]
-        let _ = place_offers(mut v.offers,inner)
-    } else if !ready(w) { for offer in mut v.offers { if offer.action != .More { offer.off = true } } }
+    if v.away { v.offers = idle_offers(w,v.offers) }
+    let _ = place_offers(mut v.offers,inner)
     v
 }
 
 // Where you are in a set of questions, or how many requests are waiting.
-priv fn request_progress(mut s: paint.Scene,w: Workspace,right: u64,y: u64,wait: bool) -> u64 {
-    if wait {
-        let text = if s.cols < 70 { "Stop typing" } else { "Ready when you stop typing" }
-        s.put(right-paint.width(text),y,paint.width(text),text,.Gold,.Panel)
-        return paint.width(text)
-    }
+priv fn request_progress(mut s: paint.Scene,w: Workspace,right: u64,y: u64) -> u64 {
     if !engine.asking(w.a) {
         let n = w.a.requests.len()
         if n < 2 { return 0 }
@@ -270,8 +273,8 @@ priv fn draw_offer(mut s: paint.Scene,offer: Offer,left: u64,top: u64) {
     let bg = paint.surface(over,.Panel)
     let x = left+offer.x
     let y = top+offer.line
-    if offer.off { s.put(x,y,n,offer.key,.Muted,bg) }
-    else if offer.key == "Save or cancel" { s.put(x,y,n,offer.key,offer.ink,bg,true) }
+    if offer.idle { s.put(x,y,n,"",.Muted,bg) }
+    else if offer.off { s.put(x,y,n,offer.key,.Muted,bg) }
     else { s.keycap(x,y,n,offer.key,offer.ink,bg) }
     s.put(x+n,y,1," ",.Text,bg)
     s.put(x+n+1,y,paint.width(offer.label),offer.label,if offer.off { .Muted } else if offer.ink == .Accent { .Text } else { .Bright },bg)
@@ -281,15 +284,18 @@ priv fn draw_request(mut s: paint.Scene,mut w: Workspace,v: RequestView,x: u64,y
     begin_guard(mut w)
     w.guard.drawn = true
     w.guard.shown = ready(w)
+    w.guard.card = w.guard.id.clone()
+    w.guard.top = y
+    w.guard.bottom = y+v.height
     s.fill(x,y,width,v.height,.Panel)
-    s.hit(x,y,width,.Inside,0,v.height)
+    s.hit(x,y,width,if v.away { .Reach } else { .Inside },0,v.height)
     for i in 0..v.height { s.put(x,y+i,1,"▌",if v.away { .Edge } else { .Gold },.Panel) }
     let inner = width-4
     let left = x+2
     let at = y+(if v.space >= 3 { 1u64 } else { 0u64 })
     if v.head > 0 {
-        let used = request_progress(mut s,w,x+width-2,at,!v.away && !w.guard.shown)
-        s.put(left,at,paint.sub(inner,used+2),v.title,if v.away { .Muted } else { .Gold },.Panel,!v.away)
+        let used = request_progress(mut s,w,x+width-2,at)
+        s.put(left,at,paint.sub(inner,used+2),v.title,if w.passive { .Muted } else { .Gold },.Panel,!w.passive)
         at += 1
     }
     // A question belongs to its title. An approval's command stands apart.
@@ -311,7 +317,7 @@ priv fn draw_request(mut s: paint.Scene,mut w: Workspace,v: RequestView,x: u64,y
         at += v.editor
     }
     let bottom = y+v.height-(if v.space >= 3 { 1u64 } else { 0u64 })
-    at = bottom-(v.offers[v.offers.len()-1].line+1)
+    at = bottom-v.foot
     if !v.status.is_empty() { s.put(left,at-1,inner,v.status,.Gold,.Panel) }
     for offer in v.offers { draw_offer(mut s,offer,left,at) }
 }

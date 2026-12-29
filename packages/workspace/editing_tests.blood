@@ -163,6 +163,7 @@ test "question, plan and comment selections are isolated from the chat draft" {
     let q = session.Question { id:"q",question:"What next?",isSecret:.None,options:.None }
     w.a.requests.push(session.Pending { id:"1",title:"Question",details:"",questions:[move q] })
     sync(mut w)
+    turn_to(mut w)
     paste(mut w,"Answer now")
     let s = frame(mut w,80,26)
     let x = w.answer.x

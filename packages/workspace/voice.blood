@@ -59,7 +59,12 @@ priv fn voice_key(mut w: Workspace,mut d: Sides,ev: terminal.Event,now: u64) -> 
         return false
     }
     // The terminal says whether it is going to report releases.
-    if ev is .KittyFlags { flags } { if (flags & 2) != 0 { w.talk.releases = true }; return false }
+    if ev is .KittyFlags { flags } {
+        if (flags & 2) != 0 { w.talk.releases = true }
+        // Whoever answers this also reports Ctrl with Enter.
+        each_mut(mut w,mut d) { one => one.term.ctrl_enter = true }
+        return false
+    }
     let terminal.Event.Key { code,mods,kind,.. } = ev else { return false }
     if kind == terminal.KEY_RELEASE { w.talk.releases = true }
     if code != VOICE_KEY && code != TALK_KEY || mods != 0 { return false }

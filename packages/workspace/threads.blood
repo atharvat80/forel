@@ -161,6 +161,7 @@ priv fn next_workspace(mut w: Workspace,mut d: Sides) -> Workspace {
     d.serial += 1
     next.term.mac = w.term.mac
     next.term.cmd = w.term.cmd
+    next.term.ctrl_enter = w.term.ctrl_enter
     next.term.still = w.term.still
     next.a.keys_asked = w.a.keys_asked
     next.term.ground = w.term.ground

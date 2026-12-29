@@ -205,6 +205,7 @@ test "wider approvals need an offer and a plain key press" {
     let w = talk()
     w.a.requests.push(approval("1",false))
     sync(mut w)
+    turn_to(mut w)
     let s = frame(mut w,120,36)
     assert docked(w) && reads(s,"pnpm test --all") && has(s,"Third question")
     press(mut w,'a')
@@ -215,6 +216,7 @@ test "wider approvals need an offer and a plain key press" {
     for (c,result) in cases {
         w.a.requests.push(approval("$result",true))
         sync(mut w)
+        turn_to(mut w)
         let s = frame(mut w,120,36)
         assert has(s,"Allow for this session")
         key(mut w,tui.KeyEvent { code:c,kind:terminal.KEY_REPEAT })
@@ -222,8 +224,10 @@ test "wider approvals need an offer and a plain key press" {
         paste(mut w,"$result")
         assert w.a.requests.len() == 1
         press(mut w,c)
-        assert w.a.requests.len() == 1 && has(frame(mut w,120,36),"again to confirm")
+        assert w.a.requests.len() == 1 && has(frame(mut w,120,36),"to confirm")
         press(mut w,c)
+        assert w.a.requests.len() == 1
+        press(mut w,terminal.KEY_ENTER)
         assert w.a.requests.is_empty() && w.a.outbox[w.a.outbox.len()-1].contains(result)
     }
 }

@@ -1,18 +1,19 @@
 namespace desk
 
-// The answers to a request, and what can be reached while it waits.
-priv fn request_click(mut w: Workspace,hit: paint.Hit) -> bool {
+// Whether the pointer is on the card of the request, or anywhere in its dialog.
+priv fn on_card(w: Workspace,hit: paint.Hit) -> bool {
+    if w.a.requests.is_empty() || w.guard.card != w.a.requests[0].id { return false }
+    !docked(w) || hit.y >= w.guard.top && hit.y < w.guard.bottom && (w.divider == 0 || hit.x < w.divider)
+}
+// Any click on the card turns to it, like Ctrl-X q. One on a choice answers.
+priv fn request_click(mut w: Workspace,hit: paint.Hit) {
     let action = hit.action
-    if action == .CopyAnswer && engine.asking(w.a) { copy_answers(mut w); return true }
-    let shared = action == .Fold || action == .Summary || action == .Pin || action == .Stop
-    let harmless = shared || action == .More || action == .MoreOffers || action == .ApprovalRaw
-    if !ready(w) && !harmless { return true }
-    if docked(w) && action is .Team(_) { team_click(mut w,hit); return true }
-    if engine.asking(w.a) && question_click(mut w,action,hit.index) { return true }
-    let reading = shared || action == .ShowAgents || action == .ShowAgent || action is .Team(_)
-    if docked(w) && reading { return false }
+    if action == .CopyAnswer && engine.asking(w.a) { copy_answers(mut w); return }
+    // A new card can appear under the pointer between two clicks.
+    if !ready(w) && !taking(w) && action != .More { return }
+    if !taking(w) { focus_request(mut w) }
+    if action == .Reach || engine.asking(w.a) && question_click(mut w,action,hit.index) { return }
     decide(mut w,action.name())
-    true
 }
 priv fn question_click(mut w: Workspace,action: paint.Action,i: u64) -> bool {
     if action == .Answer { pick_answer(mut w,i); return true }
@@ -46,6 +47,7 @@ priv fn menu_click(mut w: Workspace,action: paint.Action,i: u64) {
 }
 priv fn writing_click(mut w: Workspace,action: paint.Action) {
     if action == .NoteSave { save_note(mut w) }
+    else if action == .SendNotes { send_notes(mut w) }
     else if action == .NoteDelete { w.feedback.selected = w.feedback.index; annotation(mut w,"delete") }
     else if action == .NoteCancel { key(mut w,tui.KeyEvent { code: terminal.KEY_ESCAPE }) }
     else { w.a.hint = "Save or cancel your comment first" }
@@ -53,13 +55,12 @@ priv fn writing_click(mut w: Workspace,action: paint.Action) {
 priv fn feedback_click(mut w: Workspace,action: paint.Action,i: u64) {
     if action == .BackDoc { w.feedback.open = false }
     else if action == .Feedback(.Plan) || action == .Feedback(.Diff) { open_review_target(mut w,action == .Feedback(.Plan)) }
-    else if action == .KeepGroup { keep_group(mut w) }
     else if action == .Feedback(.Item) || action == .Feedback(.Toggle) {
         if w.feedback.selected != i { w.feedback.scroll = 0 }
         w.feedback.selected = i
         if action == .Feedback(.Toggle) { annotation(mut w,"check") }
     }
-    else if action == .Fix || action == .Discuss { preview_feedback(mut w,action == .Fix) }
+    else if action == .SendNotes { send_notes(mut w) }
     else { annotation(mut w,action.name()) }
 }
 priv fn editing_click(mut w: Workspace,action: paint.Action) {
@@ -147,8 +148,8 @@ priv fn click(mut w: Workspace, hit: paint.Hit, x: u64) {
     // The microphone can be turned off whatever else is open.
     if action == .VoiceMute { switch_mute(mut w); return }
     if action == .VoiceStop { voice_command(mut w,"stop"); return }
-    if action == .Reach { focus_doc(mut w,false); return }
-    if !priority_menu(w) && (!w.a.requests.is_empty() && reachable(w) || w.a.focus == .Confirm) && request_click(mut w,hit) { return }
+    if !priority_menu(w) && on_card(w,hit) { request_click(mut w,hit); return }
+    if action == .Reach { focus_request(mut w); return }
     if action is .Side(what) { w.side_action = what.name(); return }
     if picture_click(mut w,action,i) { return }
     if !w.menu.is_empty() { menu_click(mut w,action,i); return }
@@ -181,6 +182,8 @@ priv fn press_focus(mut w: Workspace,s: paint.Scene,hit: paint.Hit,button: u8,x:
     // Pressing elsewhere gives the keyboard back to the draft.
     if w.team.open && !s.modal && hit.action != .ShowAgent && !(hit.action is .Team(_)) && !(w.team.writing && hit.action == .Inside) { close_team(mut w) }
     if button != 0 { return }
+    // So does pressing the draft or a document while a request has the keyboard.
+    if !s.modal && (hit.action == .Cursor || hit.action == .Focus || w.divider > 0 && x > w.divider) { leave_request(mut w) }
     if w.divider > 0 && !s.modal && x != w.divider && w.feedback.writing.is_empty() { focus_doc(mut w,x > w.divider) }
     if hit.action == .Cursor || hit.action == .Focus { w.find.open = false }
 }
@@ -254,7 +257,7 @@ priv fn wheel_over(mut w: Workspace,hit: paint.Hit,up: bool,y: u64,over_doc: boo
     if priority_menu(w) { wheel(mut w,up) }
     else if over_doc { scroll_doc(mut w,up,speed) }
     else if docked(w) && y < w.dock_top { scroll(mut w,up,speed) }
-    else if !w.a.requests.is_empty() || w.a.focus == .Confirm {
+    else if docked(w) || taking(w) {
         w.a.request_scroll = if up { paint.sub(w.a.request_scroll,speed) } else { paint.min(w.a.request_end,w.a.request_scroll+speed) }
     } else if w.diagrams.images.expanded > 0 { return }
     else if w.diagrams.expanded > 0 {
@@ -264,9 +267,9 @@ priv fn wheel_over(mut w: Workspace,hit: paint.Hit,up: bool,y: u64,over_doc: boo
     else { wheel_page(mut w,hit,up,speed) }
 }
 priv fn wheel_sideways(mut w: Workspace,left: bool,over_doc: bool) {
-    if w.diagrams.expanded > 0 && !priority_menu(w) && w.a.requests.is_empty() { pan_chart(mut w,left,std.num.parse_u64(w.prefs.value(.Speed)) ?? 3); return }
+    if w.diagrams.expanded > 0 && !priority_menu(w) && !taking(w) { pan_chart(mut w,left,std.num.parse_u64(w.prefs.value(.Speed)) ?? 3); return }
     // Only a diff can be wider than its page.
-    let shown = if w.divider > 0 { over_doc } else { w.a.focus == .Changes && w.a.requests.is_empty() }
+    let shown = if w.divider > 0 { over_doc } else { w.a.focus == .Changes && !taking(w) }
     if shown && w.view.kind == .Changes && w.menu.is_empty() && !viewing(w) && !w.feedback.open {
         pan_doc(mut w,left,std.num.parse_u64(w.prefs.value(.Speed)) ?? 3)
     }

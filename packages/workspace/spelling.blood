@@ -203,7 +203,7 @@ priv fn replace_all(mut w: Workspace,word: str,fix: str,end: u64) -> u64 {
 
 priv fn review_spelling(mut w: Workspace) {
     w.spell.manual = false
-    if !w.menu.is_empty() || !w.a.requests.is_empty() || w.a.focus == .Confirm { return }
+    if !w.menu.is_empty() || taking(w) { return }
     if w.spell.source == "Unavailable" { w.a.hint = "Spelling service unavailable"; return }
     if w.spell.issues.is_empty() { w.a.hint = "No spelling or grammar issues"; return }
     let caret = if w.spell.note { w.note.caret() } else if w.spell.plan { w.draft.caret() } else { w.prompt.caret() }

@@ -84,12 +84,13 @@ priv fn cycle_panes(mut w: Workspace,mut d: Sides,side: bool) {
 }
 // Whether a question takes over from the list of them.
 priv fn open_waiting(mut w: Workspace) -> bool {
-    if w.a.inbox.is_empty() { return false }
     // The request in front has to be settled before another opens.
     if !w.a.requests.is_empty() {
-        w.a.hint = if engine.asking(w.a) { "Answer this question first" } else { "Answer the approval first" }
+        if taking(w) { w.a.hint = if engine.asking(w.a) { "Answer this question first" } else { "Answer the approval first" } }
+        else { focus_request(mut w) }
         return true
     }
+    if w.a.inbox.is_empty() { return false }
     let id = w.a.inbox[0].id.clone()
     show_question(mut w,id)
     true
@@ -134,6 +135,13 @@ priv fn pane_actions(mut w: Workspace,mut d: Sides) {
     }
     // Its page is open by now and has the keyboard, not a pane.
     if act == "usage" { usage_from_pane(mut w,mut d,side); return }
+    if act == "request" {
+        // The card of another agent, or one without room here, is in the conversation.
+        let here = if side { reader_request(d.chats[d.current]) } else { reader_request(w) }
+        if !here { close_reader(mut d.panes) }
+        unfocus(mut d.panes)
+        return
+    }
     if act.is_empty() || pane_modal(w,d) { return }
     if act == "focus" { d.panes.solo = !d.panes.solo; leave_pane(mut d.panes); return }
     if act == "cycle" { cycle_panes(mut w,mut d,side); return }
@@ -490,8 +498,7 @@ priv fn refresh_inspector(mut w: Workspace,mut d: Sides) {
 // that is being written goes on below a request that just arrived.
 priv fn tree_takes(w: Workspace) -> bool {
     if !w.team.open { return false }
-    if w.team.writing { return only_request(w) && !answering(w) || !overlay(w) && !answering(w) }
-    !overlay(w) && !(engine.asking(w.a) && answering(w))
+    !taking(w) && (!overlay(w) || w.team.writing && only_request(w))
 }
 priv fn tree_event(mut w: Workspace,ev: terminal.Event,rx: std.bytes.Bytes) -> bool { tree_takes(w) && team_event(mut w,ev,rx) }
 // The transcript of an agent leaves some keys to the rest of the workspace.

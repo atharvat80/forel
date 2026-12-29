@@ -99,12 +99,11 @@ def interrupted_comment(binary, home):
         t.idle()
         t.send("/comments\r")
         t.see("1 selected")
-        t.send("p")
-        t.see("Discuss in Plan mode")
-        t.send("\r")
+        t.send("\x18c")
         t.until(lambda s: codex.calls("turn/start"))
         t.see("Working")
-        # Switching to Plan mode saved the file in the middle of the request.
+        # Switching to Plan mode saves the file in the middle of the request.
+        t.send("/plan\r")
         t.until(lambda s: json.loads(path.read_text())["planning"])
         assert not json.loads(path.read_text())["comments"][0].get("sent")
         leave(t)

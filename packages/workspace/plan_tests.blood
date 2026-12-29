@@ -179,12 +179,15 @@ test "nothing can be done with a draft, and every action says why" {
     let w = writing(steps(1,40))
     open_newest(mut w)
     let _ = frame(mut w,100,30)
-    for c in ["e","c","a","s","v"] {
+    for c in ["e","c","a","v"] {
         w.a.hint = ""
         press(mut w,c.byte(0).to_u32())
         assert w.a.hint == "Codex is still writing this plan"
         assert w.a.focus == .Plan && w.menu.is_empty() && w.feedback.writing.is_empty() && w.a.outbox.is_empty()
     }
+    w.a.hint = ""
+    press(mut w,terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert w.a.hint == "Codex is still writing this plan" && w.a.focus == .Plan && w.a.outbox.is_empty()
     let buttons: Vec<paint.Action> = [.Edit,.Comment,.Apply,.AddNote,.SendNotes,.Versions,.ImplementReady]
     for action in buttons {
         w.a.hint = ""

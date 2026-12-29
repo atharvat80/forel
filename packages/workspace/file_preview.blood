@@ -100,7 +100,7 @@ priv fn count_lines(text: str) -> u64 {
 // Shows a file that was read just now. False when this window has something
 // open that must not lose the keyboard, so the file still goes to the editor.
 pub fn show_file(mut w: Workspace,file: Linked,text: str) -> bool {
-    if w.passive || w.a.focus == .Editing || w.a.focus == .Confirm || !w.a.requests.is_empty() || !w.feedback.writing.is_empty() { return false }
+    if w.passive || w.a.focus == .Editing || taking(w) || !w.feedback.writing.is_empty() { return false }
     // A second file leads back to where the first one was opened from.
     let again = w.view.kind == .File
     let expanded = w.view.expanded

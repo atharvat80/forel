@@ -184,7 +184,7 @@ priv fn implement(mut w: Workspace,anyway: bool = false) {
     let left = 0u64
     for c in w.a.book.comments { if c.side == "plan" && c.key == w.view.key && !c.resolved { left += 1 } }
     if left > 0 && !anyway {
-        let n = note_count(w,w.view.key,w.view.revision)
+        let n = batch_size(w,page_batch(w))
         simple(mut w,NOTES_FIRST,"Cancel|${if n > 0 { send_label(n) } else { "Open Comments" }}|Implement without them")
         return
     }
@@ -231,7 +231,7 @@ priv fn plan_strip(mut s: paint.Scene,w: Workspace,i: u64,x: u64,y: u64,width: u
     let edge = x+width-1
     let list: Vec<(str,paint.Action,str)> = []
     let e = w.a.entries[i]
-    let notes = note_count(w,e.key,revision_number(w.a,e.key))
+    let notes = batch_size(w,Batch { plan:true,key:e.key.clone(),revision:revision_number(w.a,e.key) })
     if notes > 0 { list.push((send_label(notes),.SendReady,"")) }
     if seen { list.push(("Implement",.ImplementReady,"Ctrl-X ↵")) } else { list.push(("Read full plan",.ReadPlan,"Ctrl-X p")) }
     // Outside Plan mode the composer would start work instead.
@@ -561,7 +561,6 @@ priv fn plan_key(mut w: Workspace,c: u32) {
     }
     else if c == 'v' { versions(mut w) }
     else if c == 'n' && newer_plan(w) { let i = session.latest(w.a,.Plan); open_plan(mut w,i) }
-    else if c == 's' { send_notes(mut w) }
 }
 priv fn diff_key(mut w: Workspace,c: u32) {
     if c == 'n' || c == 'p' { jump(mut w,false,c == 'p') }

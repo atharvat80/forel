@@ -141,6 +141,10 @@ test "an agent's request is answered above the composer, from the tree or its tr
             assert d.panes.reader && has(s,"‹ Main") && has(s,"pnpm test --all")
         }
         dispatch_key(mut w,mut d,s,'y')
+        assert w.a.requests.len() == 1
+        dispatch_key(mut w,mut d,s,'x',terminal.MOD_CTRL)
+        dispatch_key(mut w,mut d,s,'q')
+        dispatch_key(mut w,mut d,s,'y')
         assert w.a.requests.is_empty() && w.a.outbox[w.a.outbox.len()-1].contains("accept")
         assert d.panes.reader == reading && w.team.open
     }

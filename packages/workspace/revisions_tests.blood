@@ -36,9 +36,9 @@ priv fn reopened(w: Workspace) -> Workspace {
 }
 priv fn sent_plan(mut w: Workspace) -> str {
     feedback(mut w)
-    preview_feedback(mut w,false)
-    assert w.confirming == "Revise"
-    w.preview_text.clone()
+    let b = chosen_batch(w) ?? Batch {}
+    assert b.plan
+    batch_prompt(w,b)
 }
 
 test "a comment on an older version keeps that version after a rewind and a restart" {
@@ -169,31 +169,39 @@ test "a partial read of the working tree sends only lines it still shows" {
     assert b.w.a.book.comments[0].checked && !b.w.a.book.comments[0].outdated
     b.w.feedback.open = true
     let s = b.draw()
-    preview_feedback(mut b.w,true)
-    assert b.w.a.focus == .Confirm && b.w.preview_text.contains("Fresh one") && !b.w.preview_text.contains("Stale one") && !b.w.preview_text.contains("new line")
-    assert reads(s,"Unverified") && reads(b.draw(),"1 comment held back")
-    send_preview(mut b.w)
-    assert b.w.a.outbox.len() == 1 && !b.w.a.outbox[0].contains("Stale one") && !b.w.a.book.comments[0].sent && b.w.a.book.comments[1].sent
+    assert reads(s,"Unverified") && reads(s,"Ctrl-X c Send comment")
+    b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert b.w.a.outbox.is_empty() && b.w.load.diff
+    tree_read(mut b.w)
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("Fresh one") && !b.w.a.outbox[0].contains("Stale one") && !b.w.a.outbox[0].contains("new line")
+    assert !b.w.a.book.comments[0].sent && b.w.a.book.comments[1].sent && b.w.a.hint.contains("1 comment held back")
     session.complete_turn(mut b.w.a,true)
     session.finish_turn(mut b.w.a)
     // Alone it is not sent at all, and the tree is read again.
     b.w.a.focus = .Chat
     b.w.feedback.open = true
-    preview_feedback(mut b.w,true)
-    assert b.w.a.focus != .Confirm && b.w.load.diff && b.w.a.hint.contains("big.bin")
-    // A complete read unlocks it.
-    b.w.load.diff = false
-    b.w.a.working_diff = TWO_FILES
-    b.w.a.working_issue = ""
-    revalidate(mut b.w)
-    preview_feedback(mut b.w,true)
-    assert b.w.a.focus == .Confirm && b.w.preview_text.contains("Stale one")
-    // Lines that change while the preview is open are not sent as they were.
-    b.w.a.working_diff = TWO_FILES.replace("+new line","+other line")
-    revalidate(mut b.w)
+    assert reads(b.draw(),"Ctrl-X c Check lines again")
     let before = b.w.a.outbox.len()
-    send_preview(mut b.w)
-    assert b.w.a.outbox.len() == before && !b.w.a.sending
+    b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert b.w.a.outbox.len() == before && b.w.load.diff
+    tree_read(mut b.w)
+    assert b.w.a.outbox.len() == before && b.w.a.hint.contains("big.bin")
+    // A complete read unlocks it, unless its line has changed meanwhile.
+    b.w.load.diff = false
+    b.w.a.working_issue = ""
+    b.w.a.working_diff = TWO_FILES
+    revalidate(mut b.w)
+    assert reads(b.draw(),"Ctrl-X c Send comment")
+    b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+    b.w.a.working_diff = TWO_FILES.replace("+new line","+other line")
+    tree_read(mut b.w)
+    assert b.w.a.outbox.len() == before && !b.w.a.sending && b.w.a.hint == "The line has changed"
+    b.w.a.book.comments[0].outdated = false
+    b.w.a.book.comments[0].checked = true
+    b.w.a.working_diff = TWO_FILES
+    b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+    tree_read(mut b.w)
+    assert b.w.a.outbox.len() == before+1 && b.w.a.outbox[before].contains("Stale one")
 }
 
 test "comments from an earlier session wait for a fresh read, while plans can go" {
@@ -202,14 +210,15 @@ test "comments from an earlier session wait for a fresh read, while plans can go
     w.a.book.comments[0].checked = false
     let next = reopened(w)
     next.a.last_turn = "b"
-    preview_feedback(mut next,true)
-    assert next.a.focus != .Confirm && next.load.diff
+    next.a.demo = false
+    next.feedback.open = true
+    press(mut next,terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert next.a.outbox.is_empty() && next.load.diff
     next.load.diff = false
-    next.diff_turn = "b"
     next.a.working_issue = PARTIAL.clone()
     next.a.book.comments[0].checked = true
-    preview_feedback(mut next,false)
-    assert next.confirming == "Revise" && !next.preview_text.contains("From last week")
+    let b = chosen_batch(next) ?? Batch {}
+    assert b.plan && !batch_prompt(next,b).contains("From last week")
 }
 
 priv fn sections(text: str) -> u64 { text.split("Use this saved revision as the starting point:").len()-1 }
@@ -326,4 +335,223 @@ test "settings from two windows are merged, and Codex's own stay" {
     p.keys.push(session.Remap {})
     p.adopt("{\"version\":3,\"values\":[\"theme=Midnight\"]}",[])
     assert p.value(.Theme) == "Midnight" && p.value(.Vim) == "Off" && p.keys.len() == 1
+}
+
+test "a send that waits for the working tree goes by itself, but not from another page" {
+    for way in ["stay","leave","write","lost","part"] {
+        let b = idle_bench()
+        b.w.a.working_diff = TWO_FILES
+        b.w.a.book.comments = [tree_note("a.ts",9,"+new line","One"),tree_note("b.ts",1,"+two","Two")]
+        b.w.a.book.comments[1].context = "@@ -1 +1 @@"
+        execute(mut b.w,"diff","tree")
+        tree_read(mut b.w)
+        let _ = b.draw()
+        assert reads(b.draw(),"Ctrl-X c Send 2 comments")
+        b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+        assert b.w.a.outbox.is_empty() && reads(b.draw(),"Loading working tree")
+        if way == "leave" { b.tap(terminal.KEY_ESCAPE); execute(mut b.w,"diff","tree") }
+        else if way == "write" { b.w.view.cursor = 3; b.w.feedback.writing = "Comment" }
+        else if way == "lost" { b.w.load.diff = false; let _ = b.draw() }
+        else if way == "part" { b.w.a.working_diff = TWO_FILES.replace("+new line","+other line") }
+        tree_read(mut b.w)
+        let _ = b.draw()
+        assert b.w.a.outbox.len() == (if way == "stay" { 1u64 } else { 0 })
+        if way == "part" {
+            assert reads(b.draw(),"1 line has changed    Ctrl-X c Send the rest")
+            b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+            tree_read(mut b.w)
+            assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("Two") && !b.w.a.outbox[0].contains("One")
+        }
+    }
+}
+
+test "a highlighted comment that can’t go sends no other group instead" {
+    let w = commented()
+    w.a.demo = false
+    w.a.working_diff = TWO_FILES
+    w.a.book.comments.push(tree_note("a.ts",9,"+new line","Code"))
+    w.feedback.open = true
+    w.feedback.selected = w.a.book.comments.len()-1
+    assert has(frame(mut w,100,30),"Ctrl-X c Send 1 code comment")
+    press(mut w,terminal.KEY_ENTER,terminal.MOD_CTRL)
+    w.a.working_diff = TWO_FILES.replace("+new line","+other line")
+    tree_read(mut w)
+    assert w.a.book.comments[w.feedback.selected].outdated && w.a.outbox.is_empty()
+    assert has(frame(mut w,100,30),"Highlight what to send")
+    press(mut w,terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert w.a.outbox.is_empty() && w.a.hint.contains("Highlight")
+    w.feedback.selected = 0
+    assert has(frame(mut w,100,30),"Ctrl-X c Send 1 plan comment")
+    press(mut w,terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert w.a.outbox.len() == 1 && !w.a.outbox[0].contains("Code")
+}
+
+test "typing on after Enter saved a comment sends and changes nothing" {
+    let b = doc_bench()
+    page(mut b)
+    b.w.view.cursor = 5
+    b.tap('c')
+    b.write("Rename this")
+    b.tap(terminal.KEY_ENTER)
+    b.write("so it says what it holds, eh",200)
+    b.tap(terminal.KEY_ENTER)
+    assert b.w.a.outbox.is_empty() && b.w.a.focus == .Plan && b.w.prompt.is_empty() && b.w.a.book.comments.len() == 1
+    b.wait(500)
+    b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert b.w.a.outbox.len() == 1
+    // On its own it needs no pause before it.
+    let c = doc_bench()
+    page(mut c)
+    c.w.view.cursor = 5
+    c.tap('c')
+    c.write("Rename this")
+    c.tap(terminal.KEY_ENTER)
+    c.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert c.w.a.outbox.len() == 1
+}
+
+test "a reply begun beside a plan or diff sends no comments" {
+    for plan in [true,false] {
+        let b = if plan { doc_bench(180) } else { diff_bench(180,"Unified") }
+        if plan { page(mut b); b.note(5,"Keep it") }
+        else { b.w.a.book.comments = [session.Comment { key:"diff/t",side:"new",path:"a.ts",position:9,quote:"+new line",body:"Why",context:"@@ -8,3 +8,3 @@" }] }
+        assert b.w.a.focus != .Chat && reads(b.draw(),"Ctrl-X c Send comment")
+        b.tap(terminal.KEY_TAB)
+        b.write("so, send it as it is")
+        assert b.w.a.outbox.is_empty() && b.w.a.focus == .Chat && b.w.prompt.text() == "so, send it as it is"
+        b.w.prompt.clear()
+        b.tap(terminal.KEY_TAB)
+        // Plain s is no key here, and a key held down sends once.
+        b.tap('s')
+        assert b.w.a.outbox.is_empty() && b.w.a.focus != .Chat
+        b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+        let t = b.draw()
+        for _ in 0..40 {
+            b.wait(33)
+            dispatch(mut b.w,mut b.d,t,terminal.Event.Key { code:terminal.KEY_ENTER,mods:terminal.MOD_CTRL,kind:terminal.KEY_REPEAT,key:terminal.KEY_ENTER,us_key:.None },std.bytes.Bytes.new(),b.now)
+        }
+        assert b.w.a.outbox.len() == 1 && b.w.prompt.is_empty()
+    }
+}
+
+test "instructions for code last until no code comment is left to send" {
+    let b = idle_bench()
+    b.w.a.book.comments = [session.Comment { key:"one",side:"new",path:"a.ts",position:1,quote:"+x",body:"One",sent:true },session.Comment { key:"two",side:"new",path:"b.ts",position:1,quote:"+y",body:"Two" }]
+    for left in [1u64,0] {
+        set_extra(mut b.w,CODE,"Be brief")
+        b.w.sent_extra = CODE.clone()
+        b.w.a.book.comments[1].checked = left > 0
+        b.w.a.feedback_sent = true
+        sync(mut b.w)
+        assert extra_text(b.w,CODE).is_empty() == (left == 0)
+    }
+}
+
+test "instructions stay with the comments they were begun for" {
+    let w = commented()
+    w.a.demo = false
+    w.a.working_diff = TWO_FILES
+    w.a.book.comments.push(tree_note("a.ts",9,"+new line","Code"))
+    feedback(mut w)
+    w.feedback.selected = w.a.book.comments.len()-1
+    press(mut w,'i')
+    assert has(frame(mut w,100,30),"all code comments")
+    w.note.set_text("Only touch a.ts")
+    // The read that opening Comments asked for comes in while this is written.
+    w.a.working_diff = TWO_FILES.replace("+new line","+other line")
+    tree_read(mut w)
+    assert w.a.book.comments[w.feedback.selected].outdated
+    press(mut w,terminal.KEY_ENTER)
+    assert w.extras.len() == 1 && extra_text(w,CODE) == "Only touch a.ts"
+}
+
+test "a comment on an earlier turn's diff goes only while its line is still there" {
+    let head = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n"
+    let cases: Vec<(str,bool)> = [
+        ("$head@@ -8,3 +8,3 @@\n keep\n-new line\n+newer line\n tail\n",false),
+        // Moved, and then replaced by the turn after that.
+        ("$head@@ -1 +1,3 @@\n+a\n+b\n top\n|$head@@ -11 +11 @@\n-new line\n+newer line\n",false),
+        ("diff --git a/a.ts b/a.ts\ndeleted file mode 100644\n--- a/a.ts\n+++ /dev/null\n@@ -8,3 +0,0 @@\n-keep\n-new line\n-tail\n",false),
+        // Edited by hand in between, so the numbers are off.
+        ("$head@@ -7,4 +7,4 @@\n x\n y\n keep\n-new line\n+newer line\n",false),
+        ("$head@@ -9,2 +9,2 @@\n new line\n-tail\n+tails\n",true),
+        ("$head@@ -20 +20 @@\n-new line\n+newer line\n",true),
+        (TWO_FILES.replace("a.ts","c.ts").replace("-old line","-new line"),true)]
+    for (later,stays) in cases {
+        for from in ["page","comments"] {
+            let b = diff_bench(100,"Unified")
+            b.w.a.book.comments = [session.Comment { key:"diff/t",side:"new",path:"a.ts",position:9,quote:"+new line",body:"Why",context:"@@ -8,3 +8,3 @@" }]
+            let k = 0u64
+            for text in later.split("|") { k += 1; b.w.a.entries.push(session.Entry { role:.Changes,key:"diff/later$k",text:text.clone(),turn:"later$k",status:.Completed }) }
+            b.w.a.version += 1
+            if from == "comments" { b.w.a.focus = .Chat; b.w.view = View {}; feedback(mut b.w); b.w.load.diff = false }
+            let _ = b.draw()
+            b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+            assert b.w.a.outbox.len() == (if stays { 1u64 } else { 0 }) && b.w.a.book.comments.len() == 1 && b.w.a.book.comments[0].outdated == !stays
+            if !stays { assert b.w.a.book.comments[0].body == "Why" && (from == "comments" || reads(b.draw(),"The line has changed")) }
+        }
+    }
+}
+
+test "a new comment on a line that a later turn replaced says so" {
+    let b = diff_bench(100,"Unified")
+    b.w.a.entries.push(session.Entry { role:.Changes,key:"diff/later",text:TWO_FILES.replace("-old line","-new line").replace("+new line","+newer line"),turn:"later",status:.Completed })
+    b.w.a.version += 1
+    for i in 0..b.w.view.doc.lines.len() { if b.w.view.doc.lines[i].right == "+new line" { b.w.view.cursor = i } }
+    b.tap('c')
+    b.write("Why")
+    b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert b.w.a.outbox.is_empty() && b.w.a.book.comments[0].outdated && b.w.a.book.comments[0].body == "Why" && b.w.a.hint.contains("Its line has changed")
+}
+
+priv fn send_with(mut b: Bench,chord: bool) { if chord { b.tap('x',terminal.MOD_CTRL); b.tap('c') } else { b.tap(terminal.KEY_ENTER,terminal.MOD_CTRL) } }
+test "one key saves the comment being written and sends it with the others" {
+    for cols in [100u64,180] {
+        for chord in [false,true] {
+            let b = doc_bench(cols)
+            page(mut b)
+            b.note(5,"Keep it")
+            b.w.view.cursor = 3
+            b.tap('c')
+            // An empty one stops the send.
+            send_with(mut b,chord)
+            assert b.w.a.outbox.is_empty() && b.w.feedback.writing == "Comment" && b.w.a.hint == "Write a comment first"
+            b.write("Say why")
+            // Codex may be busy. Then it is only saved.
+            b.w.a.busy = true
+            send_with(mut b,chord)
+            assert b.w.a.outbox.is_empty() && b.w.feedback.writing.is_empty() && b.w.a.hint == "Comment saved. Finish the current turn first"
+            assert b.w.a.book.comments.len() == 2 && b.w.a.focus == .Plan
+            b.w.a.busy = false
+            b.w.view.cursor = 3
+            b.tap('c')
+            b.write("And how")
+            send_with(mut b,chord)
+            assert b.w.a.outbox.len() == 1 && b.w.a.book.comments.len() == 3
+            for body in ["Keep it","Say why","And how"] { assert b.w.a.outbox[0].contains(body) }
+            // A turn that fails gives them all back.
+            session.complete_turn(mut b.w.a,false)
+            session.finish_turn(mut b.w.a)
+            for c in b.w.a.book.comments { assert !c.resolved && !c.sent && c.checked }
+            feedback(mut b.w)
+            send_with(mut b,chord)
+            assert b.w.a.outbox.len() == 2 && !b.w.feedback.open
+        }
+    }
+}
+
+test "Send names Ctrl-Enter only where the terminal reports it" {
+    let b = doc_bench()
+    page(mut b)
+    b.note(5,"Keep it")
+    assert reads(b.draw(),"Ctrl-X c Send comment")
+    let s = b.draw()
+    dispatch(mut b.w,mut b.d,s,.KittyFlags { flags:1 },std.bytes.Bytes.new(),b.now)
+    assert reads(b.draw(),"Ctrl-↵ Send comment")
+    b.w.view.cursor = 3
+    b.tap('c')
+    assert reads(b.draw(),"↵ Save") && reads(b.draw(),"Ctrl-↵ Send")
+    b.write("Say why")
+    b.click(.SendNotes)
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("Say why")
 }

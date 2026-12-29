@@ -11,6 +11,7 @@ test "approval shortcut updates only this task and one click decides only the vi
         engine.receive(mut w.a,"{\"id\":$id,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"command\":\"echo $id\"}}")
     }
     sync(mut w)
+    turn_to(mut w)
     press(mut w,'m')
     assert has(frame(mut w,36,13),"This task only")
     let before = frame(mut w,100,30)
@@ -40,6 +41,10 @@ test "approval shortcut updates only this task and one click decides only the vi
     assert w.a.requests.len() == 1 && w.a.outbox.len() == 4
     assert w.a.outbox[3] == "{\"id\":4,\"result\":{\"decision\":\"accept\"}}"
     sync(mut w)
+    press(mut w,'v')
+    assert w.a.outbox.len() == 4 && w.prompt.text() == "v"
+    w.prompt.clear()
+    turn_to(mut w)
     press(mut w,'v')
     engine.receive(mut w.a,"{\"id\":6,\"result\":{\"data\":[{\"name\":\"guardian_approval\",\"enabled\":true}]}}")
     engine.receive(mut w.a,"{\"id\":7,\"result\":{\"requirements\":null}}")
@@ -135,6 +140,7 @@ test "this task only honors reviewer restrictions without needing a workspace pr
     w.a.model = "managed"
     engine.receive(mut w.a,"{\"id\":7,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"command\":\"echo test\"}}")
     sync(mut w)
+    turn_to(mut w)
     press(mut w,'v')
     engine.receive(mut w.a,"{\"id\":3,\"result\":{\"data\":[{\"name\":\"guardian_approval\",\"enabled\":false}]}}")
     engine.receive(mut w.a,"{\"id\":4,\"result\":{\"requirements\":null}}")

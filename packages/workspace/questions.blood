@@ -226,5 +226,5 @@ priv fn answer_editor(mut s: paint.Scene,mut w: Workspace,v: RequestView,x: u64,
         return
     }
     let lines = composer.wrap(w.answer,width-pad-1)
-    composer.draw(mut s,mut w.answer,lines,x+pad,y,width-pad-1,v.editor,!w.skip_confirm && !w.passive && answering(w),bg,.AnswerCursor,[],hint)
+    composer.draw(mut s,mut w.answer,lines,x+pad,y,width-pad-1,v.editor,!w.skip_confirm && !w.passive && taking(w),bg,.AnswerCursor,[],hint)
 }

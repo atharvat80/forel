@@ -7,13 +7,14 @@ test "a wider permission takes two separate actions, by mouse, by key and mixed"
             let b = bench()
             b.ask(RUN)
             b.wait(1100)
+            b.turn()
             if first { b.tap(code) } else { b.click(action) }
-            assert b.w.a.outbox.is_empty() && has(b.draw(),"again to confirm")
+            assert b.w.a.outbox.is_empty() && has(b.draw(),"to confirm")
             // A double click or a held key is still one action.
             for _ in 0..4 { b.wait(60); if second { b.tap(code) } else { b.click(action) } }
             assert b.w.a.outbox.is_empty()
             b.wait(400)
-            if second { b.tap(code) } else { b.click(action) }
+            if second { b.tap(terminal.KEY_ENTER) } else { b.click(action) }
             assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains(name)
         }
     }
@@ -295,24 +296,18 @@ test "answering an approval keeps a draft that was there before it" {
         b.ask(RUN)
         b.write(early)
         b.wait(1100)
-        b.tap('y')
+        b.settle('y')
         assert b.w.a.outbox.len() == 1 && b.w.prompt.text() == "$draft$early"
     }
-    // A pasted letter is no early answer. Neither is one meant for another card.
+    // Neither does a letter that was typed for another card.
     let b = bench()
     b.ask(RUN)
     b.write("y")
     engine.receive(mut b.w.a,"{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"t\",\"requestId\":1}}")
     b.ask(run_request(2))
     b.wait(1100)
-    b.tap('y')
+    b.settle('y')
     assert b.w.a.outbox.len() == 1 && b.w.prompt.text() == "y"
-    let c = bench()
-    c.ask(RUN)
-    c.write("yy",400)
-    c.wait(1100)
-    c.tap('y')
-    assert c.w.a.outbox.len() == 1 && c.w.prompt.is_empty()
 }
 
 priv fn side_asks() -> Bench {
@@ -361,7 +356,7 @@ test "a request that is out of sight does not wake the idle loop" {
         b.wait(1100)
         let _ = b.draw()
         assert requests_deadline(b.w,b.d) == 0
-        b.tap('y')
+        b.settle('y')
         assert b.d.chats[0].a.outbox.len() == 1
     }
 }
@@ -406,8 +401,9 @@ test "a plan waits for the access that is being chosen" {
             if act != "implement" { w.a.book.comments.push(session.Comment { key:w.view.key.clone(),revision:w.view.revision,side:"plan",body:"Shorter" }) }
             ask_access(mut w,way)
             if act == "implement" { implement(mut w) } else if act == "notes" { send_notes(mut w) } else {
-                confirm(mut w,"Revise","Shorter, please")
-                send_preview(mut w)
+                w.feedback.open = true
+                press(mut w,terminal.KEY_ENTER,terminal.MOD_CTRL)
+                w.feedback.open = false
             }
             assert put_off(w) && w.a.focus == .Plan && w.a.pending_plan.is_empty() && !w.a.sending
             for c in w.a.book.comments { assert c.checked && !c.sent }
@@ -584,31 +580,25 @@ test "a choice in a tab out of sight does not wait forever either" {
     assert !engine.settling(d.mains[0].a)
 }
 
-test "a request in another tab waits for a quiet keyboard again" {
-    for seen in [0u64,300,1100] {
-        let b = bench()
-        let other = live_composer()
-        other.a.thread_id = "other"
-        b.d.mains.push(move other)
-        b.ask(RUN)
-        if seen > 0 { b.wait(seen); let _ = b.draw() }
-        switch_open(mut b.w,mut b.d,0)
-        assert b.w.a.thread_id == "other"
-        let _ = b.draw()
-        assert requests_deadline(b.w,b.d) == 0
-        b.write("a sentence")
-        b.wait(5000)
-        switch_open(mut b.w,mut b.d,0)
-        assert b.w.a.thread_id == "t"
-        // A card that was ready before has been read already.
-        b.tap('y')
-        if seen == 1100 { assert b.w.a.outbox.len() == 1; continue }
-        assert b.w.a.outbox.is_empty() && b.w.a.requests.len() == 1
-        b.wait(1100)
-        let _ = b.draw()
-        b.tap('y')
-        assert b.w.a.outbox.len() == 1
-    }
+test "a request in another tab has to be turned to again" {
+    let b = bench()
+    let other = live_composer()
+    other.a.thread_id = "other"
+    b.d.mains.push(move other)
+    b.ask(RUN)
+    b.turn()
+    assert taking(b.w)
+    switch_open(mut b.w,mut b.d,0)
+    let _ = b.draw()
+    assert b.w.a.thread_id == "other" && requests_deadline(b.w,b.d) == 0
+    b.write("a sentence")
+    switch_open(mut b.w,mut b.d,0)
+    let _ = b.draw()
+    assert b.w.a.thread_id == "t" && !taking(b.w)
+    b.tap('y')
+    assert b.w.a.outbox.is_empty() && b.w.a.requests.len() == 1
+    b.settle('y')
+    assert b.w.a.outbox.len() == 1
 }
 
 test "a side chat that fills the window shows a microphone that is still open" {

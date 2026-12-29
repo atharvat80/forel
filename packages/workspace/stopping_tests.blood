@@ -17,7 +17,7 @@ test "for two seconds after an interrupt Ctrl-C keeps the draft, whatever stoppe
             _ => {
                 b.ask(RUN.replace("\"decline\"","\"cancel\""))
                 b.wait(3000)
-                b.tap('n')
+                b.settle('n')
                 assert b.w.a.requests.is_empty() && b.w.a.outbox[b.w.a.outbox.len()-1].contains("cancel")
             }
         }

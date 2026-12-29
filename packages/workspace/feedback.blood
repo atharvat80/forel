@@ -9,7 +9,11 @@ priv struct Feedback {
     scroll: u64 = 0
     end: u64 = 0
     index: u64 = 0
+    // Whose instructions are being written. Its comments can change meanwhile.
+    group: str = ""
     quit: bool = false
+    // Comments on the working tree that go once it has been read again.
+    waiting: Option<Waiting> = .None
 }
 
 // Historical notes address an immutable version. Active notes continue to
@@ -67,7 +71,25 @@ pub fn revalidate(mut w: Workspace,validate_tree: bool = true) {
         } else { review.reconcile(mut c,doc); c.unverified = false }
         w.a.book.comments[note.index] = move c
     }
+    for i in 0..w.a.book.comments.len() {
+        let c = w.a.book.comments[i]
+        if c.resolved || c.sent || c.outdated || !replaced_later(w.a,c) { continue }
+        w.a.book.comments[i].outdated = true
+        w.a.book.comments[i].checked = false
+    }
     // Reattaching a quote doesn't change the count on a transcript card.
+}
+// Whether a later turn took out the line of a turn's diff that this is about.
+priv fn replaced_later(a: session.App,c: session.Comment) -> bool {
+    if c.side != "new" || !c.key.starts_with("diff/") { return false }
+    let at = c.clone()
+    let past = false
+    for e in a.entries {
+        if e.role != .Changes { continue }
+        if e.key == c.key { past = true; continue }
+        if past && e.text.contains(at.path) && !review.carry(mut at,review.patch_source(e.key,e.text)) { return true }
+    }
+    false
 }
 priv fn location(a: session.App,c: session.Comment) -> str {
     if c.side == "plan" { return plan_label(a,c.key,c.revision) }
@@ -76,7 +98,7 @@ priv fn location(a: session.App,c: session.Comment) -> str {
     "$prefix$name:${c.position} (${c.side})"
 }
 priv fn start_comment(mut w: Workspace) {
-    if w.view.key == "worktree" && w.load.diff { w.a.hint = "Loading working tree…"; return }
+    if w.view.key == "worktree" && w.load.diff { w.a.hint = LOADING.clone(); return }
     if w.view.key.starts_with("plan/") && !writable(w) { w.a.hint = locked(w); return }
     let width = doc_width(w)
     prepare_doc(mut w,width)
@@ -107,22 +129,21 @@ priv fn note_saved(mut w: Workspace) {
 priv fn save_note(mut w: Workspace) {
     let body = w.note.text().trim()
     if w.feedback.writing == "Instructions" {
-        let group = extra_group(w)
-        set_extra(mut w,group,body)
+        set_extra(mut w,w.feedback.group.clone(),body)
         w.feedback.writing = ""
         return
     }
     if body.is_empty() { w.a.hint = "Write a comment first"; return }
     let c = w.feedback.pending.clone()
     c.body = body.clone()
-    let gone = writing_here(w) && writing_at(w) is .None
+    let gone = writing_here(w) && writing_at(w) is .None || replaced_later(w.a,c)
     if gone { c.outdated = true; c.checked = false }
     let i = w.feedback.index
     if i < w.a.book.comments.len() { w.a.book.comments[i] = move c }
     else { w.a.book.comments.push(move c) }
     w.feedback.selected = i
     note_saved(mut w)
-    w.a.hint = if gone { "Comment saved. Its line has changed    f Comments" } else if !w.feedback.pending.side.is_empty() && w.feedback.pending.side == "plan" && !w.feedback.open { "Comment saved    s Send" } else { "Comment saved    f Comments" }
+    w.a.hint = if gone { "Comment saved. Its line has changed    f Comments" } else if going(w.a.book.comments[i]) { "Comment saved    ${send_key(w)} Send" } else { "Comment saved" }
 }
 priv fn feedback(mut w: Workspace) {
     // Never validate a working-tree note against yesterday's in-memory patch.
@@ -139,7 +160,8 @@ priv fn annotation(mut w: Workspace,action: str) {
     if action == "extra" {
         w.feedback.writing = "Instructions"
         w.note = composer.Editor {}
-        w.note.set_text(extra_text(w,extra_group(w)))
+        w.feedback.group = extra_group(w)
+        w.note.set_text(extra_text(w,w.feedback.group))
         return
     }
     if i >= w.a.book.comments.len() { return }
@@ -219,16 +241,43 @@ priv fn feedback_scope(w: Workspace) -> Scope {
     scope
 }
 
-priv fn keep_group(mut w: Workspace) {
-    if w.feedback.selected >= w.a.book.comments.len() { return }
-    let current = w.a.book.comments[w.feedback.selected].clone()
-    if !current.checked || current.resolved || current.outdated { w.a.hint = "Choose a checked comment"; return }
-    for c in mut w.a.book.comments {
-        if current.side == "plan" {
-            if c.key != current.key || c.revision != current.revision { c.checked = false }
-        } else if c.side == "plan" { c.checked = false }
-    }
-    note_saved(mut w)
+// What one press of Send takes: the comments on one version of a plan, or code
+// comments. Those on code can be limited to the page they are read on.
+priv struct Batch {
+    plan: bool = false
+    key: str = ""
+    revision: u64 = 0
+}
+priv fn takes(b: Batch,c: session.Comment) -> bool {
+    if b.plan { return sendable(c,b.key,b.revision) }
+    going(c) && c.side != "plan" && (b.key.is_empty() || c.key == b.key)
+}
+priv fn batch_size(w: Workspace,b: Batch) -> u64 {
+    let n = 0u64
+    for c in w.a.book.comments { if takes(b,c) { n += 1 } }
+    n
+}
+// What the open page sends.
+priv fn page_batch(w: Workspace) -> Batch { Batch { plan:w.view.kind == .Plan,key:w.view.key.clone(),revision:w.view.revision } }
+priv fn batch_of(c: session.Comment) -> Batch { if c.side == "plan" { Batch { plan:true,key:c.key.clone(),revision:c.revision } } else { Batch {} } }
+priv fn same_batch(a: Batch,b: Batch) -> bool { a.plan == b.plan && (!a.plan || a.key == b.key && a.revision == b.revision) }
+// Whether Comments holds unsent comments of another group too.
+priv fn others(w: Workspace,b: Batch) -> bool {
+    for c in w.a.book.comments { if !c.resolved && !c.sent && !same_batch(batch_of(c),b) { return true } }
+    false
+}
+// What Comments sends. Between several groups, the highlighted comment decides.
+// If that one can't go, another group must not go in its place.
+priv fn chosen_batch(w: Workspace) -> Option<Batch> {
+    let scope = feedback_scope(w)
+    if scope.plans+scope.code == 0 { return .None }
+    if w.feedback.selected >= w.a.book.comments.len() { return .None }
+    let c = w.a.book.comments[w.feedback.selected]
+    let here = batch_of(c)
+    if scope.mixed { return if going(c) { .Some(here) } else { .None } }
+    let only = Batch { plan:scope.plans > 0,key:scope.key.clone(),revision:scope.revision }
+    if !c.resolved && !c.sent && (c.outdated || c.unverified) && !same_batch(here,only) { return .None }
+    .Some(only)
 }
 
 priv fn open_review_target(mut w: Workspace,plan: bool) {
@@ -236,15 +285,6 @@ priv fn open_review_target(mut w: Workspace,plan: bool) {
     if plan { current_plan(mut w) } else { execute(mut w,"diff","turn") }
 }
 
-priv fn confirm(mut w: Workspace,action: str,text: str) {
-    if w.a.busy || w.a.sending { w.a.hint = "Finish the current turn first"; return }
-    w.previous = w.a.focus
-    w.confirming = action.clone()
-    w.preview_text = text.clone()
-    w.a.request_scroll = 0
-    w.a.request_end = 1
-    w.a.focus = .Confirm
-}
 priv fn note_text(a: session.App,c: session.Comment) -> str {
     let context = if c.context.is_empty() { "" } else { "   ${c.context}" }
     "\n\n${location(a,c)}$context${session.note_body(c)}"
@@ -256,72 +296,126 @@ priv fn revision_prompt(w: Workspace,key: str,revision: u64,text: str) -> str {
     if !more.is_empty() { out.push("\n\nAdditional instructions:\n$more") }
     out
 }
-priv fn preview_feedback(mut w: Workspace,fix: bool) {
-    if w.a.busy { w.a.hint = "Finish the current turn first"; return }
-    if w.load.diff { w.a.hint = "Loading working tree…"; return }
-    if w.diff_turn != w.a.last_turn {
-        // Codex has worked since the tree was read.
-        for c in w.a.book.comments {
-            if c.key == "worktree" && chosen(c) { w.load.diff = true; w.a.hint = "Loading working tree…"; return }
-        }
+// Empty when the plan it is about can't be found.
+priv fn batch_prompt(w: Workspace,b: Batch) -> str {
+    if b.plan {
+        let text = plan_source(w.a,b.key,b.revision)
+        return if text.is_empty() { "" } else { revision_prompt(w,b.key,b.revision,text) }
     }
-    revalidate(mut w)
-    let scope = feedback_scope(w)
-    if scope.mixed { w.a.hint = "Choose one feedback group"; return }
-    if scope.plans+scope.code == 0 {
-        if unverified(w) == 0 { w.a.hint = "Select at least one current comment"; return }
-        w.a.hint = "${held_label(w)}. Trying again…"
-        w.load.diff = true
-        return
-    }
-    let action = if scope.plans > 0 { "Revise" } else if fix { "Fix" } else { "Discuss" }
-    let prompt = feedback_prompt(w,action)
-    if prompt.is_empty() { w.a.hint = "This version is unavailable"; return }
-    confirm(mut w,action,prompt)
-}
-priv fn feedback_prompt(w: Workspace,action: str) -> str {
-    let scope = feedback_scope(w)
-    if action == "Revise" {
-        let text = plan_source(w.a,scope.key,scope.revision)
-        return if text.is_empty() || scope.mixed { "" } else { revision_prompt(w,scope.key,scope.revision,text) }
-    }
-    let prompt = if action == "Fix" { "Address the following code review feedback." }
-        else { "Discuss this review feedback without changing files." }
-    for c in w.a.book.comments { if going(c) { prompt.push(note_text(w.a,c)) } }
+    let prompt = if w.a.planning { "Discuss this review feedback without changing files." } else { "Address the following code review feedback." }
+    for c in w.a.book.comments { if takes(b,c) { prompt.push(note_text(w.a,c)) } }
     let more = extra_text(w,CODE)
     if !more.is_empty() { prompt.push("\n\nAdditional instructions:\n$more") }
     prompt
 }
-priv fn send_preview(mut w: Workspace) {
-    if w.a.busy || !w.a.ready || w.a.demo || engine.settling(w.a) {
-        w.a.hint = if engine.settling(w.a) { engine.SETTLING } else { "Requires an idle live connection" }
-        w.a.focus = w.previous
-        return
-    }
-    // A read can finish while the preview is open. Only what it shows is sent.
-    if w.load.diff || feedback_prompt(w,w.confirming) != w.preview_text {
-        w.a.hint = "The comments changed. Preview them again"
-        w.a.focus = w.previous
-        w.confirming = ""
-        w.preview_text = ""
-        return
-    }
-    let is_plan = w.confirming == "Discuss" || w.confirming == "Revise"
-    let text = w.preview_text.clone()
-    let scope = feedback_scope(w)
-    w.sent_extra = if scope.plans > 0 { scope.key.clone() } else { CODE.clone() }
-    for c in mut w.a.book.comments { c.sent = going(c) }
-    send_feedback(mut w,text,is_plan)
+// A send that waits for the working tree, and where it was asked for.
+priv struct Waiting { batch: Batch, count: u64, open: bool, key: str }
+priv fn still_there(w: Workspace,s: Waiting) -> bool { w.feedback.open == s.open && w.feedback.writing.is_empty() && (s.open || w.view.key == s.key) }
+// The files can change at any time, also by other hands. So comments on the
+// working tree go only with lines that were read just now.
+priv fn reads_tree(w: Workspace,b: Batch) -> bool {
+    if b.plan { return false }
+    for c in w.a.book.comments { if c.key == "worktree" && chosen(c) && (b.key.is_empty() || b.key == c.key) { return true } }
+    false
 }
-priv fn send_feedback(mut w: Workspace,text: str,is_plan: bool) {
-    mode(mut w,is_plan)
-    w.confirming = ""
-    w.preview_text = ""
+// The working tree was read. What waited for it goes, unless that changed what
+// there is to send.
+pub fn tree_read(mut w: Workspace) {
+    w.load.diff = false
+    revalidate(mut w)
+    w.a.version += 1
+    if w.a.hint == LOADING { w.a.hint = "" }
+    let found = std.mem.take(mut w.feedback.waiting)
+    if found is .Some(s) {
+        if !still_there(w,s) { return }
+        let now = batch_size(w,s.batch)
+        if now == s.count && now > 0 { send_batch(mut w,s.batch,true) }
+        else if now == 0 && unverified(w) > 0 { w.a.hint = held_label(w) }
+        else if now < s.count { w.a.hint = changed_label(w,s.count-now,now) }
+        else { w.a.hint = "Lines checked    ${send_key(w)} Send" }
+    }
+}
+priv fn changed_label(w: Workspace,lost: u64,left: u64) -> str {
+    if left == 0 { return if w.feedback.open { "The line has changed" } else { "The line has changed    f Comments" } }
+    "${if lost == 1 { "1 line has" } else { "$lost lines have" }} changed    ${send_key(w)} Send the rest"
+}
+// A read that was given up, or a page that was left, sends nothing later.
+priv fn drop_waiting(mut w: Workspace) {
+    if w.feedback.waiting is .Some(s) { if w.load.diff && still_there(w,s) { return } } else { return }
+    w.feedback.waiting = .None
+    if w.a.hint == LOADING { w.a.hint = "" }
+}
+const LOADING: str = "Loading working tree…"
+// Why the page has nothing to send.
+priv fn nothing_to_send(w: Workspace,b: Batch) -> str {
+    for c in w.a.book.comments {
+        if c.key == b.key && !c.resolved && !c.sent && (c.side == "plan") == b.plan { return "No comment selected here    f Comments" }
+    }
+    "Press c to comment on a line"
+}
+// You wrote these and can see them where you are, so nothing is previewed.
+// Code comments ask for a fix, or for a discussion in Plan mode.
+priv fn send_batch(mut w: Workspace,b: Batch,checked: bool = false) {
+    if w.a.busy || w.a.sending { w.a.hint = "Finish the current turn first"; return }
+    if !w.a.ready || w.a.demo { w.a.hint = "Requires an idle live connection"; return }
+    if engine.settling(w.a) { w.a.hint = engine.SETTLING; return }
+    if !checked && reads_tree(w,b) {
+        w.feedback.waiting = .Some(Waiting { batch:b.clone(),count:batch_size(w,b),open:w.feedback.open,key:w.view.key.clone() })
+        w.load.diff = true
+        w.a.hint = LOADING.clone()
+        return
+    }
+    if !b.plan && !checked {
+        let count = batch_size(w,b)
+        revalidate(mut w)
+        let left = batch_size(w,b)
+        if left < count { w.a.hint = changed_label(w,count-left,left); return }
+    }
+    let held = if !checked || unverified(w) == 0 { "" } else { held_label(w) }
+    if batch_size(w,b) == 0 { w.a.hint = nothing_to_send(w,b); return }
+    let prompt = batch_prompt(w,b)
+    if prompt.is_empty() { w.a.hint = "This version is unavailable"; return }
+    w.sent_extra = if b.plan { b.key.clone() } else { CODE.clone() }
+    for c in mut w.a.book.comments { c.sent = takes(b,c) }
     w.feedback.open = false
     w.view = View {}
     w.a.focus = .Chat
+    let planning = b.plan || w.a.planning
+    mode(mut w,planning)
     w.a.sending = true
-    engine.begin_turn(mut w.a,text,if is_plan { .Plan } else { .Code },true)
+    engine.begin_turn(mut w.a,prompt,if planning { .Plan } else { .Code },true)
+    if !held.is_empty() { w.a.hint = held }
+}
+// Whether Ctrl-Enter is about comments here.
+priv fn on_notes(w: Workspace) -> bool { !w.feedback.writing.is_empty() || w.feedback.open || w.a.focus == .Plan || w.a.focus == .Changes }
+// Not every terminal tells Ctrl-Enter from Enter.
+priv fn send_key(w: Workspace) -> str { if w.term.ctrl_enter && !keys_of(w,"editor.insert_newline").contains("ctrl-enter") { "Ctrl-↵" } else { "Ctrl-X c" } }
+// From a plan or diff, or from Comments. What is being written goes along.
+priv fn send_notes(mut w: Workspace) {
+    if w.feedback.writing.is_empty() { send_saved(mut w); return }
+    let comment = w.feedback.writing == "Comment"
+    let i = w.feedback.index
+    save_note(mut w)
+    if !w.feedback.writing.is_empty() { return }
+    if !comment { send_saved(mut w); return }
+    // Without this one the others would say something else.
+    if w.a.book.comments[i].outdated || w.a.book.comments[i].resolved { return }
+    w.a.book.comments[i].checked = true
+    send_saved(mut w)
+    if !w.a.book.comments[i].sent && w.a.hint != LOADING { w.a.hint = "Comment saved. ${w.a.hint}" }
+}
+priv fn send_saved(mut w: Workspace) {
+    if w.feedback.open {
+        if chosen_batch(w) is .Some(b) { send_batch(mut w,b) }
+        else if feedback_scope(w).plans+feedback_scope(w).code > 0 { w.a.hint = "Highlight a selected comment to send its group" }
+        else if unverified(w) > 0 { send_batch(mut w,Batch {}) }
+        else { w.a.hint = "Select at least one current comment" }
+        return
+    }
+    if w.view.draft { w.a.hint = locked(w); return }
+    if w.view.kind == .Plan && !writable(w) { w.a.hint = "This plan is read-only"; return }
+    let b = page_batch(w)
+    send_batch(mut w,b)
 }
 // Without comments the page only leads to something to comment on.
 priv fn empty_feedback_key(mut w: Workspace,c: u32) {
@@ -337,7 +431,6 @@ priv fn feedback_key(mut w: Workspace,k: tui.KeyEvent) {
     let index = w.feedback.selected
     if c == terminal.KEY_ESCAPE || c == 'q' { w.feedback.open = false; return }
     if w.a.book.comments.is_empty() { empty_feedback_key(mut w,c); return }
-    if c == 's' && feedback_scope(w).mixed { keep_group(mut w); return }
     if c == terminal.KEY_UP || c == 'k' { w.feedback.selected = paint.sub(index,1) }
     else if c == terminal.KEY_DOWN || c == 'j' { w.feedback.selected = paint.min(index+1,paint.sub(w.a.book.comments.len(),1)) }
     else if c == ' ' { annotation(mut w,"check") }
@@ -345,8 +438,4 @@ priv fn feedback_key(mut w: Workspace,k: tui.KeyEvent) {
     else if c == 'r' { annotation(mut w,"resolve") }
     else if c == 'd' { annotation(mut w,"delete") }
     else if c == 'i' { annotation(mut w,"extra") }
-    else if c == 'p' || c == 'f' || c == terminal.KEY_ENTER {
-        let fix = c == 'f' || c == terminal.KEY_ENTER && !w.a.planning
-        preview_feedback(mut w,fix)
-    }
 }

@@ -10,6 +10,8 @@ pub struct Term {
     still: bool = false
     // The terminal passes Cmd with a letter on to us.
     cmd: bool = false
+    // It tells Ctrl-Enter from Enter.
+    ctrl_enter: bool = false
 }
 // The files of the folder, for the picker and for @ in a message.
 pub struct Files {
@@ -120,9 +122,6 @@ pub struct Workspace {
     // Whose instructions went along with the comments being sent.
     sent_extra: str = ""
     source_text: str = ""
-    preview_text: str = ""
-    confirming: str = ""
-    previous: session.Focus = .Chat
     chat_top: u64 = 2
     // The version of a plan whose last line has been on screen in the reader.
     plan_read: str = ""
@@ -233,8 +232,6 @@ pub struct Workspace {
     replay: Replay = Replay {}
     generation: u64 = 0
     load: Load = Load {}
-    // The newest turn when the working tree was read, or "running" during one.
-    diff_turn: str = ""
     review_issue: str = ""
     // Opened on the home screen, without asking for a new thread.
     home: bool = false
@@ -349,7 +346,6 @@ priv fn start_generation(mut w: Workspace) {
     w.history.width = 0
     w.view = View {}
     w.feedback = Feedback {}
-    w.confirming = ""
     w.note.clear()
     w.extras.clear()
     w.draft.clear()
@@ -405,7 +401,7 @@ priv fn front_changed(mut w: Workspace,move id: str) {
     w.a.request_end = 1
     w.raw_approval = false
     w.more_offers = false
-    if w.a.requests.is_empty() { w.request_full = false }
+    w.request_full = false
     w.a.refresh_history = true
     w.approval_top = 0
     w.skip_confirm = false
@@ -417,6 +413,8 @@ priv fn front_changed(mut w: Workspace,move id: str) {
     w.digit = 0
     w.reveal_option = true
     w.answer.set_text(w.a.answer.clone())
+    // Without a clock there is no frame to wait for either.
+    if w.guard.clock == 0 { take_question(mut w) }
 }
 priv fn fill_listing(mut w: Workspace) {
     let name = std.mem.take(mut w.a.picker)
@@ -453,8 +451,12 @@ pub fn sync(mut w: Workspace,shown: bool = true) {
         w.a.feedback_sent = false
         w.history.width = 0
         let group = std.mem.take(mut w.sent_extra)
-        set_extra(mut w,group,"")
+        // Instructions for code go with every diff, until none is left to send.
+        let more = false
+        for c in w.a.book.comments { if group == CODE && c.side != "plan" && chosen(c) { more = true } }
+        if !more { set_extra(mut w,group,"") }
     }
+    drop_waiting(mut w)
     if w.a.unlimited { w.a.unlimited = false; confirm_access(mut w) }
     if w.a.voice.updated { fill_voice_menu(mut w) }
     if w.a.inventory.updated { inventory_ready(mut w) }
@@ -564,7 +566,7 @@ pub fn files_ready(mut w: Workspace) {
         if w.a.hint == LOADING_FILES { w.a.hint = w.files.issue.clone() }
         completion(mut w)
         let held = std.mem.take(mut w.held)
-        if !held.is_empty() && held == w.prompt.text() && w.a.requests.is_empty() { primary_action(mut w) }
+        if !held.is_empty() && held == w.prompt.text() && !taking(w) { primary_action(mut w) }
     }
 }
 

@@ -20,10 +20,10 @@ pub enum Action {
     None, Accept, AddNote, Adopt, AgentBack, AgentFold, AgentOlder, AgentRefresh, AgentSelect, Allow, Answer,
     AnswerCursor, AnswerNote, AnswerOwn, AnswerQuestion, Apply, ApplyEntry, ApprovalRaw, AskText, Back, BackDoc,
     Cancel, Category, Change, ChangedFile, Changes, Choose, Comment, Comments, Complete, ConfirmSkip, CopyAnswer,
-    CopyCode, CopyLink, CopySource, Cursor, Decline, Delete, Diagram, DiffLayout, Discuss, Dismiss, DocSelect,
+    CopyCode, CopyLink, CopySource, Cursor, Decline, Delete, Diagram, DiffLayout, Dismiss, DocSelect,
     Draft, Edit, EditEntry, EditFile, EditNote, Effort, Enqueue, Expand, ExpandView, Extra, Fast, Files, FilesList,
-    FindClose, FindNext, FindPrevious, Fix, Focus, Fold, FoldFile, Follow, FollowUp, Image, ImageOpen,
-    ImplementReady, Inside, Keep, KeepGroup, KeepPlanning, Message, Mode, Model, More, MoreOffers, NewerPlan, Next,
+    FindClose, FindNext, FindPrevious, Focus, Fold, FoldFile, Follow, FollowUp, Image, ImageOpen,
+    ImplementReady, Inside, Keep, KeepPlanning, Message, Mode, Model, More, MoreOffers, NewerPlan, Next,
     NoteCancel, NoteCursor, NoteDelete, NoteDiff, NoteEntry, NoteSave, OpenPlan, Palette, Pets, Pin, PlanActions,
     Play, Prev, Preview, Previous, Provider, Questions, Queue, Reach, ReadPlan, RefreshTree, RemoveImage, Resolve,
     Respond, Resume, Retry, Review, Reviewer, Save, Search, Select, Send, SendNotes, SendReady, SessionName,
@@ -90,7 +90,6 @@ pub fn Action.name(a: Action) -> str {
         .Delete => "delete"
         .Diagram => "diagram"
         .DiffLayout => "diff-layout"
-        .Discuss => "discuss"
         .Dismiss => "dismiss"
         .DocSelect => "doc-select"
         .Draft => "draft"
@@ -109,7 +108,6 @@ pub fn Action.name(a: Action) -> str {
         .FindClose => "find-close"
         .FindNext => "find-next"
         .FindPrevious => "find-previous"
-        .Fix => "fix"
         .Focus => "focus"
         .Fold => "fold"
         .FoldFile => "fold-file"
@@ -120,7 +118,6 @@ pub fn Action.name(a: Action) -> str {
         .ImplementReady => "implement-ready"
         .Inside => "inside"
         .Keep => "keep"
-        .KeepGroup => "keep-group"
         .KeepPlanning => "keep-planning"
         .Message => "message"
         .Mode => "mode"

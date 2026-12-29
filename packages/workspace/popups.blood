@@ -627,31 +627,3 @@ priv fn popup_text(mut s: paint.Scene,mut w: Workspace,desc: Vec<paint.Row>,b: P
     paint.list(mut s,desc,w.picker.description_top,b.x+3,b.y+1,b.width-6,visible,.Panel,"instructions")
 }
 
-priv fn decision(mut s: paint.Scene, mut w: Workspace) {
-    let width = dialog_width(s.cols,86,104)
-    if !w.a.requests.is_empty() { request_dialog(mut s,mut w); return }
-    let h = s.rows-4
-    let x = (s.cols-width)/2
-    let y = (s.rows-h)/2
-    let rows: Vec<paint.Row> = []
-    let title = "Send feedback?"
-    if w.confirming == "Fix" { title = if w.a.planning { "Exit planning and fix?" } else { "Fix these issues?" } }
-    else if w.confirming == "Discuss" { title = "Discuss in Plan mode?" }
-    else if w.confirming == "Revise" { title = "Request a revised plan?" }
-    if w.confirming != "Revise" && unverified(w) > 0 { paint.block(mut rows,held_label(w),width-6,.Gold); rows.push(paint.Row {}) }
-    paint.block(mut rows,w.preview_text,width-6)
-    if !w.peer.is_empty() { title = if w.a.side.serial > 0 { "Side ${w.a.side.serial}   $title" } else { "Main   $title" } }
-    modal(mut s,width,h,title,false,animated(w))
-    let body = h-5
-    w.a.request_end = paint.sub(rows.len(),body)
-    w.a.request_scroll = paint.min(w.a.request_scroll,w.a.request_end)
-    paint.list(mut s,rows,w.a.request_scroll,x+3,y+2,width-6,body,.Panel,"request")
-    let by = y+h-2
-    if w.a.request_scroll < w.a.request_end {
-        s.shortcut(x+2,by," ↓ Read more ",.More,.Gold,.Panel)
-        s.button(x+18,by," Cancel ",.Decline,.Muted,.Panel)
-    } else {
-        s.shortcut(x+2,by," ↵ ${w.confirming} ",.Accept,.Green,.Panel)
-        s.button(x+16,by," Cancel ",.Decline,.Muted,.Panel)
-    }
-}

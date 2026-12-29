@@ -53,10 +53,10 @@ priv fn shortcuts(mut w: Workspace) {
         key_row_for(w,["global.toggle_side_conversation"],"Ctrl-/","Switch main and side chat"),"Ctrl-T|Cycle activity","${if stop_key(w) == "Ctrl-C" { "" } else { "${stop_key(w)} / " }}Ctrl-C|Stop work or review",
         "e / a / v|Edit, implement or browse plans",key_hint(w,"Cmd-S / Ctrl-S|Save locally","Ctrl-S|Save locally"),key_hint(w,"Cmd-P / Ctrl-P|Preview in plan editor","Ctrl-P in editor|Preview draft"),
         "Alt-↑ / Alt-↓|Move plan line",key_row_for(w,["composer.undo","composer.redo"],undo[0],if changed(w,"composer.undo") || changed(w,"composer.redo") { "Undo or redo" } else { undo[1] }),
-        "c / f / s|Comment, view comments or send a plan’s","y|Copy document selection","[ / ]   n / p|Jump file or hunk",
+        "c / f|Comment on a line or view all comments","Ctrl-Enter|Send this page’s comments, also Ctrl-X c","y|Copy document selection","[ / ]   n / p|Jump file or hunk",
         "g / l / t|Files, layout, turn or tree","Tab in split diff|Choose left or right line",
-        key_row_for(w,["composer.submit","composer.queue"],"Enter / Tab","Send now or queue while running"),"y / n|Allow once or decline","a / p|Allow for the session or a prefix, when offered","v in approval|Change reviewer for this task",
-        "r in approval|Show or hide the raw request",
+        key_row_for(w,["composer.submit","composer.queue"],"Enter / Tab","Send now or queue while running"),"$REVIEW_KEY, then y / n|Allow once or decline. Esc goes back","a / p, then Enter|Allow for the session or a prefix, when offered","m, then v in approval|Change reviewer for this task",
+        "m, then r in approval|Show or hide the raw request",
         "Ctrl-B in question|Previous answer","Ctrl-F after turn|Start a follow-up with the answer",
         "Ctrl-O|Follow latest reply",key_row_for(w,["editor.insert_newline"],"Shift-Enter","New line"),key_hint(w,"Cmd-G / Ctrl-G|Spelling and grammar","Ctrl-G|Spelling and grammar"),
         "Ctrl-R in a list|Refresh","Ctrl-C|Interrupt or clear","Ctrl-Q|Quit",
@@ -577,7 +577,7 @@ priv fn page_choice(mut w: Workspace,menu: str,item: session.Choice,i: u64) -> b
     }
     else if menu == NOTES_FIRST {
         if i == 2 { implement(mut w,true) }
-        else if i == 1 { if note_count(w,w.view.key,w.view.revision) > 0 { send_notes(mut w) } else { feedback(mut w) } }
+        else if i == 1 { if batch_size(w,page_batch(w)) > 0 { send_notes(mut w) } else { feedback(mut w) } }
     }
     else if menu == VERSIONS_MENU { show_version(mut w,item) }
     else if menu == DIAGRAMS_MENU { expand(mut w,std.num.parse_u64(item.value) ?? 0) }

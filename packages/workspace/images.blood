@@ -147,7 +147,7 @@ priv fn thumbnail_rows(mut w: Workspace,rows: u64,free: u64) -> u64 {
 }
 
 pub fn composing(w: Workspace) -> bool {
-    w.a.focus == .Chat && w.menu.is_empty() && w.feedback.writing.is_empty() && !w.feedback.open && !viewing(w) && !w.find.open && w.a.requests.is_empty()
+    w.a.focus == .Chat && w.menu.is_empty() && w.feedback.writing.is_empty() && !w.feedback.open && !viewing(w) && !w.find.open && !taking(w)
 }
 pub fn reflow_agent(mut d: Sides) { d.panes.agent.cache.width = 0 }
 

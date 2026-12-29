@@ -48,13 +48,12 @@ pub fn guard_exit(mut w: Workspace,mut d: Sides) {
 }
 
 priv fn full_page(w: Workspace) -> bool {
-    let focus = if w.a.focus == .Confirm { w.previous } else { w.a.focus }
-    focus != .Chat && !beside(w) || w.feedback.open
+    w.a.focus != .Chat && !beside(w) || w.feedback.open
 }
 
 priv fn dialog_open(w: Workspace) -> bool {
-    !w.menu.is_empty() || !w.a.requests.is_empty() && !docked(w) ||
-        w.a.focus == .Confirm || viewing(w)
+    !w.menu.is_empty() || taking(w) && !docked(w) ||
+        viewing(w)
 }
 
 priv fn overlay(w: Workspace) -> bool { full_page(w) || dialog_open(w) || !w.feedback.writing.is_empty() }
@@ -73,7 +72,7 @@ priv fn conversations(mut main: Workspace,mut d: Sides,cols: u64,rows: u64,page:
     main.sessions_visible = d.panes.dock_left > 0
     main.passive = !d.panes.focus.is_empty()
     let toggle = key_for(main,"global.toggle_side_conversation")
-    let away = if main.passive { "Esc" } else { toggle.clone() }
+    let away = if main.passive { REVIEW_KEY } else { toggle.clone() }
     main.reach = if available(d) && d.focused { toggle.clone() } else { away.clone() }
     let settings = main.prefs.clone()
     if !available(d) || !d.visible { return chat_column(mut main,mut d.panes,settings,cols,rows) }
@@ -131,11 +130,13 @@ priv fn reader_pointer(mut w: Workspace,mut d: Sides,s: paint.Scene,kind: u8,but
     else { reader_event(mut d.chats[d.current],mut d.panes,ev,s,speed,rx) }
 }
 // Whether the press only moved the keyboard, to a request that waits there.
-priv fn press_side(w: Workspace,mut d: Sides,split: bool,right: bool) -> bool {
+priv fn press_side(mut w: Workspace,mut d: Sides,split: bool,right: bool) -> bool {
     d.capture = right
     if !split || right == d.focused { return false }
     d.focused = right
-    if right { !d.chats[d.current].a.requests.is_empty() } else { !w.a.requests.is_empty() }
+    // The choices of its card appear only now, so the next click waits.
+    if right { let i = d.current; d.chats[i].guard.from = d.chats[i].guard.clock; !d.chats[i].a.requests.is_empty() }
+    else { w.guard.from = w.guard.clock; !w.a.requests.is_empty() }
 }
 priv fn pointer(mut w: Workspace,mut d: Sides,s: paint.Scene,kind: u8,button: u8,x: u64,y: u64) {
     let split = d.divider > 0 && available(d)
@@ -143,7 +144,7 @@ priv fn pointer(mut w: Workspace,mut d: Sides,s: paint.Scene,kind: u8,button: u8
     if drag_divider(mut d,kind,button,x) { return }
     let hold = kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_RELEASE
     let right = if !split { d.focused } else if hold { d.capture } else { x > d.divider }
-    if kind == terminal.MOUSE_PRESS && press_side(w,mut d,split,right) { return }
+    if kind == terminal.MOUSE_PRESS && press_side(mut w,mut d,split,right) { return }
     if d.panes.reader && right == (d.focused && available(d)) { reader_pointer(mut w,mut d,s,kind,button,x,y,split,right); return }
     if right && available(d) {
         w.hover = paint.Hit {}

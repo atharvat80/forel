@@ -514,10 +514,10 @@ def server(binary, env):
         t.idle()
         assert [call["method"] for call in calls()[-2:]] == ["turn/steer"] * 2
         t.send("approve\r")
-        screen = t.see("m More")
+        screen = t.see("More")
         assert "echo req-A" in screen and "in /tmp" in screen and "requestApproval" not in screen
-        # Letters that arrive with the card belong to the draft, not to it.
-        assert "stop typing" in t.screen()
+        # Letters belong to the draft until the user turns to the card.
+        assert "Ctrl-X q to review" in screen
         t.send("say")
         t.see("› say")
         t.send("\x15")

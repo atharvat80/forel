@@ -2,7 +2,7 @@ namespace desk
 
 // A transcript stays open while a request waits in the conversation.
 priv fn only_request(w: Workspace) -> bool {
-    !w.a.requests.is_empty() && w.menu.is_empty() && w.a.focus != .Confirm && !viewing(w) && !full_page(w) && w.feedback.writing.is_empty()
+    !w.a.requests.is_empty() && w.menu.is_empty() && !viewing(w) && !full_page(w) && w.feedback.writing.is_empty()
 }
 priv fn pane_modal(w: Workspace,d: Sides) -> bool {
     if d.panes.reader {
@@ -275,9 +275,10 @@ priv fn paint_panel(mut s: paint.Scene,mut panel: Panel,x: u64,width: u64,left: 
     if left { paint_foot(mut s,panel.over_foot,x,width) }
 }
 pub fn windows(mut w: Workspace,mut d: Sides,cols: u64,rows: u64,now: u64 = 0) -> paint.Scene {
-    each_mut(mut w,mut d) { one => one.guard.drawn = false }
+    tell_all(mut w,mut d,now)
+    each_mut(mut w,mut d) { one => begin_frame(mut one) }
     let s = draw_windows(mut w,mut d,cols,rows,now)
-    each_mut(mut w,mut d) { one => pause_guard(mut one) }
+    each_mut(mut w,mut d) { one => end_frame(mut one) }
     s
 }
 // Another conversation starts with an inspector of its own.
@@ -319,7 +320,6 @@ priv fn draw_windows(mut w: Workspace,mut d: Sides,cols: u64,rows: u64,now: u64)
     let side = d.focused && available(d)
     place_threads(mut w,mut d)
     w.pet.placed.clear()
-    tell_all(mut w,mut d,now)
     w.room = if available(d) && d.visible || rows < 13 { 0 } else { cols }
     let page = if side { full_page(d.chats[d.current]) } else { full_page(w) }
     let doc = !side && beside(w)
@@ -389,8 +389,8 @@ priv fn draw_windows(mut w: Workspace,mut d: Sides,cols: u64,rows: u64,now: u64)
     if cols < 36 || rows < 13 { return s }
     if !page { dock_panels(mut s,mut w,mut d,cols,rows,left,right) }
     if d.panes.reader { return s }
-    if side { dialogs(mut s,mut d.chats[d.current]) }
-    else { dialogs(mut s,mut w) }
+    if side { dialogs(mut s,mut d.chats[d.current]); request_notice(mut s,mut d.chats[d.current]) }
+    else { dialogs(mut s,mut w); request_notice(mut s,mut w) }
     s
 }
 
@@ -422,7 +422,7 @@ priv fn fill_sessions(mut w: Workspace,mut d: Sides,width: u64,height: u64) {
 priv fn drawer_note(mut s: paint.Scene,w: Workspace) {
     let note = if w.a.prefix { prefix_hint(w,s.cols) }
         else if !w.a.hint.is_empty() { w.a.hint.clone() }
-        else if !w.a.requests.is_empty() { "Needs input   Esc Back" }
+        else if !w.a.requests.is_empty() { "Needs input   $REVIEW_KEY" }
         else { return }
     s.fill(0,s.header_height,s.cols,1,.Panel)
     s.put(2,s.header_height,s.cols-4,ui.tokens.fit(note,s.cols-4,.Right),.Gold,.Panel)

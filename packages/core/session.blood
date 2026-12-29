@@ -5,7 +5,7 @@ pub enum TurnKind { Code, Plan, Review }
 @derive(Copy, std.Eq)
 pub enum Activity { Compact, Detailed }
 @derive(Copy, std.Eq)
-pub enum Focus { Chat, Plan, Changes, Usage, File, Editing, Confirm }
+pub enum Focus { Chat, Plan, Changes, Usage, File, Editing }
 @derive(Copy, std.Eq)
 pub enum Role { User, Assistant, Tool, Notice, Plan, Changes, Progress, Questions, Reasoning, Agents }
 

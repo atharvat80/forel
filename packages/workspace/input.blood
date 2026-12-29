@@ -75,7 +75,7 @@ priv fn offer_arguments(mut w: Workspace,text: str,start: u64,at: u64) -> bool {
 }
 pub fn completion(mut w: Workspace) {
     w.inline_menu = .None
-    if w.prompt.marked() || w.dismissed || w.a.focus != .Chat || !w.menu.is_empty() || !w.a.requests.is_empty() { return }
+    if w.prompt.marked() || w.dismissed || w.a.focus != .Chat || !w.menu.is_empty() || taking(w) { return }
     let text = w.prompt.text()
     let at = w.prompt.caret()
     let end = at == text.len()
@@ -346,27 +346,24 @@ priv fn refuse(mut w: Workspace,decision: str) {
     engine.decide(mut w.a,decision)
 }
 // Consent counts only for the request on screen, and only once it was read.
-priv fn consent(mut w: Workspace,action: str,extra: Option<session.Decision>) {
+priv fn consent(mut w: Workspace,action: str,extra: Option<session.Decision>,sure: bool) {
     let seen = !w.raw_approval && !w.a.requests.is_empty() && w.a.requests[0].id == w.request_id
     if action == "allow" && seen {
         engine.decide(mut w.a,"accept")
     } else if extra is .Some(choice) && seen {
-        if choice.once || confirm_wider(mut w,action) { engine.decide(mut w.a,action) }
-    } else if action == "accept" && w.a.requests.is_empty() && w.a.focus == .Confirm {
-        send_preview(mut w)
+        if choice.once || sure || confirm_wider(mut w,action) { engine.decide(mut w.a,action) }
     }
 }
-priv fn decide(mut w: Workspace, action: str) {
+priv fn decide(mut w: Workspace, action: str,sure: bool = false) {
     if engine.asking(w.a) { decide_question(mut w,action); return }
     let extra = extra_choice(w,action)
     if extra is .None { w.guard.wider = "" }
     if view_request(mut w,action) { return }
     if action == "decline" {
-        if w.a.requests.is_empty() { w.a.focus = w.previous; w.confirming = ""; w.preview_text = "" }
-        else { refuse(mut w,"decline") }
+        if !w.a.requests.is_empty() { refuse(mut w,"decline") }
         w.answer.clear()
     } else if extra is .Some(choice) && choice.once && choice.refuses { refuse(mut w,action) }
-    else if read_through(w) { consent(mut w,action,extra) }
+    else if read_through(w) { consent(mut w,action,extra,sure) }
 }
 
 // Whoever reviews can change for the running task and its agents.
@@ -395,12 +392,14 @@ priv fn skip_key(mut w: Workspace,k: tui.KeyEvent) {
     if c == 'y' { decide(mut w,"confirm-skip") }
     else if c == terminal.KEY_ESCAPE || c == terminal.KEY_ENTER || c == 'n' { decide(mut w,"keep") }
 }
-// Escape closes what was opened over the request before it refuses.
+// Escape closes what was opened over the request. From an approval it then
+// goes back to what had the keyboard, and a question it skips.
 priv fn refuse_key(mut w: Workspace,k: tui.KeyEvent) {
     if k.kind != terminal.KEY_PRESS { return }
     let escape = k.code == terminal.KEY_ESCAPE
     if escape && w.raw_approval { decide(mut w,"approval-raw"); return }
     if escape && w.more_offers { decide(mut w,"more-offers"); return }
+    if escape && awaits_approval(w) { leave_request(mut w); return }
     decide(mut w,"decline")
     if !escape { only_stop(mut w) }
 }
@@ -435,8 +434,11 @@ priv fn approval_key(mut w: Workspace,c: u32) {
     else if c == 'm' { decide(mut w,"more-offers") }
     else if c == 'v' { decide(mut w,"reviewer") }
     else if c == 'y' { decide(mut w,"allow") }
-    else if c == terminal.KEY_ENTER { decide(mut w,"accept") }
-    else { let name = extra_key(w,c); if !name.is_empty() { decide(mut w,name) } }
+    // Another key confirms, because a held one can look like a second press.
+    else if c == terminal.KEY_ENTER {
+        for choice in w.a.requests[0].choices.clone() { if wider_waits(w,choice.name) { decide(mut w,choice.name,true); return } }
+    }
+    else { let name = extra_key(w,c); if !name.is_empty() && !wider_waits(w,name) { decide(mut w,name) } }
 }
 priv fn answer_key(mut w: Workspace, k: tui.KeyEvent) {
     let c = k.code
@@ -687,34 +689,28 @@ priv fn prefix_key(mut w: Workspace,k: tui.KeyEvent) {
     w.a.prefix = false
     if k.kind == terminal.KEY_PRESS { prefix_action(mut w,k.code) }
 }
-priv fn full_request_key(mut w: Workspace,k: tui.KeyEvent,opens: bool) -> bool {
+// Whatever has the keyboard keeps it while a request waits, until the user
+// turns to the request. The rest of the workspace is still reachable then.
+priv fn waiting_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
+    if w.a.requests.is_empty() { return false }
+    let opens = (k.mods & terminal.MOD_CTRL) != 0 && k.code == 'x'
+    if !taking(w) {
+        // A question waits until the keyboard was quiet for a while.
+        if engine.asking(w.a) && w.guard.asked != w.a.requests[0].id { w.guard.from = w.guard.clock }
+        return turn_key(mut w,k,opens)
+    }
     if w.a.prefix {
         w.a.prefix = false
-        if k.code == 'z' && k.kind == terminal.KEY_PRESS { expand_view(mut w) }
+        if k.kind != terminal.KEY_PRESS { return true }
+        if docked(w) || w.request_full && k.code == 'z' { prefix_action(mut w,k.code) }
         return true
     }
-    if opens { w.a.prefix = true }
-    opens
-}
-// The rest of the workspace stays reachable while a request waits.
-priv fn docked_key(mut w: Workspace,k: tui.KeyEvent,opens: bool) -> bool {
-    let c = k.code
-    if w.a.prefix { prefix_key(mut w,k); return true }
-    if opens { w.a.prefix = true; return true }
-    if reachable(w) && w.a.request_end == 0 && (c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN) {
-        scroll(mut w,c == terminal.KEY_PAGE_UP,paint.max(1,paint.sub(w.chat_height,1)))
+    if opens { w.a.prefix = docked(w) || w.request_full; return true }
+    if docked(w) && w.a.request_end == 0 && (k.code == terminal.KEY_PAGE_UP || k.code == terminal.KEY_PAGE_DOWN) {
+        scroll(mut w,k.code == terminal.KEY_PAGE_UP,paint.max(1,paint.sub(w.chat_height,1)))
         return true
     }
-    if c != terminal.KEY_TAB || k.mods != 0 || w.a.focus != .Chat || engine.asking(w.a) || !beside(w) { return false }
-    if k.kind == terminal.KEY_PRESS { focus_doc(mut w,true) }
-    true
-}
-priv fn waiting_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
-    let opens = (k.mods & terminal.MOD_CTRL) != 0 && k.code == 'x'
-    if w.request_full && !w.a.requests.is_empty() && !w.skip_confirm && full_request_key(mut w,k,opens) { return true }
-    if docked(w) && docked_key(mut w,k,opens) { return true }
-    if w.a.focus != .Confirm && (w.a.requests.is_empty() || !reachable(w)) { return false }
-    if ready(w) { request_key(mut w,k) } else { held_key(mut w,k) }
+    request_key(mut w,k)
     true
 }
 // Ctrl-R saves again what could not be saved, or read, before.
@@ -735,20 +731,22 @@ priv fn prefix_over(mut w: Workspace,k: tui.KeyEvent) -> bool {
     let writing = !w.feedback.writing.is_empty() || w.a.focus == .Editing && !w.feedback.open
     if w.a.prefix && writing {
         w.a.prefix = false
-        if c != terminal.KEY_ESCAPE { w.a.hint = "Save or cancel your edit first" }
+        if k.kind != terminal.KEY_PRESS || c == terminal.KEY_ESCAPE { return true }
+        if c == 'q' && !w.a.requests.is_empty() || c == 'c' && !w.feedback.writing.is_empty() { prefix_action(mut w,c) }
+        else { w.a.hint = "Save or cancel your edit first" }
         return true
     }
     if !writing && !w.feedback.open { return false }
     if (k.mods & terminal.MOD_CTRL) != 0 && c == 'x' { w.a.prefix = true; return true }
     if !w.a.prefix { return false }
     w.a.prefix = false
-    if k.kind != terminal.KEY_PRESS || c == terminal.KEY_ESCAPE || chord_sends(w,c) { return true }
-    if c != '?' && c != 'r' && c != 'l' { w.feedback.open = false }
+    if k.kind != terminal.KEY_PRESS || c == terminal.KEY_ESCAPE || c != 'c' && chord_sends(w,c) { return true }
+    if c != '?' && c != 'r' && c != 'l' && c != 'c' && !(c == 'q' && !w.a.requests.is_empty()) { w.feedback.open = false }
     prefix_action(mut w,c)
     true
 }
 priv fn leave_note(mut w: Workspace) {
-    let baseline = if w.feedback.writing == "Instructions" { extra_text(w,extra_group(w)) } else { w.feedback.pending.body.clone() }
+    let baseline = if w.feedback.writing == "Instructions" { extra_text(w,w.feedback.group) } else { w.feedback.pending.body.clone() }
     if w.note.text() != baseline { w.feedback.quit = false; simple(mut w,DISCARD_MENU,"Keep editing|Discard") }
     else { w.feedback.writing = "" }
 }
@@ -757,7 +755,10 @@ priv fn note_key(mut w: Workspace,k: tui.KeyEvent) {
     let ctrl = (k.mods & terminal.MOD_CTRL) != 0
     let either = ctrl || (k.mods & terminal.MOD_SUPER) != 0
     if c == terminal.KEY_ESCAPE || ctrl && c == 'c' { leave_note(mut w) }
-    else if either && c == 's' || c == terminal.KEY_ENTER && k.mods == 0 { save_note(mut w) }
+    else if either && c == 's' { save_note(mut w) }
+    else if c == terminal.KEY_ENTER && k.mods == 0 {
+        save_note(mut w)
+    }
     else if either && c == 'g' { w.spelling = true }
     else if (c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN) && writing_here(w) {
         let n = paint.max(1,paint.sub(w.view.height,1))
@@ -828,7 +829,11 @@ priv fn escape_chat(mut w: Workspace,primed: bool) {
     if w.select.selection { w.select.selection = false; return }
     if !w.awaiting.is_empty() { stop_awaiting(mut w); w.a.hint = "Not sent. Your draft stays here."; return }
     if w.prefs.on(.Vim) && !w.vim_normal { w.vim_normal = true; return }
-    if w.a.busy || session.recapping(w.a) { if !w.a.stopping { stop(mut w,true) } }
+    if w.a.busy || session.recapping(w.a) {
+        // The Esc before this one may have been for the card.
+        if awaits_approval(w) { w.a.hint = "Ctrl-C stops Codex" }
+        else if !w.a.stopping { stop(mut w,true) }
+    }
     else if draft_free(w) && can_rewind(w) && commands.blocked_reason(w.a,"rewind","").is_empty() {
         if primed { rewind_menu(mut w) }
         else { w.primed = true; w.a.hint = "Esc again to edit an earlier message" }
@@ -876,6 +881,10 @@ priv fn overlay_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
     if (k.mods & terminal.MOD_CTRL) != 0 && c == 'r' && k.kind == terminal.KEY_PRESS && save_again(mut w) { return true }
     if !w.menu.is_empty() { menu_key(mut w,k); return true }
     if prefix_over(mut w,k) { return true }
+    if c == terminal.KEY_ENTER && k.mods == terminal.MOD_CTRL && !w.a.prefix && on_notes(w) {
+        if k.kind == terminal.KEY_PRESS { send_notes(mut w); w.guard.key = c }
+        return true
+    }
     if !w.feedback.writing.is_empty() { note_key(mut w,k); return true }
     if w.feedback.open { feedback_key(mut w,k); return true }
     if w.a.prefix { prefix_key(mut w,k); return true }
@@ -887,9 +896,11 @@ priv fn page_key(mut w: Workspace,k: tui.KeyEvent) {
     if k.kind == terminal.KEY_PRESS { toggle_mode(mut w) }
 }
 pub fn key(mut w: Workspace, k: tui.KeyEvent) {
-    if k.kind == terminal.KEY_RELEASE { return }
+    if k.kind == terminal.KEY_RELEASE || still_down(mut w,k) { return }
     let c = k.code
     let ctrl = (k.mods & terminal.MOD_CTRL) != 0
+    // After Ctrl-X as well, Ctrl-C is only itself.
+    if ctrl && c == 'c' { w.a.prefix = false }
     let leaving = w.a.hint == LEAVE
     w.a.hint = ""
     let primed = w.primed
@@ -933,10 +944,8 @@ pub fn paste(mut w: Workspace, raw: str) {
     let text = raw.replace("\r\n","\n").replace("\r","\n")
     if fixing(w) { land(mut w); close_fixes(mut w) }
     if priority_menu(w) || w.skip_confirm || w.menu == VIEW_SOURCE_MENU { return }
-    if !w.a.requests.is_empty() && reachable(w) && !ready(w) {
-        w.guard.from = w.guard.clock
-        if !typing_below(w) { return }
-    } else if !w.a.requests.is_empty() && reachable(w) || w.a.focus == .Confirm {
+    if !taking(w) { if engine.asking(w.a) { w.guard.from = w.guard.clock } }
+    else {
         if engine.asking(w.a) { let _ = typed_over(mut w); let _ = w.answer.paste(text); w.a.answer = w.answer.text(); w.reveal_option = true }
         return
     }

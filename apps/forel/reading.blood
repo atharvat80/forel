@@ -66,10 +66,7 @@ priv fn read_result(mut w: desk.Workspace,kind: str,move data: ReadResult) {
         if kind == "diff" {
             w.a.working_diff = move data.text
             w.a.working_issue = move data.issue
-            w.load.diff = false
-            w.diff_turn = if w.a.busy { "running" } else { w.a.last_turn.clone() }
-            desk.revalidate(mut w)
-            w.a.version += 1
+            desk.tree_read(mut w)
         }
     }
 }

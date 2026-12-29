@@ -93,8 +93,9 @@ test "Unicode plan comments track unique blocks across reflow and flag ambiguous
     save(mut w)
     assert w.a.book.comments[0].outdated && !w.a.book.comments[0].checked
     feedback(mut w)
-    preview_feedback(mut w,false)
-    assert w.a.focus != .Confirm
+    w.a.demo = false
+    press(mut w,terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert w.a.outbox.is_empty() && w.a.hint.contains("Select at least one")
 }
 test "diff line selection supports both sides, source changes and copying" {
     let w = fixture()
@@ -143,12 +144,13 @@ test "feedback targets only checked comments and leaves prompt and images intact
     feedback(mut w)
     annotation(mut w,"check")
     set_extra(mut w,CODE,"More context")
-    preview_feedback(mut w,true)
-    assert w.preview_text.contains("Selected change") && !w.preview_text.contains("Wait before")
-    assert w.a.outbox.is_empty()
-    let _ = frame(mut w,108,26)
+    assert has(frame(mut w,108,26),"Ctrl-X c Send comment")
+    // Enter saved the comment. Pressed once more, it sends nothing.
     press(mut w,terminal.KEY_ENTER)
+    assert w.a.outbox.is_empty()
+    press(mut w,terminal.KEY_ENTER,terminal.MOD_CTRL)
     assert w.a.sending && w.a.outbox.len() == 1
+    assert w.a.outbox[0].contains("Selected change") && w.a.outbox[0].contains("More context") && !w.a.outbox[0].contains("Wait before")
     assert !w.a.outbox[0].contains("picture") && w.a.attachments.len() == 1 && w.prompt.text() == "unsent"
     session.complete_turn(mut w.a,true)
     session.finish_turn(mut w.a)
@@ -295,9 +297,8 @@ test "review safety saved historical feedback references the chosen version only
     save_note(mut w)
     feedback(mut w)
     assert !w.a.book.comments[0].outdated && w.a.book.comments[0].pinned
-    preview_feedback(mut w,false)
-    assert w.preview_text.contains(original) && !w.preview_text.contains("Changed proposal")
-    press(mut w,terminal.KEY_ESCAPE)
+    let first = batch_prompt(w,chosen_batch(w) ?? Batch {})
+    assert first.contains(original) && !first.contains("Changed proposal")
     press(mut w,'q')
     open_plan(mut w,at)
     start_comment(mut w)
@@ -305,12 +306,14 @@ test "review safety saved historical feedback references the chosen version only
     save_note(mut w)
     feedback(mut w)
     assert feedback_scope(w).mixed
-    preview_feedback(mut w,false)
-    assert w.a.focus != .Confirm
-    press(mut w,'s')
-    assert !w.a.book.comments[0].checked && w.a.book.comments[1].checked
-    preview_feedback(mut w,false)
-    assert w.preview_text.contains("Changed proposal") && !w.preview_text.contains("Original note")
+    // The highlighted comment decides which version goes. The other one stays.
+    let second = batch_prompt(w,chosen_batch(w) ?? Batch {})
+    assert second.contains("Changed proposal") && second.contains("Updated note") && !second.contains("Original note")
+    w.a.demo = false
+    w.a.thread_id = "test"
+    press(mut w,terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("Updated note")
+    assert !w.a.book.comments[0].sent && w.a.book.comments[0].checked && w.a.book.comments[1].sent
 }
 
 test "review safety comparison and rename identities survive duplicate paths" {
@@ -412,7 +415,7 @@ test "review safety edits track a middle or last source row through preview save
     assert w.view.cursor+1 == w.view.doc.rows.len()
 }
 
-test "review safety code and plan require separate previews even in a single read" {
+test "review safety code and plan comments go separately even in a single read" {
     let w = fixture()
     let _ = frame(mut w,108,26)
     current_plan(mut w)
@@ -430,13 +433,52 @@ test "review safety code and plan require separate previews even in a single rea
     save_note(mut w)
     press(mut w,'f')
     let s = frame(mut w,80,24)
-    assert has(s,"1 code  1 plan") && has(s,"Keep only this group")
-    press(mut w,terminal.KEY_ENTER)
-    assert w.a.focus != .Confirm && w.a.outbox.is_empty()
-    press(mut w,'s')
-    press(mut w,terminal.KEY_ENTER)
-    assert w.a.focus == .Confirm && w.confirming == "Fix"
-    assert w.preview_text.contains("Code note") && !w.preview_text.contains("Plan note")
+    assert has(s,"1 code  1 plan") && has(s,"Ctrl-X c Send 1 code comment")
+    press(mut w,'k')
+    assert has(frame(mut w,80,24),"Ctrl-X c Send 1 plan comment")
+    press(mut w,'j')
+    w.a.demo = false
+    w.a.thread_id = "test"
+    press(mut w,terminal.KEY_ENTER,terminal.MOD_CTRL)
+    assert w.a.outbox.len() == 1 && w.a.outbox[0].contains("Address the following")
+    assert w.a.outbox[0].contains("Code note") && !w.a.outbox[0].contains("Plan note")
+}
+
+test "Ctrl-Enter in a diff sends the comments on that diff and no others" {
+    for planning in [false,true] {
+        let w = fixture()
+        w.a.demo = false
+        w.a.thread_id = "test"
+        mode(mut w,planning)
+        execute(mut w,"diff","turn")
+        let _ = frame(mut w,108,26)
+        // Without a comment there is nothing to send.
+        assert !has(frame(mut w,108,26)," Ctrl-X c Send")
+        press(mut w,terminal.KEY_ENTER,terminal.MOD_CTRL)
+        assert w.a.outbox.is_empty() && w.a.hint.contains("Press c")
+        for (row,body) in [(2u64,"First"),(3u64,"Second")] {
+            w.view.cursor = row
+            press(mut w,'c')
+            w.note.set_text(body.clone())
+            press(mut w,terminal.KEY_ENTER)
+        }
+        assert w.a.hint.contains("Ctrl-X c Send")
+        w.a.book.comments.push(session.Comment { key:"elsewhere",side:"new",path:"b.ts",position:1,quote:"+two",body:"Other diff" })
+        for (cols,label) in [(108u64,"Ctrl-X c Send 2 comments"),(80u64,"Ctrl-X c Send 2 comments"),(60u64,"Ctrl-X c Send 2"),(36u64,"Ctrl-X c Send 2")] {
+            let s = frame(mut w,cols,26)
+            assert has(s,label) && has(s,"c Comment")
+        }
+        press(mut w,terminal.KEY_ENTER,terminal.MOD_CTRL)
+        let sent = w.a.outbox[w.a.outbox.len()-1]
+        assert w.a.sending && w.a.focus == .Chat && w.view.kind == .Chat
+        assert sent.contains("First") && sent.contains("Second") && !sent.contains("Other diff")
+        assert sent.contains(if planning { "without changing files" } else { "Address the following" })
+        assert w.a.book.comments[0].sent && w.a.book.comments[1].sent && !w.a.book.comments[2].sent
+        // A second press while they are on their way sends nothing more.
+        let before = w.a.outbox.len()
+        send_notes(mut w)
+        assert w.a.outbox.len() == before
+    }
 }
 
 test "review safety legacy comments retain fields and a wide glyph never copies partially" {

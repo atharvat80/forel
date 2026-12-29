@@ -16,6 +16,7 @@ test "dialog keeps the answer editor through completion, Enter defers and only e
     let q = session.Question { id:"id",question:"Question?",isSecret:.None,options:.None }
     w.a.requests.push(session.Pending { id:"async/1",title:"",details:"",questions:[move q],message_turn:"u",deferred:true })
     sync(mut w)
+    turn_to(mut w)
     paste(mut w,"my")
     engine.receive(mut w.a,"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t\",\"turn\":{\"id\":\"u\",\"status\":\"completed\"}}}")
     sync(mut w)
@@ -60,6 +61,7 @@ test "dialog keeps expired answers editable without forwarding them to the compo
     w.a.requests.push(session.Pending { id:"42",title:"",details:"",questions:[move q] })
     w.prompt.set_text("other")
     sync(mut w)
+    turn_to(mut w)
     paste(mut w,"hello")
     engine.receive(mut w.a,"{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"t\",\"requestId\":42}}")
     sync(mut w)
@@ -173,23 +175,18 @@ test "dialog MCP tool details wrap and return through both filtered lists" {
     assert !w.browser.detail && w.query.text() == "one"
 }
 
-test "approval shortcuts become prominent only after the typing guard" {
+test "the keys of an approval show once they work, and its choices never move" {
     let b = bench(80,24)
     b.write("w")
     b.ask(RUN)
     let waiting = b.draw()
     let hit = hit_of(waiting,.Allow)
-    let faint = false
-    for r in waiting.runs {
-        if r.x == hit.x && r.y == hit.y && r.text == "y" { faint = r.fg == .Muted && !r.bold }
-    }
-    assert faint
-    b.wait(1000)
+    assert reads(waiting,"Ctrl-X q to review")
+    for r in waiting.runs { assert r.x != hit.x || r.y != hit.y || r.text != "y" }
+    b.turn()
     let shown = b.draw()
     let capped = false
-    for r in shown.runs {
-        if r.x == hit.x && r.y == hit.y && r.text == "y" { capped = r.bold && r.bg == .Chip && r.fg == .Green }
-    }
+    for r in shown.runs { if r.x == hit.x && r.y == hit.y && r.text == "y" { capped = r.bold && r.bg == .Chip && r.fg == .Green } }
     assert capped && shown.at(hit.x,hit.y).action == .Allow && b.w.a.outbox.is_empty()
 }
 
@@ -199,6 +196,7 @@ test "dialog approvals lead with escaped command, keep raw details and cannot ch
     w.a.turn_id = "u"
     engine.receive(mut w.a,"{\"method\":\"item/commandExecution/requestApproval\",\"id\":77,\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"command\":\"echo example\",\"cwd\":\"/tmp\",\"reason\":\"Check files before the release build starts on this machine tonight\",\"additionalPermissions\":{\"network\":true}}}")
     sync(mut w)
+    turn_to(mut w)
     let s = frame(mut w,36,13)
     assert reads(s,"echo example") && has(s,"Decline") && has(s,"More") && !has(s,"This task only")
     assert !has(s,"requestApproval") && w.a.request_end > 0

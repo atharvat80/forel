@@ -214,7 +214,7 @@ priv fn read_agent(mut w: Workspace,mut p: Panes,settings: prefs.Preferences,col
     if !w.a.requests.is_empty() && !reader_request(w) {
         let ask = w.a.requests[0]
         let who = if ask.agent.is_empty() { if w.a.side.serial > 0 { "Side ${w.a.side.serial}" } else { "Main" } } else { ask.agent.clone() }
-        s.button(2,1,ui.tokens.fit("$who needs you   Esc to answer",width,.Right),.AgentBack,.Gold,.Base)
+        s.button(2,1,ui.tokens.fit("$who needs you   $REVIEW_KEY",width,.Right),.AgentBack,.Gold,.Base)
     } else if rows >= 18 {
         let facts: Vec<str> = []
         let about = session.agent_about(agent)
@@ -311,13 +311,9 @@ priv fn fold_target(mut w: Workspace,mut v: AgentReader) {
 
 // Keys that answer the request below the transcript or scroll its text.
 priv fn agent_answer(mut w: Workspace,key: tui.KeyEvent) -> bool {
-    if !reader_request(w) || key.mods != 0 { return false }
-    let code = key.code
-    let answer = code == 'y' || code == 'n' || code == 'a' || code == 'p' || code == 'r' || code == 'v' || code == 'm' ||
-        code == terminal.KEY_ESCAPE && (w.raw_approval || w.more_offers)
-    let turn = (code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN) && w.a.request_end > 0
-    if !answer && !turn { return false }
-    if ready(w) || turn { request_key(mut w,key) } else { w.guard.from = w.guard.clock }
+    if !taking(w) || key.mods != 0 { return false }
+    if (key.code == terminal.KEY_PAGE_UP || key.code == terminal.KEY_PAGE_DOWN) && w.a.request_end == 0 { return false }
+    request_key(mut w,key)
     true
 }
 priv fn AgentReader.back(mut v: AgentReader,rows: u64) { v.top = paint.sub(v.top,rows) }
@@ -338,6 +334,7 @@ priv fn agent_key(mut w: Workspace,mut p: Panes,key: tui.KeyEvent) {
     w.agent_feedback = ""
     w.a.hint = ""
     p.agent.hover = paint.Hit {}
+    if still_down(mut w,key) { return }
     if agent_answer(mut w,key) { return }
     p.agent.hold = ""
     let code = key.code
@@ -361,6 +358,7 @@ priv fn agent_key(mut w: Workspace,mut p: Panes,key: tui.KeyEvent) {
 priv fn agent_press(mut w: Workspace,mut p: Panes,s: paint.Scene,hit: paint.Hit,x: u64,y: u64) {
     w.agent_feedback = ""
     w.a.hint = ""
+    if awaits_approval(w) { leave_request(mut w) }
     p.agent.marked = false
     p.agent.target = 0
     match hit.action {

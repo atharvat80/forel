@@ -1,7 +1,7 @@
 namespace desk
 
 priv fn reading_focus(w: Workspace) -> bool {
-    !w.passive && !dialog_open(w) && (w.feedback.open || w.a.focus != .Chat)
+    !w.passive && !taking(w) && !dialog_open(w) && (w.feedback.open || w.a.focus != .Chat)
 }
 
 // Measure the same labels we draw. Keep the document controls together in
@@ -90,18 +90,20 @@ priv fn doc_actions(mut s: paint.Scene,w: Workspace,y: u64,plan: bool,one_line: 
 priv fn note_actions(mut s: paint.Scene,w: Workspace,from: u64,y: u64,to: u64,plan: bool) {
     let at = from
     let edge = to
-    let narrow = s.cols < 60
+    let key = send_key(w)
     let write = !plan || writable(w)
-    let ready = if plan && write { note_count(w,w.view.key,w.view.revision) } else { 0u64 }
+    let ready = if write { batch_size(w,page_batch(w)) } else { 0u64 }
+    let narrow = s.cols < (if !plan && ready > 0 { 80 } else { 60 })
     let empty = !plan && w.view.doc.files.is_empty()
-    if !plan && !empty {
+    // The smallest window has no room for both these and Send.
+    if !plan && !empty && (ready == 0 || s.cols >= 45) {
         right_button(mut s,mut edge,y,if narrow { " n › " } else { " n Next hunk " },.Next,.Text,0,.Panel,true)
         right_button(mut s,mut edge,y,if narrow { " p ‹ " } else { " p Prev hunk " },.Prev,.Text,0,.Panel,true)
     }
-    if ready > 0 { right_button(mut s,mut edge,y,if narrow { " s Send $ready " } else { " s ${send_label(ready)} " },.SendNotes,.Green,0,.Panel,true) }
+    if ready > 0 { right_button(mut s,mut edge,y,if narrow { " $key Send $ready " } else { " $key ${send_label(ready)} " },.SendNotes,.Green,0,.Panel,true) }
     if write && !empty { left_button(mut s,mut at,y,if narrow || ready > 0 { " c Comment " } else { " c Add comment " },.Comment,.Text,1,.Panel,true) }
     let count = session.comment_count(w.a)
-    let label = if count > 0 && at+paint.width(" f Comments $count ") <= edge { " f Comments $count " } else if ready > 0 && s.cols < 45 { " f All " } else { " f Comments " }
+    let label = if count > 0 && at+paint.width(" f Comments $count ") <= edge { " f Comments $count " } else if ready > 0 && at+paint.width(" f Comments ") > edge { " f All " } else { " f Comments " }
     left_button(mut s,mut at,y,label,.Comments,.Text,3,.Panel,true)
     if !plan && !empty { diff_hints(mut s,w,at,y,edge) }
 }
@@ -219,16 +221,16 @@ priv fn doc_status(mut s: paint.Scene,w: Workspace,y: u64,plan: bool,lost: bool,
     let tree = w.view.key == "worktree"
     if w.review_failed { s.put(2,y,size,notes_issue(w),.Gold) }
     else if tree && w.load.diff { s.put(2,y,size,"Loading working tree…",.Accent) }
+    else if !w.a.hint.is_empty() && !lost { hint_bar(mut s,y,w.a.hint) }
     else if tree && !w.a.working_issue.is_empty() { s.put(2,y,size,if w.a.working_diff.is_empty() { "r Retry    t Turn diff" } else { w.a.working_issue.clone() },.Gold) }
     else if lost { s.put(2,y,size,"This line changed while you were writing",.Gold) }
-    else if !w.a.hint.is_empty() { hint_bar(mut s,y,w.a.hint) }
     else if w.view.missing { s.put(2,y,size,"Line changed. Choose a line.",.Gold) }
     else if plan && newer_plan(w) {
         let text = "${plan_label(w.a,w.a.entries[session.latest(w.a,.Plan)].key,0)} is ready"
         s.put(2,y,size,text,.Plan,.Base,true)
         s.shortcut(3+paint.width(text),y," n Open ",.NewerPlan,.Text,.Panel)
     }
-    else if plan && note_count(w,w.view.key,w.view.revision) > 0 && !extra_text(w,w.view.key).is_empty() {
+    else if batch_size(w,page_batch(w)) > 0 && !extra_text(w,if plan { w.view.key.clone() } else { CODE.clone() }).is_empty() {
         s.put(2,y,size,"Your instructions go with these comments    f Comments",.Muted)
     }
     else {
@@ -255,7 +257,7 @@ priv fn scroll_page(mut w: Workspace,row: u64,free: bool) {
 // Whether all actions of a page fit in one line below it.
 priv fn one_action_line(w: Workspace,cols: u64,plan: bool) -> bool {
     if !plan { return cols >= 96 }
-    w.view.draft || cols >= (if note_count(w,w.view.key,w.view.revision) > 0 { 92 } else { 72 })
+    w.view.draft || cols >= (if batch_size(w,page_batch(w)) > 0 { 92 } else { 72 })
 }
 priv fn document_screen(mut s: paint.Scene,mut w: Workspace,bottom: u64,focus: session.Focus) {
     if focus == .Usage { usage_screen(mut s,mut w,bottom); return }
@@ -398,23 +400,23 @@ priv fn feedback_screen(mut s: paint.Scene,mut w: Workspace,bottom: u64) {
     feedback_actions(mut s,w,y,scope)
 }
 
-// Preview what goes to Codex, or why there is nothing to preview.
-priv fn preview_actions(mut s: paint.Scene,w: Workspace,y: u64,scope: Scope,single: bool) {
-    let left = if single { s.cols-42 } else { 1u64 }
-    let planning = w.a.planning
-    if w.load.diff { s.put(left+1,y,30,"Loading working tree…",.Accent,.Panel) }
-    else if scope.code+scope.plans == 0 && unverified(w) > 0 { s.shortcut(left,y," ↵ Check lines again ",.Fix,.Gold,.Panel) }
-    else if scope.code+scope.plans == 0 { s.put(left+1,y,30,"No current comments selected",.Muted,.Panel) }
-    else if scope.mixed { s.shortcut(if single { s.cols-25 } else { left },y," s Keep only this group ",.KeepGroup,.Gold,.Panel) }
-    else if scope.plans > 0 { s.shortcut(if single { s.cols-21 } else { left },y," ↵ Preview revision ",.Discuss,.Green,.Panel) }
-    else if s.cols < 44 {
-        s.put(2,y,8,"Preview",.Muted,.Panel)
-        s.shortcut(10,y,if planning { " ↵ Discuss " } else { " p Discuss " },.Discuss,.Text,.Panel)
-        s.shortcut(23,y,if planning { " f Fix " } else { " ↵ Fix " },.Fix,.Text,.Panel)
-    } else {
-        s.shortcut(left,y,if planning { " ↵ Preview discussion " } else { " p Preview discussion " },.Discuss,.Text,.Panel)
-        s.shortcut(left+24,y,if planning { " f Preview fix " } else { " ↵ Preview fix " },.Fix,.Text,.Panel)
+// The one button that sends, or why there is nothing to send.
+priv fn send_action(mut s: paint.Scene,w: Workspace,y: u64,scope: Scope) {
+    let edge = s.cols-1
+    let key = send_key(w)
+    let note = ""
+    let waits = w.load.diff && scope.plans == 0
+    if waits { note = "Loading working tree…" }
+    else if chosen_batch(w) is .Some(b) {
+        let n = batch_size(w,b)
+        let label = if !others(w,b) { send_label(n) } else { "Send $n ${if b.plan { "plan" } else { "code" }} ${if n == 1 { "comment" } else { "comments" }}" }
+        right_button(mut s,mut edge,y," $key $label ",.SendNotes,.Green,0,.Panel,true)
+        return
     }
+    else if scope.plans+scope.code > 0 { note = "Highlight what to send" }
+    else if unverified(w) > 0 { right_button(mut s,mut edge,y," $key Check lines again ",.SendNotes,.Gold,0,.Panel,true); return }
+    else { note = "Nothing selected" }
+    s.put(edge-paint.width(note)-1,y,paint.width(note),note,if waits { .Accent } else { .Muted },.Panel)
 }
 priv fn feedback_actions(mut s: paint.Scene,w: Workspace,y: u64,scope: Scope) {
     let selected = w.feedback.selected
@@ -435,5 +437,5 @@ priv fn feedback_actions(mut s: paint.Scene,w: Workspace,y: u64,scope: Scope) {
         s.shortcut(22,row," d Delete ",.Delete,.Error,.Panel)
     }
     if extra { s.shortcut(34,row,indicator,.Extra,.Text,.Panel) }
-    preview_actions(mut s,w,y,scope,single)
+    send_action(mut s,w,y,scope)
 }

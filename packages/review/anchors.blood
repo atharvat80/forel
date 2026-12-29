@@ -95,6 +95,34 @@ pub fn reconcile(mut c: session.Comment,d: Document) {
     } else { c.checked = false }
 }
 
+// Follows a line on the new side through the patch of a later turn. False once
+// that patch took it out. Other hands can move lines in between, so where the
+// numbers no longer fit, the text alone decides.
+pub fn carry(mut c: session.Comment,d: Document) -> bool {
+    let text = if c.quote.is_empty() { "" } else { c.quote[1..].clone() }
+    let shift = 0i64
+    let path = c.path.clone()
+    let inside = false
+    let taken = false
+    for line in d.lines {
+        if line.old == 0 && line.new_line == 0 || line.old_path != c.path { continue }
+        path = line.path.clone()
+        let same = line.old > 0 && !line.left.is_empty() && line.left[1..] == text
+        if line.new_line == 0 && same { taken = true }
+        if line.old == c.position {
+            if same && line.new_line == 0 { return false }
+            if same { c.position = line.new_line; c.path = move path; return true }
+            inside = true
+        }
+        if line.old == 0 { if !inside && line.new_line.to_i64()-shift <= c.position.to_i64() { shift += 1 } }
+        else if line.new_line == 0 && line.old < c.position { shift -= 1 }
+    }
+    if inside && taken { return false }
+    c.position = (c.position.to_i64()+shift).to_u64()
+    c.path = move path
+    true
+}
+
 // Keep the block's full range for comment reconciliation and a separate
 // source position for the editor. Continuation rows may begin after Markdown
 // syntax, or have no literal source (e.g. a rendered diagram).

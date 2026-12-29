@@ -10,7 +10,8 @@ priv fn bindings() -> Vec<Binding> {
         Binding { code:'b',key:"b",name:"Sessions" },
         Binding { code:'i',key:"i",name:"Inspector" },
         Binding { code:'v',key:"v",name:"Voice" },
-        Binding { code:'q',key:"q",name:"Questions" },
+        Binding { code:'q',key:"q",name:"Approvals and questions" },
+        Binding { code:'c',key:"c",name:"Send comments" },
         Binding { code:'g',key:"g",name:"Agents" },
         Binding { code:'u',key:"u",name:"Usage" },
         Binding { code:'z',key:"z",name:"Expand" },
@@ -52,6 +53,7 @@ priv fn prefix_hint(w: Workspace,width: u64) -> str {
             if priority != rank { continue }
             if !submit && (b.code == 'p' && session.latest(w.a,.Plan) == w.a.entries.len() ||
                 b.code == 'd' && session.latest(w.a,.Changes) == w.a.entries.len() ||
+                b.code == 'c' && !on_notes(w) ||
                 b.code == terminal.KEY_ENTER && session.ready_plan(w.a) is .None) { continue }
             let next = "   ${b.key} ${if submit { "Send" } else { b.name.clone() }}"
             if paint.width(hint)+paint.width(next)+6 <= width { hint.push(next) }
@@ -75,7 +77,12 @@ priv fn pane_key(mut w: Workspace,c: u32) -> bool {
     else if c == 'i' { w.pane_action = "focus-info" }
     else if c == terminal.KEY_TAB { w.pane_action = "cycle" }
     else if c == 'g' { w.pane_action = "agents" }
-    else if c == 'q' { w.pane_action = "questions" }
+    else if c == 'q' {
+        // The one in front first. The others are listed.
+        if w.a.requests.is_empty() { w.pane_action = "questions" }
+        else if taking(w) { w.a.hint = if engine.asking(w.a) { "Answer this question first" } else { "Answer the approval first" } }
+        else { focus_request(mut w); w.pane_action = "request" }
+    }
     else if c == 's' { w.side_action = "choose" }
     else if c == 'h' { w.side_action = "hide" }
     else if c == 'w' { w.side_action = "close" }
@@ -91,6 +98,9 @@ priv fn latest_diff(mut w: Workspace) {
 }
 priv fn prefix_action(mut w: Workspace,c: u32) {
     if c == terminal.KEY_ESCAPE { return }
+    if c == 'c' && on_notes(w) { send_notes(mut w); return }
+    // These leave the request alone. The others go somewhere else.
+    if !among("q z a f [ ]",key_name(c,0)) && c != terminal.KEY_UP && c != terminal.KEY_DOWN { leave_request(mut w) }
     if chord_sends(w,c) { if composing(w) { primary_action(mut w) }; return }
     if tool_key(mut w,c) || pane_key(mut w,c) { return }
     if c == '?' { shortcuts(mut w) }
@@ -106,5 +116,6 @@ priv fn prefix_action(mut w: Workspace,c: u32) {
     else if c == 'u' { execute(mut w,"usage") }
     else if c == 'v' { execute(mut w,"voice") }
     else if c == 'z' { expand_view(mut w) }
+    else if c == 'c' { w.a.hint = if beside(w) { "Press Tab first" } else { "Open a plan or diff first" } }
     else { w.a.hint = "Unknown key    Ctrl-X ? Help" }
 }
