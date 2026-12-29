@@ -37,6 +37,10 @@ pub struct Album {
     priv moving: bool = false
     // When the next frame of a GIF on screen is due. Zero when none moves.
     priv due: u64 = 0
+    // Something on this computer can draw diagrams. Looked up once.
+    priv tool: Option<bool> = .None
+    // Where the diagram that is being drawn has its files.
+    priv folder: str = ""
     // One picture at a time.
     priv key: str = ""
     priv started: u64 = 0
@@ -298,8 +302,10 @@ priv fn add_clip(mut a: Album,id: u32,d: Decoded,used: u64) -> str {
     ""
 }
 
-// Moves the GIFs on screen on to the frame that is due, before pictures are sent.
+// Before pictures are sent, each size on screen gets a picture of its own and
+// the GIFs move on to the frame that is due.
 priv fn play_clips(mut a: Album,mut s: paint.Scene,w: desk.Workspace,now: u64) {
+    paint.share(mut a.gallery,mut s)
     a.due = paint.play(mut a.gallery,mut s,now,desk.animated(w) && w.focused)
 }
 
@@ -316,7 +322,7 @@ priv fn start_worker(mut a: Album,mut painter: Job,args: Vec<str>,move input: Op
 priv fn arrived(mut a: Album,raw: str) {
     if a.key.starts_with("pet:") { finish_pet(mut a,raw) }
     else if a.key.starts_with("built:") { finish_bundled(mut a,raw) }
-    else { finish_picture(mut a,std.json.decode<Decoded>(raw) ?? Decoded { issue:"Cannot show this image" }) }
+    else { finish_picture(mut a,std.json.decode<Decoded>(raw) ?? Decoded { issue:if a.key.starts_with(DRAWING) { NO_DRAWING } else { "Cannot show this image" } }) }
 }
 
 // Moves the running decode forward. True when a picture arrived.
@@ -405,11 +411,12 @@ priv fn chat_images(mut a: Album,mut painter: Job,mut chat: desk.Workspace,shown
     needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let changed = set_images(mut chat.diagrams.images,shown,cell_w,cell_h)
     let (loaded,reflow) = load_shots(mut a,mut painter,mut chat.diagrams.images,mut chat.a.blobs,chat.a.project,place,now)
-    if changed || reflow {
+    let (drew,again) = load_diagrams(mut a,mut painter,mut chat.diagrams,shown,desk.chart_theme(chat),now)
+    if changed || reflow || again {
         chat.history.width = 0
         chat.view.doc.width = 0
     }
-    changed || loaded
+    changed || loaded || drew
 }
 
 // What the open conversations can still show. An inline image counts while a
@@ -417,6 +424,7 @@ priv fn chat_images(mut a: Album,mut painter: Job,mut chat: desk.Workspace,shown
 priv struct Reach { ids: Vec<u32> = [], names: Vec<str> = [] }
 priv fn reach(mut r: Reach,w: desk.Workspace) {
     reach_book(mut r,w.diagrams.images)
+    reach_diagrams(mut r,w.diagrams)
     for e in w.a.entries { for name in e.images { if name.starts_with("blob:") { r.names.push(name.clone()) } } }
     for e in w.a.info.transcript { for name in e.images { if name.starts_with("blob:") { r.names.push(name.clone()) } } }
 }
@@ -426,7 +434,7 @@ priv fn sweep(mut a: Album,w: desk.Workspace,sides: desk.Sides) -> bool {
     let r = Reach {}
     let reading = false
     desk.each(w,sides) { one => { reach(mut r,one); if one.a.thread_id == sides.panes.owner { reading = true } } }
-    if reading { reach_book(mut r,sides.panes.agent.diagrams.images) }
+    if reading { reach_book(mut r,sides.panes.agent.diagrams.images); reach_diagrams(mut r,sides.panes.agent.diagrams) }
     let kept: Vec<Loaded> = []
     let freed = false
     for item in std.mem.take(mut a.loaded) {
@@ -448,7 +456,8 @@ priv fn retry_shots(mut book: transcript.Images) -> bool {
     changed
 }
 priv fn retry_images(mut w: desk.Workspace) -> bool {
-    if !retry_shots(mut w.diagrams.images) { return false }
+    let shots = retry_shots(mut w.diagrams.images)
+    if !retry_diagrams(mut w.diagrams) && !shots { return false }
     w.history.width = 0
     w.view.doc.width = 0
     true
@@ -494,7 +503,8 @@ priv fn reclaim(mut w: desk.Workspace,mut sides: desk.Sides,mut a: Album,arrived
     a.late = closed && a.started != 0
     if !sweep(mut a,w,sides) { return false }
     let changed = desk.any_mut(mut w,mut sides) { one => retry_images(mut one) }
-    if retry_shots(mut sides.panes.agent.diagrams.images) { desk.reflow_agent(mut sides); changed = true }
+    let agent = retry_shots(mut sides.panes.agent.diagrams.images)
+    if retry_diagrams(mut sides.panes.agent.diagrams) || agent { desk.reflow_agent(mut sides); changed = true }
     changed
 }
 
@@ -516,6 +526,7 @@ priv fn pictures(mut w: desk.Workspace,mut sides: desk.Sides,mut a: Album,mut pa
     a.moving = desk.animated(w)
     let shown = w.prefs.on(.Images) && caps.color != .Mono && caps.color != .C16 && !desk.plain(w)
     let arrived = poll_picture(mut a,mut painter,now)
+    clear_drawing(mut a)
     let dirty = arrived
     if chat_images(mut a,mut painter,mut w,shown,cell_w,cell_h,now,"main") { dirty = true }
     for chat in mut sides.chats { if chat_images(mut a,mut painter,mut chat,shown,cell_w,cell_h,now,"side") { dirty = true } }
@@ -525,6 +536,7 @@ priv fn pictures(mut w: desk.Workspace,mut sides: desk.Sides,mut a: Album,mut pa
         let side = sides.focused && sides.current < sides.chats.len()
         if side { changed = load_shots(mut a,mut painter,mut sides.panes.agent.diagrams.images,mut sides.chats[sides.current].a.blobs,project,"agent",now).0 || changed }
         else { changed = load_shots(mut a,mut painter,mut sides.panes.agent.diagrams.images,mut w.a.blobs,project,"agent",now).0 || changed }
+        changed = load_diagrams(mut a,mut painter,mut sides.panes.agent.diagrams,shown,desk.chart_theme(w),now).0 || changed
     }
     if changed { desk.reflow_agent(mut sides); dirty = true }
     // After every picture that arrived has found its place above.

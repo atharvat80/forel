@@ -1,0 +1,118 @@
+namespace diagrams
+
+// Mermaid as SVG. The size comes from the same layout as the drawing, so a
+// conversation can keep the room free before there is a picture.
+pub const MAX_SOURCE: u64 = 32768
+
+// How large a drawing is, in points with text of 12, or why there is none.
+pub struct Size { w: u64 = 0, h: u64 = 0, issue: str = "" }
+
+// The colors of a drawing as 0xRRGGBB. It has no background of its own.
+@derive(Copy,std.Eq)
+pub struct Palette {
+    text: u32 = 0xe6e6ea
+    muted: u32 = 0xa3a4a8
+    line: u32 = 0x8b949e
+    border: u32 = 0x63a8f8
+    fill: u32 = 0x22242a
+    group: u32 = 0x1b1d23
+    ground: u32 = 0x14161b
+}
+priv fn Palette.list(p: Palette) -> [u32; 7] { [p.text,p.muted,p.line,p.border,p.fill,p.group,p.ground] }
+// As one word for a command line, and back.
+pub fn Palette.word(p: Palette) -> str {
+    let parts: Vec<str> = []
+    for c in p.list() { parts.push("$c") }
+    std.text.join(parts,",")
+}
+pub fn palette(word: str) -> Option<Palette> {
+    let all: Vec<u32> = []
+    for part in word.split(",") {
+        let n = std.num.parse_u64(part) ?? { return .None }
+        if n > 0xffffff { return .None }
+        all.push(n.to_u32())
+    }
+    if all.len() != 7 { return .None }
+    .Some(Palette { text:all[0],muted:all[1],line:all[2],border:all[3],fill:all[4],group:all[5],ground:all[6] })
+}
+
+// Text takes the room the terminal would give it, not the same for every
+// character, so wide scripts fit in their boxes.
+@derive(Copy)
+priv struct Cells { base: mermaid.HeadlessMeasure }
+priv fn cells(text: str) -> str {
+    if text.is_ascii() { return text.clone() }
+    let out = ""
+    let at = 0u64
+    while at < text.len() {
+        let next = std.text.next_grapheme(text,at)
+        let part = text[at..next].clone()
+        if part == " " || part == "\n" { out.push(part) } else { out.push(paint.repeat("x",paint.width(part))) }
+        at = next
+    }
+    out
+}
+impl mermaid.TextMeasure for Cells {
+    fn measure_line(m: Self,text: str,font: mermaid.FontSpec) -> mermaid.TextBox { m.base.measure_line(cells(text),font) }
+    fn measure_wrap(m: Self,text: str,font: mermaid.FontSpec,max_w: f32) -> mermaid.TextBox { m.base.measure_wrap(cells(text),font,max_w) }
+}
+
+priv fn ink(rgb: u32) -> color.Rgba { color.from_rgba_u32((rgb << 8) | 0xff) }
+priv fn style_of(p: Palette) -> mermaid.Style {
+    let style = mermaid.Style.dark()
+    style.limits = mermaid.Limits { max_input_bytes: MAX_SOURCE, max_nodes: 200, max_edges: 400, max_subgraphs: 40, max_depth: 8 }
+    style.padding = 8.0
+    style.auto_turn = false
+    style.max_width = 0.0
+    style.min_scale = 1.0
+    style.font_pt = 12.0
+    style.text = ink(p.text)
+    style.muted = ink(p.muted)
+    style.line = ink(p.line)
+    style.node_border = ink(p.border)
+    style.node_fill = ink(p.fill)
+    style.cluster_fill = ink(p.group)
+    style.cluster_border = ink(p.line)
+    style.label_bg = ink(p.ground)
+    style.surface = ink(p.ground)
+    style.surface_border = ink(p.ground)
+    style
+}
+priv fn issue_of(e: mermaid.Error) -> str {
+    match e {
+        .Empty => "Nothing to draw"
+        .UnsupportedDiagram { header,.. } => "No preview for ${ui.tokens.fit(header.split(" ")[0],24,.Right)}"
+        .Syntax { line,.. } => "Cannot draw line $line"
+        .LimitExceeded { .. } => "Too large to draw"
+    }
+}
+priv fn place(source: str,style: mermaid.Style) -> mermaid.Scene fails { mermaid.Error } {
+    let chart = mermaid.parse_with_limits(source,style.limits)?
+    mermaid.layout_with(chart,style,Cells { base:mermaid.HeadlessMeasure {} })?
+}
+priv fn whole(x: f32) -> u64 { std.f32.max(1.0,x).to_u64() }
+
+pub fn measure(source: str) -> Size {
+    if source.len() > MAX_SOURCE { return Size { issue:"Too large to draw" } }
+    match try place(source,style_of(Palette {})) {
+        .Ok(scene) => Size { w:whole(scene.width),h:whole(scene.height) }
+        .Err(e) => Size { issue:issue_of(e) }
+    }
+}
+
+// The drawing as a document of `w` by `h` pixels. Empty when there is none.
+pub fn svg(source: str,p: Palette,w: u64,h: u64) -> str {
+    let style = style_of(p)
+    match try place(source,style) {
+        .Ok(scene) => {
+            // The middle of a label is where it should be, but not every
+            // renderer knows `dominant-baseline`. Without it, a label stands
+            // on its middle, which is about a third of its size too high.
+            for l in mut scene.labels { l.y += 0.35*l.font.size_pt }
+            let body = mermaid.to_svg_bare(scene,style).replace(" dominant-baseline=\"central\"","")
+            let open = body.find(">") ?? { return "" }
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$w\" height=\"$h\" viewBox=\"0 0 ${scene.width} ${scene.height}\">${body[open+1..]}"
+        }
+        .Err(_) => ""
+    }
+}

@@ -19,22 +19,6 @@ test "streaming incomplete fences and GFM tables render in cell widths" {
     for r in rows { assert paint.width(paint.row_text(r)) <= 30 }
 }
 
-test "Mermaid is cached only after the fence closes" {
-    let book = Diagrams {}
-    let out: Vec<paint.Row> = []
-    let sample = "\x60\x60\x60mermaid\nflowchart LR\nA[Read] --> B[Write]\n"
-    document(mut out,sample,66,1,mut book)
-    assert book.charts.is_empty()
-    out.clear()
-    document(mut out,"${sample}\x60\x60\x60",66,1,mut book)
-    assert book.charts.len() == 1
-    assert out[0].action == .Diagram
-    assert std.text.join(book.charts[0].preview,"\n").contains("Write")
-    assert std.text.join(book.charts[0].preview,"\n").contains("▶")
-    document(mut out,"${sample}\x60\x60\x60",66,1,mut book)
-    assert book.charts.len() == 1
-}
-
 test "reading density spaces blocks, wraps list text and keeps table rows contiguous" {
     let rows: Vec<paint.Row> = []
     let book = Diagrams {}
@@ -53,23 +37,6 @@ test "reading density spaces blocks, wraps list text and keeps table rows contig
     for row in rows { assert !row.spacer }
 }
 
-test "Mermaid source fallback, bounds, directions and subgraphs" {
-    for sample in ["sequenceDiagram\nA->>B: hi","graph TD\nA -->","other"] {
-        let rows: Vec<paint.Row> = []
-        markdown(mut rows,"```mermaid\n$sample\n```",50)
-        assert paint.row_text(rows[0]).contains("mermaid")
-        assert rows[0].action == .None
-    }
-    for header in ["TD","BT","LR","RL"] {
-        let rows: Vec<paint.Row> = []
-        let book = Diagrams {}
-        document(mut rows,"~~~mermaid\ngraph $header\nsubgraph test\nA[One] --> B[Two]\nend\nB -->|ok| C[Three]\n~~~",92,1,mut book)
-        assert rows[0].action == .Diagram
-        let text = std.text.join(book.charts[0].preview,"\n")
-        assert text.contains("test") && text.contains("Three") && text.contains("ok")
-    }
-}
-
 test "parent ordered list counter survives nested ordered and bullet lists" {
     let rows: Vec<paint.Row> = []
     markdown(mut rows,"4. parent\n   1. one\n   2. two\n5. next\n   - nested\n6. last",40)
@@ -78,12 +45,12 @@ test "parent ordered list counter survives nested ordered and bullet lists" {
     assert paint.row_text(rows[5]) == "6. last"
 }
 
-test "identical diagrams reuse geometry and keep separate display choices" {
+test "identical diagrams keep separate display choices" {
     let rows: Vec<paint.Row> = []
-    let book = Diagrams {}
+    let book = Diagrams { drawn:true }
     let sample = "~~~mermaid\ngraph TD\nA --> B\n~~~"
     document(mut rows,"$sample\n\n$sample",72,0,mut book)
-    assert book.charts.len() == 1 && book.views.len() == 2
+    assert book.views.len() == 2
     book.views[0].raw = true
     rows.clear()
     document(mut rows,"$sample\n\n$sample",72,0,mut book)

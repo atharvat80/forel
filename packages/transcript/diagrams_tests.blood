@@ -1,47 +1,192 @@
 namespace transcript
 
 priv fn fenced(source: str) -> str { "```mermaid\n$source\n```" }
-priv fn drawn(mut book: Diagrams,source: str,owner: str) -> paint.Row {
+priv fn laid_out(mut book: Diagrams,text: str,w: u64 = 72,owner: str = "message/0") -> Vec<paint.Row> {
     let rows: Vec<paint.Row> = []
-    document(mut rows,fenced(source),72,0,mut book,0,owner)
-    rows[0].clone()
+    document(mut rows,text,w,0,mut book,0,owner)
+    rows
 }
-priv fn chart_of(book: Diagrams,view: u64) -> str { std.text.join(book.charts[book.views[view].chart].preview,"\n") }
-
-test "invalid diagrams leave room for later valid ones" {
-    let book = Diagrams {}
-    let first = drawn(mut book,"flowchart LR\nFirst --> Second","message/0")
-    assert first.action == .Diagram
-    book.views[first.index].raw = true
-    for i in 0..300 { assert drawn(mut book,"flowchart LR\nA$i -->","message/${i+1}").action == .None }
-    let late = drawn(mut book,"flowchart LR\nLate --> Chart","message/400")
-    assert late.action == .Diagram && late.index != first.index && chart_of(book,late.index).contains("Late")
-    // What was drawn before keeps its view, its choice and its chart.
-    let again = drawn(mut book,"flowchart LR\nFirst --> Second","message/0")
-    assert again.index == first.index && again.source && book.views.len() == 2 && chart_of(book,first.index).contains("First")
-    book.expanded = first.index+1
-    let shown = ""
-    for r in expanded(mut book,60,40) { shown.push(paint.row_text(r)) }
-    assert shown.contains("First") && !shown.contains("Late")
-    assert book.charts.len() == 2 && book.failed.len() <= 128
+priv fn drawing_book() -> Diagrams { Diagrams { drawn:true,images:Images { shown:true } } }
+priv fn chain(n: u64) -> str {
+    let out = "flowchart TD"
+    for i in 0..n { out.push("\nN$i --> N${i+1}") }
+    out
 }
 
-test "a diagram that is edited gives back the room of its old versions" {
-    let book = Diagrams {}
-    let kept = drawn(mut book,"flowchart LR\nKept --> Here","message/0")
-    let view = drawn(mut book,"flowchart LR\nDraft --> Zero","plan/a")
-    for i in 0..300 {
-        let r = drawn(mut book,"flowchart LR\nDraft --> N$i","plan/a")
-        assert r.action == .Diagram && r.index == view.index && chart_of(book,view.index).contains("N$i")
+test "a diagram takes the same few rows before and after it is drawn" {
+    let book = drawing_book()
+    for (source,w) in [("flowchart LR\nA --> B",72u64),(chain(40),72),(chain(40),30),("sequenceDiagram\nA->>B: hi",50)] {
+        book.views.clear()
+        let before = laid_out(mut book,fenced(source),w)
+        assert before[0].action == .Diagram && !before[0].overflow && paint.row_text(before[0]).contains("Drawing…") == (w > 40)
+        assert before.len() > 1 && before.len() <= 1+TALLEST
+        for r in before[1..] { assert r.spacer && r.tile.id == 0 && r.action == .Expand }
+        book.views[0].art.id = 7
+        let after = laid_out(mut book,fenced(source),w)
+        assert after.len() == before.len() && !paint.row_text(after[0]).contains("Drawing…")
+        for i in 1..after.len() { let t = after[i].tile; assert t.id == 7 && t.line == i-1 && t.rows == after.len()-1 && after[i].indent+t.cols <= w }
     }
-    assert book.charts.len() <= 128 && book.views.len() == 2 && chart_of(book,kept.index).contains("Kept")
 }
 
-test "charts that are all in use stay, and one more shows its source" {
+test "without pixels a diagram is its source, and a long one folds" {
     let book = Diagrams {}
-    for i in 0..128 { assert drawn(mut book,"flowchart LR\nA --> N$i","message/$i").action == .Diagram }
-    assert drawn(mut book,"flowchart LR\nA --> More","message/200").action == .None
-    assert drawn(mut book,"flowchart LR\nA --> N5","message/201").action == .Diagram
-    for i in 0..128 { assert chart_of(book,i).contains("N$i") }
-    assert book.charts.len() == 128
+    let short = laid_out(mut book,fenced("flowchart LR\nA --> B"))
+    assert short.len() == 3 && short[0].overflow && paint.row_text(short[1]) == "flowchart LR"
+    assert !book.views[0].measured
+    let text = fenced(chain(40))
+    let long = laid_out(mut book,text)
+    assert long.len() == 14 && long[13].action == .SourceAll && paint.row_text(long[13]) == "Show all 41 lines"
+    book.views[long[13].index].open = true
+    let all = laid_out(mut book,text)
+    assert all.len() == 43 && paint.row_text(all[42]) == "Show less" && paint.row_text(all[41]) == "N39 --> N40"
+}
+
+test "a diagram that is still being written stays as small as a finished one" {
+    let book = drawing_book()
+    let text = fenced(chain(40))
+    let at = 0u64
+    while at < text.len() {
+        at = paint.min(text.len(),at+37)
+        assert laid_out(mut book,text[..at].clone()).len() <= 14
+    }
+    assert book.views.len() == 1 && book.views[0].measured
+}
+
+test "what cannot be drawn shows its source and why" {
+    let book = drawing_book()
+    let rows = laid_out(mut book,fenced("erDiagram\nA ||--o{ B : has"))
+    assert rows[0].overflow && paint.row_text(rows[0]).contains("No preview for erDiagram") && paint.row_text(rows[1]) == "erDiagram"
+    let fine = laid_out(mut book,fenced("flowchart LR\nA --> B"),72,"message/1")
+    book.views[fine[0].index].art.issue = "Cannot draw this diagram"
+    let failed = laid_out(mut book,fenced("flowchart LR\nA --> B"),72,"message/1")
+    assert failed[0].overflow && paint.row_text(failed[1]) == "flowchart LR"
+}
+
+test "a diagram keeps its view and picture when the text around it changes" {
+    let book = drawing_book()
+    let one = fenced("flowchart LR\nOne --> Here")
+    let two = fenced("flowchart LR\nTwo --> There")
+    let _ = laid_out(mut book,"$one\n\n$two")
+    book.views[0].art.id = 1
+    book.views[1].art.id = 2
+    book.views[1].raw = true
+    let _ = laid_out(mut book,"New words first.\n\n$one\n\nMore.\n\n$two")
+    assert book.views.len() == 2 && book.views[0].art.id == 1 && book.views[1].art.id == 2 && book.views[1].raw
+    // An edit asks for a new picture, and old versions leave nothing behind.
+    for i in 0..300 { let _ = laid_out(mut book,"$i\n\n${fenced("flowchart LR\nOne --> N$i")}") }
+    assert book.views.len() == 2
+    let live = 0u64
+    for v in book.views { if !v.stale { live += 1; assert v.art.id == 0 && v.source.contains("N299") } }
+    assert live == 1
+}
+
+test "a diagram put above others leaves them their choices" {
+    let book = drawing_book()
+    let one = fenced("flowchart LR\nOne --> Here")
+    let two = fenced("flowchart LR\nTwo --> There")
+    let _ = laid_out(mut book,"$one\n\n$two")
+    book.views[0].art.id = 1
+    book.views[0].raw = true
+    book.views[1].art.id = 2
+    let _ = laid_out(mut book,"${fenced("flowchart LR\nNew --> First")}\n\n$one\n\n$two")
+    assert book.views.len() == 3 && book.views[0].art.id == 1 && book.views[0].raw && book.views[1].art.id == 2
+    assert !book.views[2].raw && book.views[2].art.id == 0 && book.views[2].offset == 0
+}
+
+test "even a very tall diagram can be zoomed, and keeps its shape" {
+    for (steps,cols,rows) in [(20u64,29u64,6u64),(45,101,19),(45,101,31),(60,195,51),(150,101,31)] {
+        let book = drawing_book()
+        let _ = laid_out(mut book,fenced(chain(steps)))
+        book.expanded = 1
+        let fit = viewed(mut book,cols,rows)
+        assert fit.1 <= rows && book.grows
+        for _ in 0..30 {
+            if !book.grows { break }
+            book.zoom += 1
+            let _ = viewed(mut book,cols,rows)
+        }
+        let last = viewed(mut book,cols,rows)
+        let (w,h) = natural(book.views[0].size,16)
+        // Cells are twice as tall as wide.
+        let right = 2*last.1*w/h
+        assert !book.grows && last.1 == paint.PLACES && last.0+1 >= right && last.0 <= right+2
+    }
+}
+
+test "rows that are all made again keep pictures and choices" {
+    let book = drawing_book()
+    let text = fenced("flowchart LR\nOne --> Here")
+    let _ = laid_out(mut book,text,72,"entry/1")
+    book.views[0].art.id = 9
+    book.views[0].raw = true
+    let next = renewed(book)
+    let _ = laid_out(mut next,text,72,"entry/4")
+    assert next.drawn && next.views.len() == 1 && next.views[0].art.id == 9 && next.views[0].raw && next.views[0].owner == "entry/4"
+}
+
+test "a viewer shows all of a diagram first and zooms from there" {
+    let book = drawing_book()
+    let _ = laid_out(mut book,fenced(chain(30)))
+    book.expanded = 1
+    let fit = viewed(mut book,100,30)
+    assert fit.0 <= 100 && fit.1 <= 30 && book.grows
+    for _ in 0..20 {
+        if !book.grows { break }
+        book.zoom += 1
+        let now = viewed(mut book,100,30)
+        assert now.1 >= fit.1 && now.0 <= paint.PLACES && now.1 <= paint.PLACES
+    }
+    assert !book.grows
+    book.scroll = 9999
+    let last = viewed(mut book,100,30)
+    assert book.scroll == last.1-30
+}
+
+priv fn shots(n: u64,loaded: bool,w: u64,mut book: Images) -> Vec<paint.Row> {
+    let e = session.Entry { role:.Tool }
+    for i in 0..n { e.images.push("/tmp/shot-$i.png") }
+    if loaded { for i in 0..n { let k = shot(mut book,e.images[i],"entry/0","") ?? { continue }; book.shots[k].id = i.to_u32()+1; book.shots[k].w = 1600; book.shots[k].h = 900 } }
+    let rows: Vec<paint.Row> = []
+    pictures(mut rows,e,"entry/0",2,w,mut book)
+    rows
+}
+
+test "several pictures share one strip and say how many are left" {
+    for loaded in [false,true] {
+        for (n,w) in [(2u64,80u64),(5,80),(12,120),(12,40),(12,33),(2,32)] {
+            let book = Images { shown:true }
+            let rows = shots(n,loaded,w,mut book)
+            assert rows.len() == 7
+            for r in rows { for s in r.slots { assert r.indent+s.x+s.w <= w && s.index < n } }
+            let names = rows[0].slots
+            assert 2+paint.width(paint.row_text(rows[0])) <= w
+            let last = names[names.len()-1]
+            let shown = if paint.row_text(rows[0]).contains(" more") { names.len()-1 } else { names.len() }
+            assert last.index == if shown < n { shown } else { n-1 }
+            if shown < n { assert paint.row_text(rows[0]).contains("+${n-shown} more") }
+            assert rows[1].slots.len() == shown
+        }
+    }
+}
+
+test "one picture stands alone, and one that failed keeps its line" {
+    let book = Images { shown:true }
+    let one = shots(1,true,80,mut book)
+    assert one.len() == 7 && one[1].tile.id == 1 && one[1].tile.rows == 6 && one[0].slots.is_empty() && paint.row_text(one[0]).contains("1600×900")
+    // It has its rows before it is there, and is larger where nothing opens it.
+    let early = Images { shown:true }
+    assert shots(1,false,80,mut early).len() == 7
+    let fixed = Images { shown:true,viewer:false }
+    assert shots(1,true,80,mut fixed).len() == 1+TALLEST
+    let more = Images { shown:true }
+    let _ = shots(3,true,80,mut more)
+    more.shots[1].issue = "Not found"
+    more.shots[1].id = 0
+    let e = session.Entry { role:.Tool,images:["/tmp/shot-0.png","/tmp/shot-1.png","/tmp/shot-2.png"] }
+    let rows: Vec<paint.Row> = []
+    pictures(mut rows,e,"entry/0",0,80,mut more)
+    assert rows.len() == 8 && paint.row_text(rows[0]).contains("Not found") && rows[1].slots.len() == 2
+    // Without a viewer nothing may be left out.
+    let plain = Images { shown:true,viewer:false }
+    assert shots(3,false,80,mut plain).len() == 3
 }

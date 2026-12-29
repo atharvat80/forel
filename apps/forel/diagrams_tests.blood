@@ -1,0 +1,114 @@
+namespace forel
+
+priv fn chart_tab(serial: u64) -> desk.Workspace {
+    let w = tab(serial)
+    let rows: Vec<paint.Row> = []
+    w.diagrams.drawn = true
+    transcript.document(mut rows,"~~~mermaid\nflowchart LR\nA --> B$serial\n~~~",80,0,mut w.diagrams,0,"message/1")
+    w
+}
+// What the worker does for the picture that was asked for last.
+priv fn worked(mut a: Album,key: str,issue: str = "") {
+    a.key = key.clone()
+    a.started = 1
+    finish_picture(mut a,if issue.is_empty() { Decoded { w:80,h:40,png:"AAAA" } } else { Decoded { issue:issue.clone() } })
+}
+priv fn key_of(w: desk.Workspace,size: (u64,u64)) -> str {
+    "$DRAWING${size.0} ${size.1} ${transcript.colors(desk.chart_theme(w)).word()}\n${w.diagrams.views[0].source}"
+}
+
+test "a diagram takes its picture when it is ready and gives the old one back" {
+    provide { std.sys.Host, std.os.Libc } {
+        let a = Album { tool:.Some(true) }
+        a.gallery.pixels = true
+        let painter = Job {}
+        let w = chart_tab(1)
+        let sides = desk.Sides {}
+        let _ = reclaim(mut w,mut sides,mut a,false)
+        let size = art_pixels(w.diagrams.views[0].size,16)
+        worked(mut a,key_of(w,size))
+        let theme = desk.chart_theme(w)
+        assert load_diagrams(mut a,mut painter,mut w.diagrams,true,theme,1) == (true,true)
+        let first = w.diagrams.views[0].art.id
+        assert first != 0 && load_diagrams(mut a,mut painter,mut w.diagrams,true,theme,2) == (false,false)
+
+        // Another size is another picture, and the first one goes.
+        w.diagrams.images.cell_h = 32
+        let larger = art_pixels(w.diagrams.views[0].size,32)
+        assert larger.1 > size.1
+        worked(mut a,key_of(w,larger))
+        assert load_diagrams(mut a,mut painter,mut w.diagrams,true,theme,3).1
+        let second = w.diagrams.views[0].art.id
+        let _ = reclaim(mut w,mut sides,mut a,false)
+        assert second != first && a.gallery.find(first) is .None && a.gallery.find(second) is .Some(_)
+
+        // The viewer's own picture lasts as long as the viewer.
+        w.diagrams.expanded = 1
+        worked(mut a,key_of(w,big_pixels(w.diagrams.views[0].size,32)))
+        assert load_diagrams(mut a,mut painter,mut w.diagrams,true,theme,4) == (true,false)
+        let big = w.diagrams.big.id
+        let _ = reclaim(mut w,mut sides,mut a,false)
+        assert big != 0 && a.gallery.find(big) is .Some(_)
+        w.diagrams.expanded = 0
+        let _ = load_diagrams(mut a,mut painter,mut w.diagrams,true,theme,5)
+        let _ = reclaim(mut w,mut sides,mut a,false)
+        assert w.diagrams.big.id == 0 && a.gallery.find(big) is .None && a.gallery.find(second) is .Some(_)
+        Job.end(move painter)
+    }
+}
+
+test "the same diagram in two conversations is drawn once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let a = Album { tool:.Some(true) }
+        a.gallery.pixels = true
+        let painter = Job {}
+        let w = chart_tab(1)
+        let other = chart_tab(1)
+        worked(mut a,key_of(w,art_pixels(w.diagrams.views[0].size,16)))
+        let theme = desk.chart_theme(w)
+        assert load_diagrams(mut a,mut painter,mut w.diagrams,true,theme,1).1 && load_diagrams(mut a,mut painter,mut other.diagrams,true,theme,2).1
+        assert w.diagrams.views[0].art.id != 0 && w.diagrams.views[0].art.id == other.diagrams.views[0].art.id && a.started == 0
+        Job.end(move painter)
+    }
+}
+
+test "a diagram that fails is asked for once, and one without room again" {
+    provide { std.sys.Host, std.os.Libc } {
+        let a = Album { tool:.Some(true) }
+        a.gallery.pixels = true
+        let painter = Job {}
+        let w = chart_tab(1)
+        let key = key_of(w,art_pixels(w.diagrams.views[0].size,16))
+        worked(mut a,key,NO_DRAWING)
+        let theme = desk.chart_theme(w)
+        assert load_diagrams(mut a,mut painter,mut w.diagrams,true,theme,1).1 && w.diagrams.views[0].art.issue == NO_DRAWING
+        a.loaded.clear()
+        assert !load_diagrams(mut a,mut painter,mut w.diagrams,true,theme,2).0 && a.started == 0
+        w.diagrams.views[0].art.issue = NO_ROOM
+        assert retry_diagrams(mut w.diagrams) && w.diagrams.views[0].art.issue.is_empty()
+        Job.end(move painter)
+    }
+}
+
+test "without pixels or a tool nothing is drawn" {
+    provide { std.sys.Host, std.os.Libc } {
+        for (pixels,tool,shown) in [(false,true,true),(true,false,true),(true,true,false)] {
+            let a = Album { tool:.Some(tool) }
+            a.gallery.pixels = pixels
+            let painter = Job {}
+            let w = chart_tab(1)
+            assert load_diagrams(mut a,mut painter,mut w.diagrams,shown,desk.chart_theme(w),1) == (true,true)
+            assert !w.diagrams.drawn && a.started == 0
+            Job.end(move painter)
+        }
+    }
+}
+
+test "the picture for a viewer stays within its limits" {
+    for (w,h) in [(100u64,50u64),(4000,200),(200,9000),(9000,9000),(1_000_000,3)] {
+        let (a,b) = big_pixels(diagrams.Size { w,h },40)
+        assert a > 0 && b > 0 && a <= LONGEST_BIG && b <= LONGEST_BIG && a*b <= LARGEST_BIG
+        let (c,d) = art_pixels(diagrams.Size { w,h },40)
+        assert c > 0 && d > 0 && c <= WIDEST_ART && d <= 40*transcript.TALLEST
+    }
+}

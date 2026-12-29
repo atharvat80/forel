@@ -331,23 +331,67 @@ test "spelling deadlines, manual mode, stale drafts and code spans" {
 test "diagram expansion keeps the original message and keyboard focus" {
     let w = fixture()
     let original = "```mermaid\nflowchart LR\nA[One] --> B[Two]\n```"
+    w.diagrams.drawn = true
     w.a.entries.push(session.Entry { role: .Assistant, text: original.clone() })
     let s = frame(mut w,108,26)
-    assert has(s," Expand ")
+    assert has(s," Expand ") && !has(s,"flowchart LR")
     for hit in s.hits {
         if hit.action == .SourceView { click(mut w,hit,hit.x) }
     }
-    assert w.diagrams.views[0].raw
+    assert w.diagrams.views[0].raw && has(frame(mut w,108,26),"flowchart LR")
     press(mut w,'x',terminal.MOD_CTRL)
     press(mut w,'m')
     assert w.diagrams.expanded == 1
     press(mut w,'s')
+    w.diagrams.views[0].art.id = 5
     let full = frame(mut w,108,26)
-    assert has(full,"▶")
+    assert tile_shown(full,5)
+    // The sharper picture takes over once it is there.
+    w.diagrams.big.id = 6
+    w.diagrams.big_source = w.diagrams.views[0].source.clone()
+    assert tile_shown(frame(mut w,108,26),6)
+    // One of another diagram never does.
+    w.diagrams.big_source = "flowchart LR"
+    assert tile_shown(frame(mut w,108,26),5)
+    press(mut w,'c')
+    assert w.copying().trim() == "flowchart LR\nA[One] --> B[Two]"
     press(mut w,terminal.KEY_ESCAPE)
     assert w.diagrams.expanded == 0 && w.a.focus == .Chat && w.diagrams.views[0].raw
     copy(mut w)
     assert w.menu == COPY_MENU && w.items[0].label == "Whole response"
     press(mut w,terminal.KEY_ENTER)
     assert w.copying() == original
+}
+
+test "a large diagram zooms and pans inside its window" {
+    let w = fixture()
+    let source = "flowchart LR"
+    for i in 0..30 { source.push("\nN$i[Step number $i] --> N${i+1}") }
+    w.diagrams.drawn = true
+    w.a.entries.push(session.Entry { role: .Assistant, text:"```mermaid\n$source\n```" })
+    let _ = frame(mut w,108,26)
+    w.diagrams.views[0].art.id = 5
+    expand(mut w,0)
+    assert !has(frame(mut w,108,26),"Pan")
+    press(mut w,'-')
+    assert w.diagrams.zoom == 0
+    for _ in 0..3 { press(mut w,'+'); let _ = frame(mut w,108,26) }
+    let near = frame(mut w,108,26)
+    assert w.diagrams.zoom > 0 && has(near,"Pan") && w.diagrams.pan > 0
+    let before = w.diagrams.pan
+    press(mut w,terminal.KEY_RIGHT)
+    let moved = frame(mut w,108,26)
+    assert tile_shown(moved,5)
+    for r in moved.runs { if r.tile.id == 5 { assert r.tile.from == before+4 && r.x >= 3 && r.x+r.w <= 105 && r.y >= 3 && r.y < 23 } }
+}
+
+test "a long source without pictures opens in place" {
+    let w = fixture()
+    let source = "flowchart TD"
+    for i in 0..30 { source.push("\nN$i --> N${i+1}") }
+    w.a.entries.push(session.Entry { role: .Assistant, text:"```mermaid\n$source\n```" })
+    let s = frame(mut w,108,30)
+    assert has(s,"Show all 31 lines") && !has(s," Preview ")
+    for hit in s.hits { if hit.action == .SourceAll { click(mut w,hit,hit.x) } }
+    assert has(frame(mut w,108,30),"Show less") && w.diagrams.views[0].open
 }

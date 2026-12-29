@@ -100,12 +100,33 @@ test "text selected in an agent transcript survives an image above it" {
     assert !b.d.panes.agent.marked
 }
 
+test "a diagram in an agent transcript has buttons that work" {
+    for drawn in [false,true] {
+        let b = reading_pictures()
+        b.d.panes.agent.diagrams.drawn = drawn
+        let source = "flowchart TD"
+        for i in 0..30 { source.push("\nN$i --> N${i+1}") }
+        b.w.a.info.transcript.clear()
+        b.w.a.info.transcript.push(session.Entry { key:"chart",role:.Assistant,text:"```mermaid\n$source\n```" })
+        b.w.a.info.transcript_version += 1
+        let find = if drawn { paint.Action.SourceView } else { paint.Action.SourceAll }
+        let s = windows(mut b.w,mut b.d,140,40)
+        let hit = for h in s.hits { if h.action == find { break h } } else { paint.Hit {} }
+        assert hit.action == find && !has(s," Expand ")
+        agent_press(mut b.w,mut b.d.panes,s,hit,hit.x,hit.y)
+        let v = b.d.panes.agent.diagrams.views[0]
+        assert if drawn { v.raw } else { v.open }
+        assert has(windows(mut b.w,mut b.d,140,40),if drawn { " Preview " } else { "N12 --> N13" })
+    }
+}
+
 test "an image over the limit says so and never opens another" {
     let book = transcript.Images { shown:true }
     let rows: Vec<paint.Row> = []
     for i in 0..transcript.MOST+1 { transcript.picture(mut rows,"/tmp/$i.png","","entry/$i",60,mut book) }
-    assert rows.len() == transcript.MOST+1 && book.shots.len() == transcript.MOST
-    let last = rows[transcript.MOST]
+    // A caption and six rows for each picture to come, but only words for the last.
+    assert rows.len() == 7*transcript.MOST+1 && book.shots.len() == transcript.MOST
+    let last = rows[7*transcript.MOST]
     assert paint.row_text(last).contains("400.png") && paint.row_text(last).contains("Too many images") && last.action == .None
     assert transcript.shot(mut book,"/tmp/new.png","composer","") is .None
     assert transcript.shot(mut book,"/tmp/399.png","entry/399","") is .Some(399)

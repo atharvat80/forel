@@ -188,7 +188,7 @@ priv fn key_row(mut s: paint.Scene,x: u64,y: u64,width: u64,text: str) {
         let cut = 0u64
         at += lead
         for word in words.split(" ") {
-            let symbol = word.len() > 0 && word.byte(0) >= 128 || word.starts_with("^") || word == "or" && cut > 0
+            let symbol = word.len() > 0 && word.byte(0) >= 128 || word.starts_with("^") || word == "+/-" || word == "or" && cut > 0
             let named = cut == 0 && (word == "Esc" || word == "Tab" || word.starts_with("Ctrl-") || word.starts_with("Pg") || word.starts_with("/"))
             if !symbol && !named { break }
             let room = paint.sub(x+width,at)

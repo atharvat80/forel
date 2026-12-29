@@ -26,6 +26,8 @@ priv fn picture_click(mut w: Workspace,action: paint.Action,i: u64) -> bool {
     if w.diagrams.images.expanded > 0 && !priority_menu(w) { if action == .Dismiss { w.diagrams.images.expanded = 0 }; return true }
     if action == .Image { open_image(mut w,i); return true }
     if action == .SourceView { toggle_chart(mut w,i); return true }
+    if action == .SourceAll { toggle_lines(mut w,i); return true }
+    if action == .CopySource && w.diagrams.expanded > 0 && !priority_menu(w) { copy_chart(mut w); return true }
     if action == .Expand { expand(mut w,i); return true }
     if w.diagrams.expanded > 0 && !priority_menu(w) { if action == .Dismiss { w.diagrams.expanded = 0 }; return true }
     false
@@ -262,6 +264,7 @@ priv fn wheel_over(mut w: Workspace,hit: paint.Hit,up: bool,y: u64,over_doc: boo
     else { wheel_page(mut w,hit,up,speed) }
 }
 priv fn wheel_sideways(mut w: Workspace,left: bool,over_doc: bool) {
+    if w.diagrams.expanded > 0 && !priority_menu(w) && w.a.requests.is_empty() { pan_chart(mut w,left,std.num.parse_u64(w.prefs.value(.Speed)) ?? 3); return }
     // Only a diff can be wider than its page.
     let shown = if w.divider > 0 { over_doc } else { w.a.focus == .Changes && w.a.requests.is_empty() }
     if shown && w.view.kind == .Changes && w.menu.is_empty() && !viewing(w) && !w.feedback.open {

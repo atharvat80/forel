@@ -88,7 +88,9 @@ def start(binary, env, **size):
     t.idle(timeout=16)
     t.send("media\r")
     t.see("missing.txt")
-    t.see("moving.gif  200×120")
+    # Loaded, it shares a strip with the inline copy.
+    t.see("▣ moving.gif")
+    t.see("▣ image")
     t.idle()
     return t
 
@@ -167,8 +169,13 @@ def too_long(binary, home):
     with Terminal([binary], env, columns=100, rows=46, cell=(10, 20)) as t:
         t.idle(timeout=16)
         t.send("media\r")
-        t.see("moving.gif  8×8  Too long to animate")
+        t.see("▣ image")
         t.idle()
+        y, row = next((y, row) for y, row in enumerate(t.screen().splitlines()) if "moving.gif" in row)
+        t.click(row.index("moving.gif"), y)
+        t.see("moving.gif  8×8  Too long to animate")
+        t.send(ESC)
+        t.see("Ask Codex", absent="o Open")
         watch(t, 0.8)
         assert len(sent(t)) == 2, sent(t)
         t.send("\x03\x03")

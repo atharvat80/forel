@@ -35,6 +35,7 @@ priv fn run_other(arg: str,args: Vec<str>) -> Option<u8> needs { std.sys.FsSys, 
         "--folder-worker" => folder_worker(args)
         "--pet-worker" => pet_worker(args)
         "--bundled-pet-worker" => bundled_worker(args)
+        "--diagram-worker" => diagram_worker(args)
         "--image-worker" => image_worker(args)
         "--spell-worker" => platform.spell_worker()
         "--words-worker" => platform.words_worker()

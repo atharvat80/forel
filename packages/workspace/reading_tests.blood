@@ -86,19 +86,26 @@ test "a table in a plan sits on the card and its lines count toward the preview"
     assert has(s,"Part 9") && !has(s,"Part 10") && has(s,"Read full plan")
 }
 
-test "every arrow of a diagram keeps its head and wide labels are drawn" {
-    let flag = diagrams.render("flowchart LR\n D[[Sub]] --> E>Flag]")
-    assert std.text.join(flag,"\n").contains("▶")
-    let two = diagrams.render("flowchart TD\n A[Line one<br/>Line two] --> B[y]")
-    assert !two[0].contains("Line") && std.text.join(two,"\n").contains("Line one") && std.text.join(two,"\n").contains("Line two")
-    let wide = diagrams.render("flowchart TD\n A[日本語] --> B[x]")
-    assert std.text.join(wide,"\n").contains("日本語") && std.text.join(wide,"\n").contains("▼")
-    let round = std.text.join(diagrams.render("graph TD\n A[Start] --> B[Go]\n B --> A"),"\n")
-    assert round.contains("▼") && round.contains("▲")
+test "a diagram has the size of its drawing, and every kind can be drawn" {
+    let colors = diagrams.Palette { text:0x112233,fill:0x445566 }
+    for sample in ["flowchart LR\n A[日本語] --> B[x]","sequenceDiagram\n A->>B: hi","stateDiagram-v2\n [*] --> On","pie\n \"One\" : 1\n \"Two\" : 2","classDiagram\n Animal <|-- Dog"] {
+        let size = diagrams.measure(sample)
+        assert size.issue.is_empty() && size.w > 40 && size.h > 20
+        let out = diagrams.svg(sample,colors,800,600)
+        assert out.starts_with("<svg ") && out.contains("width=\"800\" height=\"600\" viewBox=\"0 0 ") && out.contains("</text>") && out.contains("#112233")
+    }
+    let wide = diagrams.svg("flowchart LR\n A[日本語] -->|a < b| B[x]",colors,800,600)
+    assert wide.contains(">日本語</text>") && wide.contains("a &lt; b") && wide.contains("#445566")
+    assert diagrams.palette(colors.word()) == .Some(colors)
+    assert diagrams.palette("1,2") is .None && diagrams.palette("1,2,3,4,5,6,99999999") is .None
 }
 
-test "a class diagram stays as source" {
-    assert diagrams.render("classDiagram\n class Animal {\n +String name\n }\n Animal <|-- Dog").is_empty()
+test "a diagram that cannot be drawn says why" {
+    assert diagrams.measure("erDiagram\n A ||--o{ B : has").issue == "No preview for erDiagram"
+    assert diagrams.measure("flowchart LR\n A --> B\n B -->").issue == "Cannot draw line 3"
+    assert diagrams.measure("").issue == "Nothing to draw"
+    assert diagrams.measure("flowchart LR\n${paint.repeat(" A --> B\n",5000)}").issue == "Too large to draw"
+    assert diagrams.svg("erDiagram",diagrams.Palette {},10,10).is_empty()
 }
 
 test "an expanded command keeps its lines and output is cleaned up" {

@@ -3,6 +3,7 @@ Package {
     caps: [.Env]
     deps: [
         Dep { name: "mermaid" }
+        Dep { name: "color" }
         Dep { name: "paint", caps: [.Env] }
         Dep { name: "ui.tokens" }
     ]

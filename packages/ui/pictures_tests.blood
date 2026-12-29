@@ -113,3 +113,34 @@ test "each frame goes to the terminal once and leaves with its picture" {
     let out = upload(mut g,Scene { cols:4,rows:2 })
     assert (out.to_str_range(0,out.len()) ?? "") == "\u{1b}_Ga=d,d=I,i=7,q=2\u{1b}\\"
 }
+
+priv fn both(cover: bool) -> Scene {
+    let s = Scene { cols:60,rows:20 }
+    s.tile(0,0,Tile { id:7,line:0,cols:5,rows:1 },.Base)
+    for line in 0..2 { s.tile(0,4+line,Tile { id:7,line,cols:10,rows:2 },.Base) }
+    s.tile(20,0,Tile { id:7,line:0,cols:5,rows:1 },.Base)
+    if cover { s.fill(0,4,30,6,.Panel) }
+    s
+}
+test "one picture in two sizes becomes two, and what is covered none" {
+    let g = moving([100,200])
+    let all = ""
+    for _ in 0..3 {
+        let s = both(false)
+        share(mut g,mut s)
+        // The largest moves on, and both small ones are the same copy.
+        assert play(mut g,mut s,1000*MS,true) == 1100*MS
+        let seen = ids(s)
+        assert seen.len() == 4 && seen[1] == 7 && seen[2] == 7 && seen[0] == seen[3] && seen[0] != 7
+        let out = upload(mut g,s)
+        all.push(out.to_str_range(0,out.len()) ?? "")
+    }
+    assert all.split("a=t,f=100").len() == 3 && all.split("a=p,").len() == 3
+    assert all.contains("p=1,c=10,r=2") && all.contains("p=1,c=5,r=1")
+    // Under a surface it needs no copy, so the small one is the picture.
+    let s = both(true)
+    share(mut g,mut s)
+    assert ids(s) == [7u32,7]
+    g.remove(7)
+    assert g.pictures.is_empty() && g.gone.len() == 2
+}

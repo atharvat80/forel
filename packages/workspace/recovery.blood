@@ -38,7 +38,7 @@ pub fn prepare_recovery(mut w: Workspace) {
     let book = transcript.Diagrams {}
     transcript.refresh(mut w.preparing.cache,work,width,layout,mut book)
     w.a.pages.staged.entries = std.mem.take(mut work.entries)
-    if !book.images.shots.is_empty() || !book.charts.is_empty() {
+    if !book.images.shots.is_empty() || !book.views.is_empty() {
         w.preparing.cache = transcript.Cache {}
         w.preparing.stopped = true
     }

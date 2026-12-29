@@ -1,28 +1,57 @@
 namespace transcript
 
-pub struct Chart {
+// A picture of a diagram. The runtime draws it outside the UI loop. What it
+// was drawn for stands beside it, so a new size or theme asks for a new one
+// while the old one stays up.
+pub struct Art { id: u32 = 0, w: u64 = 0, h: u64 = 0, colors: diagrams.Palette = diagrams.Palette {}, issue: str = "" }
+// One diagram in one text. Rows and the open viewer know it by its position.
+pub struct DiagramView {
+    owner: str
+    offset: u64
     source: str
-    preview: Vec<str>
+    // Known once the fence is closed and something can draw it.
+    size: diagrams.Size = diagrams.Size {}
+    measured: bool = false
+    raw: bool = false
+    // Every line of a long source.
+    open: bool = false
+    // The text was laid out again and has not asked for this one yet.
+    stale: bool = false
+    // And it still has this one, though it can be in another place.
+    kept: bool = false
+    art: Art = Art {}
 }
-pub struct DiagramView { owner: str,offset: u64,chart: u64,raw: bool = false }
 pub struct Diagrams {
     images: Images = Images {}
     views: Vec<DiagramView> = []
-    viewer_raw: bool = false
-    height: u64 = 1
-    charts: Vec<Chart> = []
-    // Sources that are no flowchart, so they are not tried again on each reflow.
-    // They take no room from the charts. The oldest gives way.
-    failed: Vec<str> = []
-    oldest: u64 = 0
+    // Something here can draw diagrams. Everywhere else they are source.
+    drawn: bool = false
+    colors: diagrams.Palette = diagrams.Palette {}
     expanded: u64 = 0
+    viewer_raw: bool = false
+    // The sharper picture for the viewer. It goes when the viewer closes.
+    big: Art = Art {}
+    // What `big` is a picture of.
+    big_source: str = ""
+    zoom: u64 = 0
+    // There is still something to gain from zooming in.
+    grows: bool = false
+    // The cells the viewer has for it.
+    across: u64 = 1
+    height: u64 = 1
     scroll: u64 = 0
     pan: u64 = 0
-    widest: u64 = 0
-    lines: u64 = 0
+    // Before the rows were made again. See `renewed`.
+    past: Vec<DiagramView> = []
 }
-const MOST_CHARTS: u64 = 128
-const MOST_FAILED: u64 = 128
+// No diagram or picture takes more rows than this.
+pub const TALLEST: u64 = 12
+const SOURCE_ROWS: u64 = 12
+
+// Making all rows again asks for everything again. Pictures and choices stay.
+pub fn renewed(book: Diagrams) -> Diagrams {
+    Diagrams { images:renew(book.images),drawn:book.drawn,colors:book.colors,past:book.views.clone() }
+}
 
 priv fn closed_fence(text: str,span: md.Span) -> bool {
     if span.end > text.len() || span.start >= span.end { return false }
@@ -41,72 +70,138 @@ priv fn closed_fence(text: str,span: md.Span) -> bool {
     end-start >= 3 && close.len() >= end-start
 }
 
-// The chart for a source, unless it has none or every place is in use.
-priv fn chart_for(mut book: Diagrams,source: str) -> Option<u64> {
-    for i in 0..book.charts.len() { if book.charts[i].source == source { return .Some(i) } }
-    for old in book.failed { if old == source { return .None } }
-    let place = if book.charts.len() < MOST_CHARTS { book.charts.len() } else { unused(book) ?? { return .None } }
-    let chart = Chart { source:source.clone(),preview:diagrams.render(source) }
-    if chart.preview.is_empty() {
-        if book.failed.len() < MOST_FAILED { book.failed.push(source.clone()) }
-        else { book.failed[book.oldest] = source.clone(); book.oldest = (book.oldest+1)%MOST_FAILED }
-        return .None
+// Where text of 12 points is about as large as the terminal's own.
+pub fn natural(size: diagrams.Size,cell_h: u64) -> (u64,u64) { (paint.max(1,size.w*cell_h/17),paint.max(1,size.h*cell_h/17)) }
+
+// A text that is laid out from its start names its diagrams again. Those it
+// no longer has give their places to new ones.
+priv fn recount(mut book: Diagrams,owner: str,text: str) {
+    for v in mut book.views {
+        if v.owner != owner { continue }
+        v.stale = true
+        let body = v.source.trim_end()
+        v.kept = text.contains("\n$body\n```") || text.contains("\n$body\n~~~")
     }
-    if place == book.charts.len() { book.charts.push(move chart) } else { book.charts[place] = move chart }
-    .Some(place)
-}
-// A chart that no view shows any more. Views stay where they are, because rows
-// and the open viewer know them by number.
-priv fn unused(book: Diagrams) -> Option<u64> {
-    let used = Vec.filled(book.charts.len(),false)
-    for view in book.views { used[view.chart] = true }
-    for i in 0..used.len() { if !used[i] { return .Some(i) } }
-    .None
 }
 
-priv fn diagram(mut out: Vec<paint.Row>,source: str,w: u64,mut book: Diagrams,owner: str,offset: u64,end: u64 = 0) {
-    if source.len() > diagrams.MAX_SOURCE { code(mut out,source,"mermaid",w,end); return }
-    let index = chart_for(mut book,source) ?? { code(mut out,source,"mermaid",w,end); return }
-    let chart = book.charts[index]
-    let too_wide = for line in chart.preview { if paint.width(line) > w { break true } } else { false }
-    let view = for i in 0..book.views.len() {
-        if book.views[i].owner == owner && book.views[i].offset == offset { break i }
-    } else { book.views.len() }
-    if view == book.views.len() { book.views.push(DiagramView { owner:owner.clone(),offset,chart:index }) }
-    else { book.views[view].chart = index }
-    let raw = book.views[view].raw
-    let r = paint.Row { surface: .Panel, action: .Diagram, index:view, source:raw, overflow: too_wide }
+priv fn view_for(mut book: Diagrams,source: str,owner: str,offset: u64) -> u64 {
+    let same: Option<u64> = .None
+    let moved: Option<u64> = .None
+    let grown: Option<u64> = .None
+    let spare: Option<u64> = .None
+    for i in 0..book.views.len() {
+        let v = book.views[i]
+        if v.owner != owner { continue }
+        let here = v.offset == offset
+        if here && v.source == source { same = .Some(i); break }
+        if v.stale && v.source == source && moved is .None { moved = .Some(i) }
+        // One that comes later in the text keeps its picture and choices.
+        if v.stale && v.kept { continue }
+        if here { grown = .Some(i) }
+        if v.stale && spare is .None { spare = .Some(i) }
+    }
+    if (if same is .Some(_) { same } else { moved }) is .Some(i) { book.views[i].offset = offset; book.views[i].stale = false; return i }
+    let next = DiagramView { owner:owner.clone(),offset,source:source.clone() }
+    if grown is .Some(i) {
+        // The same diagram with more or other text in it.
+        next.raw = book.views[i].raw
+        next.open = book.views[i].open
+        book.views[i] = move next
+        return i
+    }
+    for old in book.past { if old.source == source { next = old.clone(); next.owner = owner.clone(); next.offset = offset; next.stale = false; break } }
+    if spare is .Some(i) { book.views[i] = move next; return i }
+    book.views.push(move next)
+    book.views.len()-1
+}
+
+// The view can be a picture, whether it shows one now or not.
+pub fn drawable(book: Diagrams,i: u64) -> bool {
+    let v = book.views[i]
+    book.drawn && v.measured && v.size.issue.is_empty() && v.art.issue.is_empty()
+}
+pub fn art_cells(book: Diagrams,i: u64,w: u64) -> (u64,u64) {
+    let (pw,ph) = natural(book.views[i].size,book.images.cell_h)
+    paint.fit_cells(pw,ph,book.images.cell_w,book.images.cell_h,w,TALLEST)
+}
+
+priv fn diagram(mut out: Vec<paint.Row>,source: str,closed: bool,w: u64,mut book: Diagrams,owner: str,offset: u64,end: u64 = 0) {
+    let i = view_for(mut book,source,owner,offset)
+    if closed && book.drawn && !book.views[i].measured {
+        book.views[i].size = diagrams.measure(source)
+        book.views[i].measured = true
+    }
+    let v = book.views[i]
+    let picture = drawable(book,i)
+    let r = paint.Row { surface:.Panel,action:.Diagram,index:i,source:v.raw,overflow:!picture,label:true,inline:!book.images.viewer }
     r.add("  Mermaid",.Muted)
+    let note = if !book.drawn { "" } else if !v.size.issue.is_empty() { v.size.issue.clone() } else if !v.art.issue.is_empty() { v.art.issue.clone() }
+        else if picture && !v.raw && v.art.id == 0 { "Drawing…" } else { "" }
+    let room = paint.sub(w,if book.images.viewer { 30u64 } else { 21 })
+    if !note.is_empty() && room >= 12 { r.add("   ${ui.tokens.fit(note,room,.Right)}",.Muted) }
     out.push(move r)
-    if raw || too_wide { code(mut out,source,"",w,end) }
-    else {
-        for line in chart.preview { out.push(paint.line(line,.Blue,.Panel)) }
+    if !picture || v.raw { folded(mut out,source,i,v.open,w,end); return }
+    let (cols,tall) = art_cells(book,i,paint.sub(w,4))
+    for line in 0..tall {
+        let row = paint.Row { spacer:true,surface:.Panel,indent:2,inset:2 }
+        if v.art.id != 0 { row.tile = paint.Tile { id:v.art.id,line,cols,rows:tall } }
+        if book.images.viewer { row.action = .Expand; row.index = i }
+        out.push(move row)
     }
 }
+// A long source is a few lines until someone asks for the rest.
+priv fn folded(mut out: Vec<paint.Row>,source: str,i: u64,open: bool,w: u64,end: u64) {
+    let first = out.len()
+    code(mut out,source,"",w,end)
+    let total = out.len()-first
+    // One line more is not worth a line that says so.
+    if total <= SOURCE_ROWS+1 { return }
+    if !open { out.truncate(first+SOURCE_ROWS) }
+    let r = paint.Row { surface:.Panel,action:.SourceAll,index:i,indent:2,inset:2,label:true }
+    r.add(if open { "Show less" } else { "Show all $total lines" },.Accent)
+    out.push(move r)
+}
 
+// The source for the viewer.
 pub fn expanded(mut book: Diagrams,width: u64,height: u64) -> Vec<paint.Row> {
     let rows: Vec<paint.Row> = []
     if book.expanded == 0 || book.expanded > book.views.len() { return rows }
     book.height = height
-    let chart = book.charts[book.views[book.expanded-1].chart]
-    if book.viewer_raw { code(mut rows,chart.source,"",width) }
-    else {
-        book.widest = 0
-        for line in chart.preview { book.widest = paint.max(book.widest,paint.width(line)) }
-        book.pan = paint.min(book.pan,paint.sub(book.widest,width))
-        for line in chart.preview {
-            let start = 0u64
-            let x = 0u64
-            while start < line.len() && x < book.pan {
-                let next = std.text.next_grapheme(line,start)
-                x += paint.width(line[start..next])
-                start = next
-            }
-            let shown = line[start..].clone()
-            rows.push(paint.line(shown,.Blue,.Panel))
-        }
-    }
-    book.lines = rows.len()
+    code(mut rows,book.views[book.expanded-1].source,"",width)
     book.scroll = paint.min(book.scroll,paint.sub(rows.len(),height))
     rows
+}
+// The cells of the picture in a viewer with this much room. At first all of
+// it shows. Every step after that is half as large again.
+priv fn zoomed(book: Diagrams,cols: u64,rows: u64,zoom: u64) -> (u64,u64) {
+    let (cw,ch) = (book.images.cell_w,book.images.cell_h)
+    let (nw,nh) = natural(book.views[book.expanded-1].size,ch)
+    let w = paint.min(nw*3/2,cols*cw)
+    let h = paint.min(nh*3/2,rows*ch)
+    // The longer side leads, or a thin drawing loses its shape to rounding.
+    let tall = nh > nw
+    let lead = if tall { paint.min(h,paint.max(1,w*nh/nw)) } else { paint.min(w,paint.max(1,h*nw/nh)) }
+    for _ in 0..zoom { lead = lead*3/2 }
+    if tall { w = paint.max(1,lead*nw/nh); h = lead } else { w = lead; h = paint.max(1,lead*nh/nw) }
+    paint.fit_cells(w,h,cw,ch,paint.PLACES,paint.PLACES)
+}
+pub fn viewed(mut book: Diagrams,cols: u64,rows: u64) -> (u64,u64) {
+    let now = zoomed(book,cols,rows,book.zoom)
+    let next = zoomed(book,cols,rows,book.zoom+1)
+    book.grows = next.0 > now.0 || next.1 > now.1
+    book.across = cols
+    book.height = rows
+    book.pan = paint.min(book.pan,paint.sub(now.0,cols))
+    book.scroll = paint.min(book.scroll,paint.sub(now.1,rows))
+    now
+}
+// What to show large until the sharper picture is there.
+pub fn viewed_id(book: Diagrams) -> u32 {
+    let v = book.views[book.expanded-1]
+    if book.big.id != 0 && book.big_source == v.source { book.big.id } else { v.art.id }
+}
+
+// The colors of a theme, on the surface that code stands on.
+pub fn colors(t: paint.Theme) -> diagrams.Palette {
+    diagrams.Palette { text:t.rgb(.Text),muted:t.rgb(.Muted),line:t.rgb(.Muted),border:t.rgb(.Accent),fill:t.rgb(.Base),group:t.rgb(.Chip),ground:t.rgb(.Panel) }
 }

@@ -36,7 +36,11 @@ pub struct Row {
     label: bool = false
     source: bool = false
     overflow: bool = false
+    // A diagram that has no viewer to open.
+    inline: bool = false
     tile: Tile = Tile {}
+    // Several pictures, or their names, beside each other. Each is a target.
+    slots: Vec<Slot> = []
 }
 pub fn Row.add(mut r: Row, text: str, fg: Ink = .Text, bold: bool = false, decoration: Decoration = .Plain, link: str = "", on: Ink = .Base) {
     if !text.is_empty() { r.parts.push(Piece { text: text.clone(), fg, bold, decoration, link: link.clone(), on }) }
@@ -153,20 +157,23 @@ priv fn row_targets(mut s: Scene,r: Row,x: u64,y: u64,w: u64,surface: Ink,active
     } else if r.action == .PlanActions || r.action == .Submitted { plan_buttons(mut s,r,x,y,w,surface) }
     else if r.action == .Diagram && w >= 24 {
         let toggle = if r.source { " Preview " } else { " Source " }
-        let x2 = x+w-9
+        let x2 = if r.inline { x+w-1 } else { x+w-9 }
         if !r.overflow { s.button(x2-width(toggle),y,toggle,.SourceView,.Muted,surface,r.index) }
-        s.button(x2,y," Expand ",.Expand,.Muted,surface,r.index)
+        if !r.inline { s.button(x2,y," Expand ",.Expand,.Muted,surface,r.index) }
+    } else if !r.slots.is_empty() {
+        for one in r.slots { if r.indent+one.x < w { s.hit(x+r.indent+one.x,y,min(one.w,w-r.indent-one.x),r.action,one.index) } }
     } else if r.action != .None && !r.link { s.hit(x, y, w, r.action, r.index) }
 }
 
 pub fn row(mut s: Scene, r: Row, x: u64, y: u64, w: u64, bg: Ink, state: RowState = RowState {}, inset: u64 = 0) {
     let own = state.lit || s.hover.y == y && aims(s,r)
-    let quiet = r.link || r.action == .Message || r.action == .PlanActions || r.action == .Submitted || r.action == .Diagram || r.action == .Image
+    let quiet = r.link || r.action == .Message || r.action == .PlanActions || r.action == .Submitted || r.action == .Diagram || r.action == .Image || r.action == .Expand
     let base = if r.surface == .Base { bg } else { r.surface }
     let surface = if base == .Added || base == .Removed { base } else { surface(own && !quiet,if state.selected { .Select } else { base }) }
     if surface != bg { s.fill(x,y,w,1,surface) }
     row_margin(mut s,r,x,y,surface)
     if r.tile.id != 0 && r.indent+r.tile.cols <= w { s.tile(x+r.indent,y,r.tile,surface) }
+    for one in r.slots { if r.indent+one.x+one.tile.cols <= w { s.tile(x+r.indent+one.x,y,one.tile,surface) } }
     if r.link && r.indent > 0 {
         let n = min(w-r.indent+1,width(row_text(r))+2)
         if own && surface != .Select { s.fill(x+r.indent-1,y,n,1,.Hover); surface = .Hover }

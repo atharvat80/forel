@@ -291,6 +291,10 @@ while True:
         continue
     reply(r, turn=turn)
     notify("turn/started", turn=turn)
+    if prompt.startswith("echo "):
+        event("item/agentMessage/delta", delta=prompt[5:])
+        done()
+        continue
     if prompt.startswith("chart "):
         text = "```mermaid\n" + prompt[6:].replace(";", "\n") + "\n```"
         event("item/agentMessage/delta", delta=text[:-3])
@@ -351,6 +355,17 @@ while True:
             "item/agentMessage/delta",
             delta="Open [the site](https://example.com/page) or notes.txt:3 or missing.txt:9\n",
         )
+        done()
+        continue
+    if prompt == "growing":
+        # One picture has loaded alone when the next one joins it.
+        path = os.environ["TEST_IMAGE"]
+        for i, source in enumerate([path, path.replace("one", "two")]):
+            view = {"type": "imageView", "id": f"view-{i}", "path": source}
+            notify("item/started", item=view)
+            notify("item/completed", item=view)
+            time.sleep(1.5)
+        event("item/agentMessage/delta", delta=f"![Again](<{path}>)\n\nThat was all")
         done()
         continue
     if prompt == "files":

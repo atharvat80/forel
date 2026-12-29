@@ -15,6 +15,7 @@ Package {
         Dep { name: "paint", caps: [.Env] }
         Dep { name: "composer", caps: [.Env] }
         Dep { name: "transcript", caps: [.Env] }
+        Dep { name: "diagrams", caps: [.Env] }
         Dep { name: "image" }
         Dep { name: "critters" }
         Dep { name: "commands", caps: [.Env] }

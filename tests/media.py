@@ -110,19 +110,20 @@ def ghostty(binary, home):
         t.send("media\r")
         t.see("missing.txt")
         t.idle()
-        wait(lambda: len(set(y for _, y in cells(t))) >= 24, t)
+        wait(lambda: len(cells(t)) == 2 * 20 * 6, t)
         raw = t.raw.decode("utf-8", "replace")
         sent = re.findall(r"\x1b_Ga=t,f=100,i=(\d+),q=2,m=[01];iVBOR", raw)
         assert len(sent) == len(set(sent)) == 2, sent
-        # 400 by 240 pixels fill 40 by 12 cells, and never more.
-        assert all(f"\x1b_Ga=p,U=1,i={i},p=1,c=40,r=12,q=2\x1b\\" in raw for i in sent)
-        assert max(x for x, _ in cells(t)) - min(x for x, _ in cells(t)) == 39
-        assert "picture one.png  400×240" in t.screen()
+        # Both share six rows, in the shape of 400 by 240 pixels.
+        assert all(f"\x1b_Ga=p,U=1,i={i},p=1,c=20,r=6,q=2\x1b\\" in raw for i in sent)
+        assert max(x for x, _ in cells(t)) - min(x for x, _ in cells(t)) == 41
+        assert "picture one.png" in t.screen()
         assert "[image]" not in t.screen()
 
         x, y = cells(t)[0]
         t.click(x, y)
         t.see("o Open")
+        t.see("picture one.png  400×240")
         assert cells(t)
         t.send("\x1b[C")
         t.see("image  400×240")
@@ -171,6 +172,156 @@ def ghostty(binary, home):
         t.see("Ask Codex", absent=".png  ✕")
         t.send("\x03\x03")
     assert "\x1b_Ga=d,d=A,q=2\x1b\\" in t.raw.decode("utf-8", "replace")
+
+
+def drawings(t):
+    """The pixels of every picture sent so far, by its number."""
+    raw = t.raw.decode("utf-8", "replace")
+    found = {}
+    for number, data in re.findall(r"\x1b_Ga=t,f=100,i=(\d+),q=2,m=[01];([^\x1b]+)\x1b\\", raw):
+        found[number] = struct.unpack(">II", base64.b64decode(data)[16:24])
+    return found
+
+
+def diagrams(binary, home):
+    env, _ = setup(home)
+    env["TMPDIR"] = str(home)
+    with Terminal([binary], env, columns=100, rows=46, cell=(10, 20)) as t:
+        t.idle(timeout=16)
+        if sys.platform != "darwin":
+            t.send("chart flowchart LR;A[Read] --> B[Write]\r")
+            t.see("A[Read] --> B[Write]")
+            assert not cells(t)
+            t.send("\x03\x03")
+            return
+        tall = ";".join(f"N{i}[Step {i}] --> N{i + 1}[Step {i + 1}]" for i in range(30))
+        # Text that arrives this fast counts as pasted, and so does an Enter right after it.
+        t.send(f"chart flowchart TD;{tall}")
+        t.see("Pasted")
+        time.sleep(0.5)
+        t.send("\r")
+        wait(lambda: cells(t), t)
+        t.idle()
+        # Thirty steps take the rows of any other picture.
+        assert len(set(y for _, y in cells(t))) == 12, t.screen()
+        assert "N3[Step 3]" not in t.screen().split("Mermaid")[1]
+        inline = drawings(t)
+        assert len(inline) == 1 and all(h == 240 for _, h in inline.values()), inline
+
+        x, y = cells(t)[0]
+        t.click(x, y)
+        t.see("+/- Zoom", absent="Pan")
+        # The viewer gets a sharper one of its own.
+        wait(lambda: len(drawings(t)) == 2, t)
+        assert max(h for _, h in drawings(t).values()) > 2000, drawings(t)
+        fit = len(cells(t))
+        t.send("+++")
+        t.see("Pan")
+        wait(lambda: len(cells(t)) > fit, t)
+        t.send("s")
+        t.see("N3[Step 3]")
+        t.send("c")
+        wait(lambda: (home / "copied").exists() and "N29[Step 29]" in (home / "copied").read_text(), t)
+        t.send(ESC)
+        t.see("Ask Codex", absent="Zoom")
+        wait(lambda: "a=d,d=I" in t.raw.decode("utf-8", "replace"), t)
+
+        # The buttons above it switch this one in place, and long source folds.
+        x, y = find(t, "Source")
+        t.click(x + 1, y)
+        t.see("Show all 31 lines", absent=MARK)
+        x, y = find(t, "Show all")
+        t.click(x + 1, y)
+        t.see("N29[Step 29]")
+        t.send("chart erDiagram;A ||--o{ B : has\r")
+        t.see("No preview for erDiagram")
+        t.see("A ||--o{ B : has")
+        t.idle()
+        assert not list(home.glob("forel-drawing*"))
+        t.send("\x03\x03")
+
+
+def interrupted(binary, home):
+    """Quitting while a diagram is drawn leaves none of its files."""
+    if sys.platform != "darwin":
+        return
+    env, _ = setup(home)
+    env["TMPDIR"] = str(home)
+    chart = ";".join(f"N{i}[Step {i}] --> N{i + 1}[Step {i + 1}]" for i in range(150))
+    caught = 0
+    for _ in range(3):
+        with Terminal([binary], env, columns=100, rows=46, cell=(10, 20)) as t:
+            t.idle(timeout=16)
+            t.send(f"chart flowchart TD;{chart}")
+            t.see("Pasted")
+            time.sleep(0.5)
+            t.send("\r")
+            end = time.monotonic() + 5
+            while not list(home.glob("forel-drawing*")) and time.monotonic() < end:
+                t.drain(0.001)
+            t.send("\x03\x03")
+            caught += not cells(t)
+            t.process.wait(5)
+        # The tool may still have been writing when its folder went.
+        time.sleep(0.3)
+        assert not list(home.glob("forel-drawing*")), list(home.glob("forel-drawing*/*"))
+    assert caught, "every drawing was done before the app quit"
+
+
+def strips(binary, home):
+    env, _ = setup(home)
+    env["TMPDIR"] = str(home)
+    for i in range(6):
+        (home / f"shot{i}.png").write_bytes(png(320 + 10 * i, 200))
+    with Terminal([binary], env, columns=100, rows=46, cell=(10, 20)) as t:
+        t.idle(timeout=16)
+        t.send("echo " + " ".join(f"![shot{i}]({home}/shot{i}.png)" for i in range(6)))
+        t.see("Pasted")
+        time.sleep(0.5)
+        t.send("\r")
+        # Only what is on screen goes to the terminal.
+        wait(lambda: len(drawings(t)) == 3, t)
+        t.idle()
+        rows = set(y for _, y in cells(t))
+        assert len(rows) == 6, t.screen()
+        t.see("+3 more")
+        assert "▣ shot0" in t.screen() and "▣ shot5" not in t.screen(), t.screen()
+        x, y = find(t, "more")
+        t.click(x + 1, y)
+        t.see("shot3  350×200")
+        t.see("o Open")
+        t.send(ESC)
+        t.see("Ask Codex", absent="o Open")
+        t.send("\x03\x03")
+
+
+def growing(binary, home):
+    """A picture that joined a strip and also stands alone shows whole in both."""
+    env, _ = setup(home)
+    env["TMPDIR"] = str(home)
+    (home / "picture two.png").write_bytes(png(400, 240))
+    # Wide enough to be larger alone than in a strip.
+    (home / "picture one.png").write_bytes(png(1000, 200))
+    with Terminal([binary], env, columns=100, rows=46, cell=(10, 20)) as t:
+        t.idle(timeout=16)
+        t.send("growing\r")
+        t.see("That was all")
+        t.see("▣ Again  1000×200")
+        wait(lambda: len(cells(t)) == 24 * 3 + 20 * 6 + 60 * 6, t)
+        t.idle()
+        raw = t.raw.decode("utf-8", "replace")
+        # The terminal goes by the last size it was told for each picture.
+        sizes = dict(re.findall(r"a=p,U=1,i=(\d+),p=1,(c=\d+,r=\d+),q=2", raw))
+        assert sorted(sizes.values()) == ["c=20,r=6", "c=24,r=3", "c=60,r=6"], sizes
+        # The viewer covers both, and what it covers is left alone.
+        x, y = find(t, "Again")
+        t.click(x, y)
+        t.see("o Open")
+        t.send(ESC)
+        t.see("Ask Codex", absent="o Open")
+        t.idle()
+        assert len(drawings(t)) == 3, drawings(t).keys()
+        t.send("\x03\x03")
 
 
 def fallback(binary, home, **changes):
@@ -408,6 +559,10 @@ if __name__ == "__main__":
     app = os.path.abspath(sys.argv[1])
     for name, run in (
         ("Kitty placeholders, viewer, links and drops", lambda h: ghostty(app, h)),
+        ("diagrams, their viewer and their source", lambda h: diagrams(app, h)),
+        ("quitting in the middle of a drawing", lambda h: interrupted(app, h)),
+        ("several pictures in one strip", lambda h: strips(app, h)),
+        ("one picture at two sizes", lambda h: growing(app, h)),
         ("bundled pet sizing and placement", lambda h: pet_sizing(app, h)),
         ("detailed and custom pets", lambda h: pets(app, h)),
         ("bundled pets in an offline installation", lambda h: bundled_pets(app, h)),

@@ -1,0 +1,31 @@
+namespace platform
+
+// macOS turns SVG into pixels with a tool of its own. Nothing else here draws
+// text, so other systems have no pictures of diagrams.
+priv const SIPS: str = "/usr/bin/sips"
+priv const DRAWING_LIMIT: u64 = 10_000_000_000
+priv const LARGEST_DRAWING: u64 = 16_777_216
+pub fn draws_svg() -> bool needs { std.sys.Fs } { std.os.macos() && is_file(SIPS) }
+
+// A name for the folder of one drawing. Whoever asks for it can clear it, also
+// when the process that draws was stopped.
+pub fn drawing_folder(now: u64) -> str needs { std.sys.Env } { "${std.sys.temp_dir()}/forel-drawing.$now" }
+pub fn clear_drawing(folder: str) needs { std.sys.Fs } {
+    let _ = erase("$folder/drawing.svg")
+    let _ = erase("$folder/drawing.png")
+    let _ = erase(folder)
+}
+
+// The PNG of an SVG document. Empty when it could not be made. The tool only
+// works on files, so both stand in a new folder that nobody else can enter.
+pub fn draw_svg(svg: str,folder: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process } {
+    let none = std.bytes.Bytes.new()
+    let made = try std.sys.Fs.create_dir_mode(folder,448)
+    if made is .Err(_) { return none }
+    defer clear_drawing(folder)
+    let from = "$folder/drawing.svg"
+    let to = "$folder/drawing.png"
+    if write_new(from,svg) != .Done { return none }
+    let _ = capture(SIPS,["-s","format","png",from.clone(),"--out",to.clone()],"",DRAWING_LIMIT)
+    std.sys.Fs.read_regular_bounded(to,LARGEST_DRAWING) ?? none
+}

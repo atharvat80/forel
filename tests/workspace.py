@@ -650,14 +650,17 @@ def server(binary, env):
         t.see("Reloaded 1 skills")
         t.send("chart flowchart LR;A[Read] --> B[Write]\r")
         t.see("Mermaid")
-        t.see("▶")
         t.send("\x18m")
-        t.see("s Source")
-        t.send("s")
-        t.see("s Preview")
+        # Only macOS draws diagrams. Elsewhere the viewer has just the source.
+        if sys.platform == "darwin":
+            t.see("s Source")
+            t.see("+/- Zoom")
+            t.send("s")
+            t.see("s Preview")
+        t.see("c Copy source")
         t.see("flowchart LR")
         t.send(ESC)
-        t.idle(absent="s Preview")
+        t.idle(absent="c Copy source")
         t.send("/resume\r")
         # The sidebar behind the dialog names it too, so wait for the count.
         t.see("Resume    1 / 1")

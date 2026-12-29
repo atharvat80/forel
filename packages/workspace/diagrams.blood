@@ -6,26 +6,44 @@ priv fn expand(mut w: Workspace,i: u64) {
     w.diagrams.viewer_raw = w.diagrams.views[i].raw
     w.diagrams.scroll = 0
     w.diagrams.pan = 0
+    w.diagrams.zoom = 0
     w.inline_menu = .None
 }
 priv fn toggle_chart(mut w: Workspace,i: u64) {
     if i >= w.diagrams.views.len() { return }
-    if w.diagrams.expanded > 0 { w.diagrams.viewer_raw = !w.diagrams.viewer_raw }
-    else {
+    if w.diagrams.expanded > 0 {
+        if transcript.drawable(w.diagrams,i) { w.diagrams.viewer_raw = !w.diagrams.viewer_raw }
+    } else {
         w.diagrams.views[i].raw = !w.diagrams.views[i].raw
-        w.history.width = 0
-        w.view.doc.width = 0
+        reflow_charts(mut w)
     }
     w.diagrams.pan = 0
     w.diagrams.scroll = 0
 }
+priv fn reflow_charts(mut w: Workspace) {
+    w.history.width = 0
+    w.view.doc.width = 0
+}
+priv fn toggle_lines(mut w: Workspace,i: u64) {
+    if i >= w.diagrams.views.len() { return }
+    w.diagrams.views[i].open = !w.diagrams.views[i].open
+    reflow_charts(mut w)
+}
+priv fn copy_chart(mut w: Workspace) {
+    if w.diagrams.expanded == 0 || w.diagrams.expanded > w.diagrams.views.len() { return }
+    w.ask(.Copy(w.diagrams.views[w.diagrams.expanded-1].source.clone()))
+}
+// The colors that pictures of diagrams are made in. The list of themes shows
+// each one while it is selected, but a diagram waits for the choice.
+pub fn chart_theme(w: Workspace) -> paint.Theme { paint.Theme { name:w.prefs.value(.Theme),flat:w.term.flat,ground:w.term.ground } }
+
 priv fn current_diagram(mut w: Workspace) {
     let list: Vec<session.Choice> = []
     {
         let rows = if w.a.focus == .Chat { w.history.rows } else { w.view.doc.rows }
         for row in rows {
             if row.action == .Diagram && row.index < w.diagrams.views.len() {
-                let text = w.diagrams.charts[w.diagrams.views[row.index].chart].source.replace("\n"," ")
+                let text = w.diagrams.views[row.index].source.replace("\n"," ")
                 list.push(session.Choice { label: text.trim(), description: "", value: "${row.index}" })
             }
         }
@@ -37,21 +55,57 @@ priv fn current_diagram(mut w: Workspace) {
 
 priv fn diagram_view(mut s: paint.Scene,mut w: Workspace) {
     let i = w.diagrams.expanded-1
+    if i >= w.diagrams.views.len() { w.diagrams.expanded = 0; return }
     let width = s.cols-2
     let h = s.rows-2
     modal(mut s,width,h,"Mermaid",true,animated(w))
-    let raw = w.diagrams.viewer_raw
-    s.button(s.cols-19,1,if raw { " s Preview " } else { " s Source " },.SourceView,.Text,.Panel,i)
-    let rows = transcript.expanded(mut w.diagrams,width-5,h-5)
-    paint.list(mut s,rows,w.diagrams.scroll,3,3,width-5,h-5,.Panel,"chart")
-    key_row(mut s,3,s.rows-3,width-5,if width < 55 { "↑↓←→ Pan    Esc Close" } else { "↑↓←→ Pan    PgUp/PgDn Scroll    Esc Close" })
+    let drawn = transcript.drawable(w.diagrams,i)
+    let raw = w.diagrams.viewer_raw || !drawn
+    if drawn { s.button(s.cols-19,1,if raw { " s Preview " } else { " s Source " },.SourceView,.Text,.Panel,i) }
+    let (room,tall) = (width-5,h-5)
+    if raw {
+        let rows = transcript.expanded(mut w.diagrams,room,tall)
+        paint.list(mut s,rows,w.diagrams.scroll,3,3,room,tall,.Panel,"chart")
+    } else {
+        let (cols,rows) = transcript.viewed(mut w.diagrams,room,tall)
+        let x = 3+paint.sub(room,cols)/2
+        let y = 3+paint.sub(tall,rows)/2
+        let id = transcript.viewed_id(w.diagrams)
+        for n in 0..paint.min(tall,rows) { s.tile(x,y+n,paint.Tile { id,line:w.diagrams.scroll+n,cols,rows,from:w.diagrams.pan },.Panel,room) }
+        if id == 0 { s.put(3,3,room,"Drawing…",.Muted,.Panel) }
+        // The arrows move it only when some of it is out of view.
+        if cols > room || rows > tall { viewer_keys(mut s,"+/- Zoom    ↑↓←→ Pan    Esc Close",i,room) }
+        else { viewer_keys(mut s,"+/- Zoom    Esc Close",i,room) }
+        return
+    }
+    viewer_keys(mut s,if room < 46 { "↑↓ Scroll    Esc Close" } else { "↑↓ Scroll    PgUp/PgDn Page    Esc Close" },i,room)
+}
+priv fn viewer_keys(mut s: paint.Scene,keys: str,i: u64,room: u64) {
+    s.button(3,s.rows-3," c Copy source ",.CopySource,.Text,.Panel,i)
+    key_row(mut s,20,s.rows-3,paint.sub(room,17),keys)
+}
+
+priv fn pan_chart(mut w: Workspace,left: bool,by: u64) { w.diagrams.pan = if left { paint.sub(w.diagrams.pan,by) } else { w.diagrams.pan+by } }
+// The middle of the picture stays where it is.
+priv fn zoom_chart(mut w: Workspace,closer: bool) {
+    if w.diagrams.viewer_raw || !transcript.drawable(w.diagrams,w.diagrams.expanded-1) || closer && !w.diagrams.grows || !closer && w.diagrams.zoom == 0 { return }
+    let (cols,rows) = (w.diagrams.across,w.diagrams.height)
+    let old = transcript.viewed(mut w.diagrams,cols,rows)
+    let x = w.diagrams.pan+paint.min(old.0,cols)/2
+    let y = w.diagrams.scroll+paint.min(old.1,rows)/2
+    w.diagrams.zoom = if closer { w.diagrams.zoom+1 } else { w.diagrams.zoom-1 }
+    let now = transcript.viewed(mut w.diagrams,cols,rows)
+    w.diagrams.pan = paint.sub(x*now.0/paint.max(1,old.0),paint.min(now.0,cols)/2)
+    w.diagrams.scroll = paint.sub(y*now.1/paint.max(1,old.1),paint.min(now.1,rows)/2)
 }
 
 priv fn diagram_key(mut w: Workspace,c: u32) {
     if c == terminal.KEY_ESCAPE || c == 'q' { w.diagrams.expanded = 0 }
     else if c == 's' { let i = w.diagrams.expanded-1; toggle_chart(mut w,i) }
-    else if c == terminal.KEY_LEFT { w.diagrams.pan = paint.sub(w.diagrams.pan,4) }
-    else if c == terminal.KEY_RIGHT { w.diagrams.pan += 4 }
+    else if c == 'c' { copy_chart(mut w) }
+    else if c == '+' || c == '=' { zoom_chart(mut w,true) }
+    else if c == '-' { zoom_chart(mut w,false) }
+    else if c == terminal.KEY_LEFT || c == terminal.KEY_RIGHT { pan_chart(mut w,c == terminal.KEY_LEFT,4) }
     else if c == terminal.KEY_DOWN { w.diagrams.scroll += 1 }
     else if c == terminal.KEY_UP { w.diagrams.scroll = paint.sub(w.diagrams.scroll,1) }
     else if c == terminal.KEY_PAGE_UP { w.diagrams.scroll = paint.sub(w.diagrams.scroll,paint.sub(w.diagrams.height,1)) }

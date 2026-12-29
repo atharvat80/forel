@@ -509,7 +509,7 @@ priv fn work(mut rows: Vec<paint.Row>,a: session.App,entries: Vec<session.Entry>
             if !tight { blank(mut rows,apart) }
             group(mut rows,entries,i,end,w,opened,compact)
             // A picture is worth showing even while its tool is folded.
-            if !opened { for k in i..end { pictures(mut rows,entries[k],"entry/$k",WORK,w,mut book.images) } }
+            if !opened { group_pictures(mut rows,entries,i,end,WORK,w,mut book.images) }
         }
     }
     if run.hidden { return }
@@ -827,7 +827,11 @@ priv fn render_entries(mut cache: Cache,a: session.App,entries: Vec<session.Entr
     close_turn(mut cache.rows,a,entries,mut changes,turn,entries.len(),w,apart,collapsed)
     if resume { cache.resumed_rows += paint.sub(cache.rows.len(),cache.reply_start+kept) } else { cache.resumed_bytes = read }
 }
-// Nothing but folding works in a history that is only for reading.
+// Nothing but folding and the source of a diagram works in a history that is
+// only for reading.
 priv fn keep_folds(mut rows: Vec<paint.Row>,start: u64) {
-    for r in start..rows.len() { if rows[r].action != .Summary && rows[r].action != .Fold { rows[r].action = .None } }
+    for r in start..rows.len() {
+        let kept = match rows[r].action { .Summary | .Fold | .Diagram | .SourceAll => true, _ => false }
+        if !kept { rows[r].action = .None }
+    }
 }

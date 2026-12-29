@@ -27,7 +27,7 @@ pub enum Action {
     NoteCancel, NoteCursor, NoteDelete, NoteDiff, NoteEntry, NoteSave, OpenPlan, Palette, Pets, Pin, PlanActions,
     Play, Prev, Preview, Previous, Provider, Questions, Queue, Reach, ReadPlan, RefreshTree, RemoveImage, Resolve,
     Respond, Resume, Retry, Review, Reviewer, Save, Search, Select, Send, SendNotes, SendReady, SessionName,
-    Sessions, Settings, ShowAgent, ShowAgents, SkipQuestion, SourceView, Spelling, Status, Stop, Submitted,
+    Sessions, Settings, ShowAgent, ShowAgents, SkipQuestion, SourceAll, SourceView, Spelling, Status, Stop, Submitted,
     Suggestions, Summary, ThreadActions, TreeDiff, TurnDiff, Usage, UseName, Versions, VoiceMute,
     VoiceStop, Worktree,
     // The buttons of one queued message.
@@ -169,6 +169,7 @@ pub fn Action.name(a: Action) -> str {
         .ShowAgent => "show-agent"
         .ShowAgents => "show-agents"
         .SkipQuestion => "skip-question"
+        .SourceAll => "source-all"
         .SourceView => "source-view"
         .Spelling => "spelling"
         .Status => "status"

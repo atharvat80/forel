@@ -38,9 +38,10 @@ priv linear struct Background {
     plot: Plot = Plot {}
 }
 // The screen closed. Nothing it started is left running or half done.
-priv fn stop_background(mut b: Background) needs { std.sys.Process } {
+priv fn stop_background(mut b: Background) needs { std.sys.Process, std.sys.Fs } {
     b.painter.stop()
     if b.album.started != 0 { stop_picture(mut b.album) }
+    clear_drawing(mut b.album)
     b.reader.stop()
     b.reading = ReadJob {}
     b.scout.stop()

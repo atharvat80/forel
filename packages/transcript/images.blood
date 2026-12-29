@@ -21,6 +21,8 @@ pub struct Images {
     cell_w: u64 = 8
     cell_h: u64 = 16
     expanded: u64 = 0
+    // Pictures open in a viewer when they are clicked.
+    viewer: bool = true
     // What was here before the rows are made again. See `renew`.
     past: Vec<Shot> = []
 }
@@ -28,11 +30,17 @@ pub struct Images {
 // Making all rows again asks for every image again. One that is already
 // loaded, or failed to, stays so. The others that nothing asks for are gone.
 pub fn renew(book: Images) -> Images {
-    Images { shown:book.shown,cell_w:book.cell_w,cell_h:book.cell_h,past:book.shots.clone() }
+    Images { shown:book.shown,cell_w:book.cell_w,cell_h:book.cell_h,viewer:book.viewer,past:book.shots.clone() }
 }
 
 const WIDEST: u64 = 64
-const TALLEST: u64 = 16
+// Pictures are small where a click shows them large. Those beside each other
+// are narrower too.
+const THUMB_ROWS: u64 = 6
+const STRIP_COLS: u64 = 24
+const STRIP_LEAST: u64 = 14
+// About what a screenshot will take, so little moves when it arrives.
+const STRIP_USUAL: u64 = 20
 // Every drawn row names its image by position, so a full list stays as it is.
 pub const MOST: u64 = 400
 
@@ -93,15 +101,97 @@ pub fn picture(mut rows: Vec<paint.Row>,source: str,label: str,owner: str,w: u64
     let s = book.shots[i]
     let first = rows.len()
     rows.push(caption(s,w))
+    // The room is there before the picture, so nothing moves when it arrives.
+    if book.shown && book.viewer && s.id == 0 && s.issue.is_empty() { for _ in 0..THUMB_ROWS { rows.push(paint.Row { spacer:true }) } }
     if book.shown && s.id > 0 {
-        let (cols,tall) = paint.fit_cells(s.w,s.h,book.cell_w,book.cell_h,paint.min(w,WIDEST),TALLEST)
+        let (cols,tall) = paint.fit_cells(s.w,s.h,book.cell_w,book.cell_h,paint.min(w,WIDEST),if book.viewer { THUMB_ROWS } else { TALLEST })
         for line in 0..tall { rows.push(paint.Row { spacer:true,tile:paint.Tile { id:s.id,line,cols,rows:tall } }) }
     }
     for j in first..rows.len() { rows[j].action = .Image; rows[j].index = i }
 }
 
+// What one place in the text shows, and whose it is.
+priv struct Showing { source: str, label: str = "", owner: str }
+// One picture stands under its caption. Several share a strip of the same
+// height, so ten screenshots take no more rows than one.
+priv fn gallery(mut rows: Vec<paint.Row>,all: Vec<Showing>,w: u64,mut book: Images) {
+    let list: Vec<u64> = []
+    if book.shown && book.viewer && w >= 2*STRIP_LEAST+2 {
+        for one in all {
+            if one.source.is_empty() { continue }
+            let i = shot(mut book,one.source,one.owner,one.label) ?? { continue }
+            if book.shots[i].issue.is_empty() && !list.contains(i) { list.push(i) }
+        }
+    }
+    if list.len() < 2 { list.clear() }
+    // One that failed says so on a line of its own.
+    for one in all {
+        let i: Option<u64> = if list.is_empty() { .None } else { shot(mut book,one.source,one.owner,one.label) }
+        if i is .Some(at) && list.contains(at) { continue }
+        picture(mut rows,one.source,one.label,one.owner,w,mut book)
+    }
+    if !list.is_empty() { strip(mut rows,list,w,mut book) }
+}
+priv fn strip(mut rows: Vec<paint.Row>,list: Vec<u64>,w: u64,mut book: Images) {
+    let slots: Vec<paint.Slot> = []
+    let x = 0u64
+    for n in 0..list.len() {
+        let s = book.shots[list[n]]
+        let left = list.len()-n-1
+        // The last place names how many more there are.
+        let tail = if left > 0 { paint.width(" +$left more")+2 } else { 0u64 }
+        // The first always has a place, so in a narrow chat it is smaller.
+        let most = paint.max(STRIP_LEAST,if n == 0 { paint.min(paint.sub(w,tail),STRIP_COLS) } else { STRIP_COLS })
+        let (cols,tall) = if s.id > 0 { paint.fit_cells(s.w,s.h,book.cell_w,book.cell_h,most,THUMB_ROWS) } else { (paint.min(most,STRIP_USUAL),0u64) }
+        let wide = paint.max(cols,STRIP_LEAST)
+        if n > 0 && x+wide+tail > w { break }
+        slots.push(paint.Slot { x,w:wide,index:list[n],tile:paint.Tile { id:s.id,cols,rows:tall } })
+        x += wide+2
+    }
+    let hidden = list.len()-slots.len()
+    let names = paint.Row { action:.Image,index:list[0],label:true }
+    let at = 0u64
+    for slot in slots {
+        if slot.x > at { names.add(paint.repeat(" ",slot.x-at),.Muted); at = slot.x }
+        let s = book.shots[slot.index]
+        let name = ui.tokens.fit(if s.id == 0 && s.asked { "Loading…" } else { s.label.replace("\n"," ") },slot.w-2,.Middle)
+        names.add("▣ ",.Muted)
+        names.add(name,.Accent,false,.Plain,if s.source.starts_with("blob:") { "" } else { paint.file_link(s.source) })
+        at += 2+paint.width(name)
+        names.slots.push(paint.Slot { x:slot.x,w:slot.w,index:slot.index })
+    }
+    if hidden > 0 {
+        let more = "+$hidden more"
+        names.add(paint.repeat(" ",x-at),.Muted)
+        names.add(more,.Accent)
+        names.slots.push(paint.Slot { x,w:paint.width(more),index:list[slots.len()] })
+    }
+    rows.push(move names)
+    for line in 0..THUMB_ROWS {
+        let r = paint.Row { spacer:true,action:.Image,index:list[0] }
+        for slot in slots {
+            let one = slot
+            if line < one.tile.rows { one.tile.line = line } else { one.tile = paint.Tile {} }
+            r.slots.push(one)
+        }
+        rows.push(move r)
+    }
+}
+
+priv fn showings(e: session.Entry,owner: str,mut all: Vec<Showing>) { for source in e.images { all.push(Showing { source:source.clone(),owner:owner.clone() }) } }
 priv fn pictures(mut rows: Vec<paint.Row>,e: session.Entry,owner: str,indent: u64,w: u64,mut book: Images) {
+    let all: Vec<Showing> = []
+    showings(e,owner,mut all)
+    indented(mut rows,all,indent,w,mut book)
+}
+// The pictures of tools that share one line.
+priv fn group_pictures(mut rows: Vec<paint.Row>,entries: Vec<session.Entry>,from: u64,to: u64,indent: u64,w: u64,mut book: Images) {
+    let all: Vec<Showing> = []
+    for k in from..to { showings(entries[k],"entry/$k",mut all) }
+    indented(mut rows,all,indent,w,mut book)
+}
+priv fn indented(mut rows: Vec<paint.Row>,all: Vec<Showing>,indent: u64,w: u64,mut book: Images) {
     let first = rows.len()
-    for source in e.images { picture(mut rows,source,"",owner,paint.sub(w,indent),mut book) }
+    gallery(mut rows,all,paint.sub(w,indent),mut book)
     for j in first..rows.len() { rows[j].indent = indent }
 }

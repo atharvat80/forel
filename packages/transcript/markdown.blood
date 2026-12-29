@@ -115,10 +115,9 @@ priv fn paragraph(mut out: Vec<paint.Row>, mut parser: md.Inlines, text: [u8], w
         row.parts.append_move(std.mem.take(mut words.parts))
         styled(mut out,row,w,paint.width(prefix),end)
     }
-    for e in embeds {
-        if end > 0 && out.len() >= end { break }
-        picture(mut out,e.path,e.label,owner,w,mut book)
-    }
+    let all: Vec<Showing> = []
+    for e in embeds { all.push(Showing { source:e.path.clone(),label:e.label.clone(),owner:owner.clone() }) }
+    gallery(mut out,all,w,mut book)
 }
 
 priv fn tone(t: syntax.Tone) -> paint.Ink {
@@ -427,9 +426,10 @@ priv fn place(mut out: Vec<paint.Row>,from: u64,quote: u64,inset: u64,origin: md
     }
 }
 
+priv fn is_mermaid(lang: str) -> bool { std.text.lower(lang) == "mermaid" }
 // An item can open with code. Its marker still shows, on a row of its own.
 // Returns where the code itself starts.
-priv fn code_block(mut out: Vec<paint.Row>,mut lists: Lists,prefix: str,source: str,lang: str,chart: bool,w: u64,mut book: Diagrams,owner: str,offset: u64,end: u64) -> u64 {
+priv fn code_block(mut out: Vec<paint.Row>,mut lists: Lists,prefix: str,source: str,lang: str,closed: bool,w: u64,mut book: Diagrams,owner: str,offset: u64,end: u64) -> u64 {
     let side = 0u64
     if !lists.marker.is_empty() {
         out.push(paint.line(prefix,lists.ink))
@@ -438,7 +438,7 @@ priv fn code_block(mut out: Vec<paint.Row>,mut lists: Lists,prefix: str,source: 
     }
     let first = out.len()
     let size = paint.max(8,paint.sub(w,side))
-    if chart { diagram(mut out,source,size,mut book,owner,offset,end) }
+    if is_mermaid(lang) { diagram(mut out,source,closed,size,mut book,owner,offset,end) }
     else { code(mut out,source,lang,size,end) }
     for j in first..out.len() { out[j].indent += side; out[j].inset += side }
     first
@@ -486,6 +486,7 @@ pub fn document(mut out: Vec<paint.Row>, text: str, w: u64, gap: u64, mut book: 
 // set where a later call can start, in bytes of the whole and rows of `out`.
 priv fn document_from(mut out: Vec<paint.Row>, text: str, w: u64, gap: u64, mut book: Diagrams, limit: u64,owner: str,base: u64,mut split: Split) {
     let first = out.len()
+    if base == 0 { recount(mut book,owner,text) }
     let end = if limit == 0 { 0u64 } else { first+limit }
     let list = false
     let lists = Lists {}
@@ -527,9 +528,9 @@ priv fn document_from(mut out: Vec<paint.Row>, text: str, w: u64, gap: u64, mut 
                 .Code { info, text: t } => {
                     let source = std.bytes.to_str(t.slice(b.text)) ?? ""
                     let lang = (std.bytes.to_str(info.slice(b.text)) ?? "").trim()
-                    let chart = std.text.lower(lang) == "mermaid" && closed_fence(text,b.sources[i])
-                    if chart { split.held = true }
-                    row_start = code_block(mut out,mut lists,prefix,source,lang,chart,room,mut book,owner,base+b.sources[i].start,end)
+                    if is_mermaid(lang) { split.held = true }
+                    let closed = is_mermaid(lang) && closed_fence(text,b.sources[i])
+                    row_start = code_block(mut out,mut lists,prefix,source,lang,closed,room,mut book,owner,base+b.sources[i].start,end)
                 }
                 .Raw { text: t } => paint.block(mut out, std.bytes.to_str(t.slice(b.text)) ?? "", room, .Muted)
                 .Rule => out.push(paint.line(paint.repeat("─", line), .Edge))

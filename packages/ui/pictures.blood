@@ -2,7 +2,13 @@ namespace paint
 
 // One row of a picture inside a run. The cells hold no text.
 @derive(Copy)
-pub struct Tile { id: u32 = 0, line: u64 = 0, cols: u64 = 0, rows: u64 = 0 }
+pub struct Tile { id: u32 = 0, line: u64 = 0, cols: u64 = 0, rows: u64 = 0,
+    // The first column that shows, when a picture is wider than its place.
+    from: u64 = 0 }
+
+// One of several things beside each other in a row, with what a click on it means.
+@derive(Copy)
+pub struct Slot { x: u64 = 0, w: u64 = 0, index: u64 = 0, tile: Tile = Tile {} }
 
 // A decoded picture. The PNG goes to a terminal that can draw it. The small
 // preview holds ARGB pixels for terminals that can only color cells.
@@ -17,6 +23,8 @@ pub struct Picture {
     sent: bool = false
     cols: u64 = 0
     rows: u64 = 0
+    // The picture this one repeats at another size. See `share`.
+    of: u32 = 0
 }
 pub struct Gallery {
     pictures: Vec<Picture> = []
@@ -29,6 +37,9 @@ pub struct Gallery {
     gone: Vec<u32> = []
     // The pictures that move, by the ID of the one that stands still.
     clips: Vec<Clip> = []
+    // The last number given to a copy. Pictures count up from below and the
+    // pets start above.
+    copies: u32 = 0x700000
 }
 
 // A picture with several frames. Each frame is a picture of its own, so the
@@ -120,6 +131,9 @@ pub fn Gallery.remove(mut g: Gallery,id: u32) {
         for frame in clip.frames { if frame != id { g.drop(frame) } }
         break
     }
+    let copies: Vec<u32> = []
+    for p in g.pictures { if p.of == id { copies.push(p.id) } }
+    for copy in copies { g.drop(copy) }
     g.drop(id)
 }
 priv fn Gallery.drop(mut g: Gallery,id: u32) {
@@ -155,6 +169,49 @@ priv fn seen(s: Scene,at: u64) -> bool {
     false
 }
 
+// The terminal knows one size for each picture, and cells of any other size
+// show a part of it. So when one picture is on screen in several sizes, the
+// largest keeps its number and the others are copies. Covered cells name no
+// picture at all. A copy of a GIF stands still.
+pub fn share(mut g: Gallery,mut s: Scene) {
+    if !g.pixels { return }
+    let main: Vec<Tile> = []
+    for i in 0..s.runs.len() {
+        let t = s.runs[i].tile
+        if t.id == 0 { continue }
+        if !seen(s,i) { s.runs[i].tile = Tile {}; continue }
+        let at = for k in 0..main.len() { if main[k].id == t.id { break k } } else { main.len() }
+        if at == main.len() { main.push(t) }
+        else if t.cols*t.rows > main[at].cols*main[at].rows { main[at] = t }
+    }
+    // What each copy is used for in this frame.
+    let used: Vec<Tile> = []
+    for i in 0..s.runs.len() {
+        let t = s.runs[i].tile
+        for m in main { if m.id == t.id && (m.cols != t.cols || m.rows != t.rows) { s.runs[i].tile.id = g.repeat(t,mut used); break } }
+    }
+}
+priv fn Gallery.repeat(mut g: Gallery,t: Tile,mut used: Vec<Tile>) -> u32 {
+    if g.find(t.id) is .None { return t.id }
+    // The one that has this size, or one that has no place now.
+    let free = 0u32
+    for p in g.pictures {
+        if p.of != t.id { continue }
+        let taken: Option<Tile> = .None
+        for u in used { if u.id == p.id { taken = .Some(u); break } }
+        if taken is .Some(u) {
+            if u.cols == t.cols && u.rows == t.rows { return p.id }
+        } else if free == 0 || p.cols == t.cols && p.rows == t.rows { free = p.id }
+    }
+    if free == 0 {
+        g.copies += 1
+        free = g.copies
+        g.add(Picture { id:free,of:t.id })
+    }
+    used.push(Tile { id:free,cols:t.cols,rows:t.rows })
+    free
+}
+
 // Turns each moving picture on screen to the frame that is due. Returns when
 // the next one is, or zero when nothing on screen moves. A picture that is
 // scrolled away or covered is not looked at, and so asks for nothing.
@@ -185,17 +242,17 @@ pub fn fit_cells(w: u64,h: u64,cell_w: u64,cell_h: u64,cols: u64,rows: u64) -> (
     ((pw+cell_w-1)/cell_w,(ph+cell_h-1)/cell_h)
 }
 
-pub fn Scene.tile(mut s: Scene,x: u64,y: u64,t: Tile,bg: Ink) {
-    if x >= s.cols || y >= s.rows || t.id == 0 { return }
-    s.runs.push(Run { x,y,w:min(t.cols,s.cols-x),h:1,bg,tile:t })
+pub fn Scene.tile(mut s: Scene,x: u64,y: u64,t: Tile,bg: Ink,room: u64 = PLACES) {
+    if x >= s.cols || y >= s.rows || t.id == 0 || t.from >= t.cols { return }
+    s.runs.push(Run { x,y,w:min(min(t.cols-t.from,room),s.cols-x),h:1,bg,tile:t })
 }
 
 priv fn place_cells(mut g: terminal.Grid,r: Run,style: terminal.Style) {
     if r.tile.line >= PLACES { return }
-    for i in 0..min(r.w,PLACES) {
+    for i in 0..min(r.w,sub(PLACES,r.tile.from)) {
         let text = "\u{10eeee}"
         text.push_char(std.text.Char(MARKS[r.tile.line]))
-        text.push_char(std.text.Char(MARKS[i]))
+        text.push_char(std.text.Char(MARKS[r.tile.from+i]))
         terminal.put_grapheme(mut g,r.x+i,r.y,text,style)
     }
 }
@@ -216,7 +273,7 @@ priv fn sample(p: Picture,t: Tile,x: u64,y: u64,ground: u32) -> u32 {
 priv fn half_cells(mut g: terminal.Grid,r: Run,p: Picture,ground: u32) {
     if p.preview.is_empty() || r.tile.cols == 0 || r.tile.rows == 0 { return }
     for i in 0..r.w {
-        let style = terminal.style_fg_bg(terminal.hex_color(sample(p,r.tile,i,2*r.tile.line,ground)),terminal.hex_color(sample(p,r.tile,i,2*r.tile.line+1,ground)))
+        let style = terminal.style_fg_bg(terminal.hex_color(sample(p,r.tile,r.tile.from+i,2*r.tile.line,ground)),terminal.hex_color(sample(p,r.tile,r.tile.from+i,2*r.tile.line+1,ground)))
         terminal.put_str_clipped(mut g,r.x+i,r.y,1,"▀",style)
     }
 }
@@ -231,9 +288,10 @@ pub fn upload(mut g: Gallery,s: Scene) -> std.bytes.Bytes {
     for r in s.runs {
         if r.tile.id == 0 { continue }
         let i = g.find(r.tile.id) ?? { continue }
-        if g.pictures[i].png.is_empty() { continue }
+        let from = if g.pictures[i].of == 0 { i } else { g.find(g.pictures[i].of) ?? { continue } }
+        if g.pictures[from].png.is_empty() { continue }
         if !g.pictures[i].sent {
-            send_png(mut out,g.pictures[i].id,g.pictures[i].png)
+            send_png(mut out,g.pictures[i].id,g.pictures[from].png)
             g.pictures[i].sent = true
             g.pictures[i].cols = 0
         }
