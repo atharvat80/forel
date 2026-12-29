@@ -540,7 +540,16 @@ priv fn on_server(mut a: session.App,target: Destination,line: str) -> bool {
         a.version += 1
         return true
     }
-    if method == "account/updated" { forget_models(mut a); forget_usage(mut a); forget_sessions(mut a); return true }
+    if method == "account/updated" {
+        // Codex finishes workspace routing in the background for the same
+        // account, sometimes after its sessions and models are on screen.
+        if field(event_params(line),"reason") != "workspaceRoutingReady" {
+            forget_models(mut a)
+            forget_usage(mut a)
+            forget_sessions(mut a)
+        }
+        return true
+    }
     if method == "account/rateLimits/updated" { read_limits(mut a,event_params(line).get("rateLimits") ?? .Null); return true }
     if method == "mcpServer/oauthLogin/completed" {
         let params = event_params(line)

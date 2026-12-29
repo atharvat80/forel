@@ -578,6 +578,27 @@ def first_name(binary, home):
         leave(t)
 
 
+def workspace_routing(binary, home):
+    """Routing can finish after both startup lists are on screen."""
+    row = dict(id=FAR, name="Earlier work", cwd=os.getcwd())
+    model = dict(model="fixture", serviceTiers=[dict(name="Fast", id="priority")])
+    codex = Codex(home, results={"thread/list": dict(data=[row]), "model/list": dict(data=[model])})
+    with Terminal([binary], codex.env, columns=160, rows=50) as t:
+        t.see("Earlier work")
+        t.see("Fast mode")
+        before = len(t.raw)
+        codex.rules(silent=["thread/list", "model/list"])
+        codex.say("account/updated", authMode="chatgpt", planType="plus", reason="workspaceRoutingReady")
+        # A later notification tells us Forel has processed the first one.
+        usage = dict(last=dict(totalTokens=4200), modelContextWindow=10000)
+        codex.say("thread/tokenUsage/updated", threadId="new1", tokenUsage=usage)
+        screen = t.see("42%")
+        assert "Earlier work" in screen and "Fast mode" in screen, screen
+        assert "Loading…".encode() not in t.raw[before:]
+        assert len(codex.calls("thread/list")) == len(codex.calls("model/list")) == 1
+        leave(t)
+
+
 def own_account(binary, home):
     """Lists hold the sessions of the current account, in one folder or in all of them."""
     row = dict(id=FAR, name="Old plans", cwd=os.getcwd())
@@ -1101,6 +1122,7 @@ cases = [
     (access_first, "a review or a goal waits for the access chosen for it"),
     (odd_names, "a name never acts as an instruction"),
     (first_name, "the first message names a thread, and Sessions keeps its order"),
+    (workspace_routing, "workspace routing leaves Sessions and Fast mode in place"),
     (own_account, "lists hold the current account's sessions"),
     (real_folders, "folders are compared on disk"),
     (checked_move, "a folder change is checked before the original goes"),

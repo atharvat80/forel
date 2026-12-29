@@ -252,6 +252,20 @@ test "a sign-in that is refused ends the other requests too, unless it worked be
     }
 }
 
+test "workspace routing keeps the first session request and the current account" {
+    let a = session.App { ready:true,thread_id:"t",account:"chatgpt" }
+    recent(mut a,"Project","",false)
+    let first = a.info.reads[0].id.clone()
+    load_usage(mut a,false)
+    receive(mut a,"{\"method\":\"account/updated\",\"params\":{\"reason\":\"workspaceRoutingReady\"}}")
+    assert reading(a,"recent") && a.info.recent_loaded && pending(a,"usage/who") == 1
+    receive(mut a,"{\"id\":$first,\"result\":{\"data\":[{\"id\":\"old\",\"name\":\"Earlier work\"}]}}")
+    assert a.info.recent.len() == 1 && a.account == "chatgpt"
+    // Only the explicit same-owner reason lets us keep the list.
+    receive(mut a,"{\"method\":\"account/updated\",\"params\":{\"reason\":\"unknown\"}}")
+    assert a.info.recent.is_empty() && a.account.is_empty() && pending(a,"usage/") == 0
+}
+
 test "another account leaves no sessions or status of the last one" {
     let a = session.App { ready:true,thread_id:"t",project:"/work/a" }
     let row = "{\"id\":\"old\",\"name\":\"Old\",\"cwd\":\"/work/a\",\"updatedAt\":5}"
