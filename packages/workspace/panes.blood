@@ -300,10 +300,15 @@ priv fn recent_rows(mut p: Panel,w: Workspace,d: Sides,q: str,cells: u64) {
 }
 // What stands below the recent sessions, or in their place.
 priv fn recent_state(mut p: Panel,w: Workspace,found: bool) {
+    if w.a.demo || w.a.offline {
+        if !found { line(mut p,if w.a.demo { "  Offline replay" } else { "  Disconnected" },"","",.Muted) }
+        return
+    }
+    let more = engine.reading_more(w.a)
     if !w.a.info.recent_error.is_empty() { line(mut p,"  Retry  ${w.a.info.recent_error}","refresh","",.Error) }
-    else if engine.reading_more(w.a) || !w.a.info.recent_known && engine.reading(w.a,"recent") { line(mut p,"  Loading…","","",.Muted) }
-    else if !found { line(mut p,if w.a.demo { "  Offline replay" } else { "  No recent sessions" },"","",.Muted) }
-    if !w.a.info.recent_cursor.is_empty() && !engine.reading_more(w.a) { line(mut p,"  Load more…","more","",.Accent) }
+    else if more || !found && !w.a.info.recent_known { line(mut p,"  Loading…","","",.Muted) }
+    else if !found { line(mut p,"  No recent sessions","","",.Muted) }
+    if !w.a.info.recent_cursor.is_empty() && !more { line(mut p,"  Load more…","more","",.Accent) }
 }
 priv fn inbox_rows(mut p: Panel,w: Workspace,d: Sides,cells: u64) {
     let here = docked(w) && !d.focused

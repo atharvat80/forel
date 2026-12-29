@@ -469,14 +469,19 @@ priv fn tick_opening(mut w: Workspace,now: u64) -> bool {
     w.slow_open = now >= w.open_since+400_000_000
     w.slow_open
 }
-// The recent sessions, a moment after what they are searched for changed.
+// Ask for the first list as soon as Codex is ready. Searches and refreshes
+// wait a moment in case more changes follow.
 priv fn tick_recent(mut w: Workspace,mut d: Sides,now: u64) -> bool {
-    if !w.a.ready || w.a.demo || !w.prefs.on(.Recent) && d.panes.query.is_empty() || d.panes.left.collapsed.contains("recent") { return false }
+    if !w.a.ready || w.a.demo || w.a.offline { return false }
+    if !w.prefs.on(.Recent) && d.panes.query.is_empty() || d.panes.left.collapsed.contains("recent") { return false }
     if d.panes.dock_left == 0 && d.panes.focus != "left" { return false }
     let scope = w.prefs.value(.Scope)
     if w.a.info.recent_loaded && scope == w.a.info.recent_scope && d.panes.query.text() == w.a.info.recent_query { return false }
-    if d.panes.search_at == 0 { d.panes.search_at = now+200_000_000 }
-    if now < d.panes.search_at { return false }
+    let first = !w.a.info.recent_loaded && !w.a.info.recent_known && !engine.reading(w.a,"recent")
+    if !first || !d.panes.query.is_empty() {
+        if d.panes.search_at == 0 { d.panes.search_at = now+200_000_000 }
+        if now < d.panes.search_at { return false }
+    }
     engine.recent(mut w.a,scope,d.panes.query.text(),false)
     d.panes.search_at = 0
     true

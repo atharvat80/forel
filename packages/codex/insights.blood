@@ -232,7 +232,7 @@ priv fn read_panel(mut a: session.App,kind: str,params: str,target: str = "") {
         "ending" => "thread/turns/list"
         _ => { return }
     }
-    if !a.ready || a.demo || a.offline || reading(a,kind) { return }
+    if !reachable(a) || reading(a,kind) { return }
     let id = next_id(mut a)
     let i = session.agent_index(a,target)
     let revision = if i < a.info.agents.len() { a.info.agents[i].revision } else { 0u64 }
@@ -245,6 +245,8 @@ pub fn cancel_read(mut a: session.App,kind: str) {
     }
 }
 pub fn recent(mut a: session.App,scope: str,query: str,more: bool) {
+    // A refresh while Codex starts must not count as the first request.
+    if !reachable(a) { return }
     if !more {
         cancel_read(mut a,"recent")
     }

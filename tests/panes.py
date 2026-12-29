@@ -199,7 +199,11 @@ def exercise(binary):
                 y = next(i for i, r in enumerate(screen) if label in r[start:])
                 t.click(screen[y].index(label, start), y)
 
-            t.see("Previous work")
+            # Even a short-lived empty state would flash before the list arrives.
+            t.see("Previous work", absent="Loading…")
+            assert b"No recent sessions" not in t.raw
+            assert "Loading…".encode() in t.raw.partition(b"Previous work")[0]
+            assert sum(json.loads(line).get("method") == "thread/list" for line in log.read_text().splitlines()) == 1
             click("Search sessions")
             assert "New thread" in t.see("▏Search sessions")
             t.send("ab\x1b[DX")

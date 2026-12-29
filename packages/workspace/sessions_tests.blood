@@ -231,6 +231,77 @@ test "a short window leaves out the blank row above the search" {
     assert at < b.d.panes.left.lines.len() && at == pane_row(b.d.panes.left,"new")+1
 }
 
+test "recent sessions load once on the first ready tick even after an early refresh" {
+    let b = quiet_bench(120)
+    b.w.a.ready = false
+    let _ = b.draw()
+    assert shows(b.d.panes.left,"Loading…") && !shows(b.d.panes.left,"No recent sessions")
+    chord(mut b,'b')
+    b.tap('r',CTRL)
+    assert !tick_recent(mut b.w,mut b.d,b.now) && b.w.a.outbox.is_empty()
+    b.w.a.ready = true
+    assert tick_recent(mut b.w,mut b.d,b.now)
+    b.wait(250)
+    assert !tick_recent(mut b.w,mut b.d,b.now)
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("thread/list")
+    assert has(b.draw(),"  Loading…")
+    reply_list(mut b,"{\"data\":[{\"id\":\"old\",\"name\":\"Previous work\"}]}")
+    assert shows(b.d.panes.left,"Previous work") && !shows(b.d.panes.left,"Loading…")
+    assert !tick_recent(mut b.w,mut b.d,b.now)
+}
+
+test "recent sessions show an empty list only after a successful reply" {
+    let b = quiet_bench(120)
+    assert tick_recent(mut b.w,mut b.d,b.now)
+    let id = rpc_id(b.w.a.outbox[0])
+    b.ask("{\"id\":$id,\"error\":{\"message\":\"Unavailable\"}}")
+    assert shows(b.d.panes.left,"Retry") && !shows(b.d.panes.left,"Loading…")
+    assert !shows(b.d.panes.left,"No recent sessions")
+    press_row(mut b,pane_row(b.d.panes.left,"refresh"),5)
+    assert shows(b.d.panes.left,"Loading…")
+    reply_list(mut b,"{\"data\":[]}")
+    assert shows(b.d.panes.left,"No recent sessions") && !shows(b.d.panes.left,"Loading…")
+}
+
+test "recent sessions stop loading when Codex disconnects" {
+    let b = quiet_bench(120)
+    assert tick_recent(mut b.w,mut b.d,b.now)
+    disconnect(mut b.w,mut b.d)
+    let _ = b.draw()
+    assert shows(b.d.panes.left,"Disconnected") && !shows(b.d.panes.left,"Loading…")
+}
+
+test "recent sessions stay visible while another conversation refreshes them" {
+    let b = three_threads()
+    assert tick_recent(mut b.w,mut b.d,b.now)
+    // A rename invalidates the list while the first request is still in flight.
+    b.ask("{\"method\":\"thread/name/updated\",\"params\":{\"threadId\":\"t\",\"threadName\":\"First\"}}")
+    assert !tick_recent(mut b.w,mut b.d,b.now)
+    reply_list(mut b,"{\"data\":[{\"id\":\"old\",\"name\":\"Previous work\"}]}")
+    assert visit(mut b.w,mut b.d,"id-two")
+    assert !tick_recent(mut b.w,mut b.d,b.now)
+    b.wait(200)
+    assert tick_recent(mut b.w,mut b.d,b.now)
+    let _ = b.draw()
+    assert shows(b.d.panes.left,"Previous work") && !shows(b.d.panes.left,"Loading…")
+}
+
+test "recent sessions wait for a visible list and debounce even the first search" {
+    let b = quiet_bench(80)
+    assert !tick_recent(mut b.w,mut b.d,b.now)
+    chord(mut b,'b')
+    expand_section(mut b.d.panes.left,"recent",false)
+    assert !tick_recent(mut b.w,mut b.d,b.now)
+    press_row(mut b,pane_row(b.d.panes.left,"search"),4)
+    b.write("work")
+    assert !tick_recent(mut b.w,mut b.d,b.now)
+    b.wait(199)
+    assert !tick_recent(mut b.w,mut b.d,b.now)
+    b.wait(1)
+    assert tick_recent(mut b.w,mut b.d,b.now)
+    assert b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("\"searchTerm\":\"work\"")
+}
+
 test "the search finds sessions when Recent is folded or turned off" {
     for off in [false,true] {
         let b = quiet_bench(120,34)
