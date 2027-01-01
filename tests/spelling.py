@@ -163,10 +163,11 @@ def check(binary, native=False):
                 t.see("This is a test.", absent=OPEN)
                 t.send("\x1a")
                 t.see("This is is a test.")
-                t.send("\x18pcWe was here.\x07")
+                # Use the same article correction that the AppKit check above requires.
+                t.send("\x18pcI have a apple.\x07")
                 t.see(OPEN)
                 t.send("\r")
-                t.see("We were here.", absent=OPEN)
+                t.see("I have an apple.", absent=OPEN)
                 # A second Enter right away was meant for the list.
                 time.sleep(0.6)
                 t.send("\r")

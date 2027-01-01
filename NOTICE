@@ -27,7 +27,7 @@ Third-party material
 
    MIT License, Copyright (c) 2026 Anomaly. Neither the compiler nor the
    package sources are in this repository. The build fetches them at tag
-   v0.0.26, and the compiled program contains code from them.
+   v0.0.30, and the compiled program contains code from them.
 
 Pets
 

@@ -86,7 +86,7 @@ pub fn forel_input(handle: u64,now: u64,data: [u8]) -> bool {
     let .Some(t) = std.hot.try_box_take<Tab>(handle) else { return false }
     defer { std.hot.box_put<Tab>(handle,move t) }
     let events: Vec<terminal.Event> = []
-    desk.read_input(mut t.rt,data,now,mut events)
+    t.rt.step_bytes(data,now,mut events)
     for ev in events {
         // Each key acts on the frame that the ones before it left.
         desk.dispatch(mut t.w,mut t.sides,t.scene,ev,t.rt.rx,now)

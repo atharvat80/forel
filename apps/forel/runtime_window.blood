@@ -115,6 +115,7 @@ priv fn wait_input(mut win: Window,wake: terminal.WakeChannel,base: u64) -> bool
     let rc = win.rt.poll_host(mut win.host,wake,deadline,mut win.scratch)
     if rc < 0 { return false }
     win.quiet += win.host.now()-asked
-    desk.read_input(mut win.rt,b"",win.host.now(),mut win.events)
+    win.events.clear()
+    win.rt.step_bytes(b"",win.host.now(),mut win.events)
     true
 }

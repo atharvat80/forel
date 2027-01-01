@@ -1,30 +1,5 @@
 namespace desk
 
-// Blood reports both CR and LF as Enter. Recover Ctrl-J from a standalone LF
-// before checking for fast typing or applying the user's key bindings.
-pub fn read_input(mut rt: tui.Runtime<u32>,data: [u8],now: u64,mut events: Vec<terminal.Event>) {
-    events.clear()
-    rt.compact_rx()
-    let keys = rt.keys
-    rt.step_bytes(data,now,mut events)
-    let raw = rt.rx.view_of()
-    if events.is_empty() || std.bytes.find_byte(raw,keys.observed,raw.len(),'\n') == raw.len() { return }
-    let enter = terminal.Event.Key { code:terminal.KEY_ENTER,key:terminal.KEY_ENTER,mods:0,kind:terminal.KEY_PRESS }
-    if !events.contains(enter) { return }
-    // The runtime keeps only the last event's byte span. For a batch, walk
-    // the saved cursor so a line feed inside a paste stays part of the paste.
-    for i in 0..events.len() {
-        let span = rt.keys.cursor.last_span
-        if i+1 < events.len() {
-            if terminal.decode(mut keys,raw,now) != events[i] { return }
-            span = keys.cursor.last_span
-        }
-        if events[i] == enter && span.len == 1 && raw[span.off.to_u64()] == '\n' {
-            events[i] = terminal.Event.Key { code:'j',key:'j',mods:terminal.MOD_CTRL,kind:terminal.KEY_PRESS }
-        }
-    }
-}
-
 // Some terminals send a paste as if it were typed. Enter in the middle of it
 // must not send half a message, and a pasted `!` must not run a command. Nobody
 // types several lines within one read, so such a run of keys is one paste.

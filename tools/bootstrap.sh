@@ -34,7 +34,7 @@ if [ -n "${BLOOD_SEED:-}" ]; then
 else
     archive=${BLOOD_ARCHIVE:-$root/.cache/blood-$version-macos-arm64.tar.gz}
     if [ "$(uname -sm)" != "Darwin arm64" ]; then
-        echo "Blood $version is released for macOS on Apple Silicon only, and this is $(uname -sm). Set BLOOD_SEED to a trusted Blood $version compiler for this host to build it from $tree. See README.md." >&2
+        echo "Forel downloads a compiler only for macOS on Apple Silicon, and this is $(uname -sm). Set BLOOD_SEED to a trusted Blood $version compiler for this host to build it from $tree. See README.md." >&2
         rm -rf "$stage"
         exit 1
     fi
