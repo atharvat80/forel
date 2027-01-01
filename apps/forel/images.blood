@@ -188,9 +188,7 @@ priv fn read_picture(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.S
     if path != "-" { return std.sys.Fs.read_regular_bounded(path,FILE_LIMIT) ?? none }
     let raw = std.sys.Stdio.read_all_bytes(48_000_000) ?? { return none }
     let data = std.enc.base64_decode_vec(raw.view_of(),.Standard) ?? { return none }
-    let out = std.bytes.Bytes.with_capacity(data.len())
-    out.push_bytes(data)
-    out
+    std.bytes.Bytes.from_vec(move data)
 }
 
 priv fn decode_picture(path: str,max_w: u32,max_h: u32,clip: bool = false) -> Decoded needs { std.sys.Fs, std.sys.Stdio } {

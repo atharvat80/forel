@@ -122,15 +122,8 @@ priv fn denied_access(v: std.json.Value) -> str {
 }
 priv fn folder_url(path: str) -> str {
     if !path.starts_with("/") { return path.clone() }
-    let hex = "0123456789ABCDEF"
-    let out = "file://"
-    for i in 0..path.len() {
-        let c = path.byte(i)
-        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '/' || c == '-' || c == '_' || c == '.' || c == '~'
-        let n = c.to_u64()
-        if plain { out.push(path[i..i+1]) } else { out.push("%${hex[n/16..n/16+1]}${hex[n%16..n%16+1]}") }
-    }
-    out
+    // Only directory separators stay literal among reserved characters.
+    "file://${std.enc.percent_encode(path,.Component).replace("%2F","/")}"
 }
 
 pub fn approve_denial(mut a: session.App,id: str) {

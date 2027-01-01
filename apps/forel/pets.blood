@@ -96,13 +96,8 @@ priv struct Sheet { sprites: Vec<Sprite> = [], issue: str = "" }
 priv const PREVIEW_COLS: u64 = 24
 priv const PREVIEW_LINES: u64 = 20
 
-priv fn sprite_at(source: image.Image,at: u64,columns: u64,w: u64,h: u64) -> image.Image {
-    let pixels: Vec<u8> = Vec.with_capacity(w*h*4)
-    for y in 0..h {
-        let from = ((at/columns*h+y)*source.w.to_u64()+at%columns*w)*4
-        for i in from..from+w*4 { pixels.push(source.pixels[i]) }
-    }
-    image.Image { w:w.to_u32(),h:h.to_u32(),pixels }
+priv fn sprite_at(source: image.Image,at: u64,columns: u64,w: u64,h: u64) -> image.Image fails { image.Error } {
+    image.crop(source,image.Rect { x:(at%columns*w).to_u32(),y:(at/columns*h).to_u32(),w:w.to_u32(),h:h.to_u32() })?
 }
 
 priv fn cut_sheet(path: str,columns: u64,rows: u64,w: u64,h: u64,list: str) -> Sheet needs { std.sys.Fs } {
@@ -114,7 +109,7 @@ priv fn cut_sheet(path: str,columns: u64,rows: u64,w: u64,h: u64,list: str) -> S
     for part in list.split(",") {
         let at = std.num.parse_u64(part) ?? { continue }
         if at >= columns*rows { continue }
-        let frame = sprite_at(source,at,columns,w,h)
+        let frame = sprite_at(source,at,columns,w,h) ?? { return Sheet { issue:bad } }
         let png = image.png_encode(frame) ?? { return Sheet { issue:bad } }
         let pw = paint.min(PREVIEW_COLS,paint.max(1,w*PREVIEW_LINES/h))
         let shrunk = image.resample(frame,pw.to_u32(),PREVIEW_LINES.to_u32(),.Lanczos) ?? { return Sheet { issue:bad } }

@@ -306,6 +306,14 @@ test "a retry is a passing state and a failure is shown once" {
     assert shown == 1 && !a.busy && a.problem.is_empty()
 }
 
+test "denied terminal input encodes the working folder without changing path separators" {
+    let action = std.json.Value.parse("{\"type\":\"writeStdin\",\"cwd\":\"/a b//%2F/☃?@+\"}") ?? .Null
+    let event = std.json.Value.parse(denied_action(action)) ?? .Null
+    assert field(event,"cwd") == "file:///a%20b//%252F/%E2%98%83%3F%40%2B"
+    assert folder_url("/") == "file:///"
+    assert folder_url("relative path") == "relative path"
+}
+
 test "warnings wait for the thread and skip routine approvals" {
     let a = session.App { now_ms:1000 }
     receive(mut a,"{\"method\":\"configWarning\",\"params\":{\"summary\":\"Unknown key\",\"details\":\"line 3\"}}")

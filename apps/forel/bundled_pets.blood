@@ -34,7 +34,7 @@ priv fn bundled_worker(args: Vec<str>) -> u8 needs { std.sys.Fs, std.os.Libc } {
     for track in tracks {
         for at in track.frames {
             if !frames[at].is_empty() { continue }
-            let frame = sprite_at(sheet,at,8,FRAME_W,FRAME_H)
+            let frame = sprite_at(sheet,at,8,FRAME_W,FRAME_H) ?? { return 1 }
             let png = image.png_encode(frame) ?? { return 1 }
             frames[at] = std.enc.base64_str(png,.Standard)
         }
