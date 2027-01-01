@@ -133,8 +133,8 @@ priv fn fix_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
     if c == terminal.KEY_ESCAPE { if press { leave_fixes(mut w) }; return true }
     if edits_word(k) { land(mut w) }
     close_fixes(mut w)
-    // The draft is not what this key was for.
-    command && c == 'c' && !w.a.busy
+    // Ctrl-C dismisses the list before clearing the draft.
+    command && c == 'c' && (!w.a.busy || (k.mods & terminal.MOD_CTRL) != 0 && clear_while_running(w))
 }
 priv fn fix_click(mut w: Workspace,hit: paint.Hit) {
     if !fixing(w) { return }

@@ -123,14 +123,16 @@ test "hints name the key that does it, or none" {
     assert has(s,"↵ Send now") && has(s,"⇥ Queue") && has(s,"Esc Stop")
     set_keys(mut b.w,[remap("composer.submit",["f5"]),remap("composer.queue",["alt-j"]),remap("chat.interrupt_turn",[]),remap("global.find_transcript",["alt-w"]),remap("composer.undo",["f10"])])
     s = b.draw()
-    assert has(s,"F5 Send now") && has(s,"Alt-J Queue") && has(s,"Ctrl-C Stop") && !has(s,"↵ Send") && !has(s,"⇥ Queue")
+    assert has(s,"F5 Send now") && has(s,"Alt-J Queue") && !has(s,"Ctrl-C Stop") && !has(s,"↵ Send") && !has(s,"⇥ Queue")
+    assert hit_of(s,.Stop).w > 0
     b.w.prompt.clear()
-    assert has(b.draw(),"Send now or Alt-J to queue…")
+    s = b.draw()
+    assert has(s,"Send now or Alt-J to queue…") && has(s,"Ctrl-C Stop")
     shortcuts(mut b.w)
     for item in b.w.items {
         if item.description == "Send now or queue while running" { assert item.label == "F5 / Alt-J" }
         if item.description == "Find in this conversation" { assert item.label == "Alt-W" }
-        if item.description == "Stop work or review" { assert item.label == "Ctrl-C" }
+        assert item.description != "Stop work or review"
         assert item.label != "F3" && item.label != "Enter / Tab"
     }
     dismiss(mut b.w)

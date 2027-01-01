@@ -124,7 +124,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
             assert json.loads(answer.splitlines()[1]) == [
                 dict(question="Which format?", answer="JSON", questionItemId='["request_user_input_async","ask-one",0]')
             ]
-            # Ctrl-C only clears the draft once the turn has ended.
+            # Start a new turn for the plan after the answer finishes.
             t.see("↵ Send", absent="↵ Send now")
             t.send("\x03/plan Choose the pets\r")
             t.see("Which pets should we include?", timeout=10)

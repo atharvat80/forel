@@ -276,6 +276,11 @@ test "any other key closes the list and corrects the word by hand" {
     suggest(mut e.w,0)
     e.tap('c',terminal.MOD_CTRL)
     assert !e.w.spell.open && e.w.prompt.text() == "a chek b"
+    e.w.a.busy = true
+    e.w.a.turn_id = "u"
+    suggest(mut e.w,0)
+    e.tap('c',terminal.MOD_CTRL)
+    assert !e.w.spell.open && e.w.prompt.text() == "a chek b" && !e.w.a.stopping
     suggest(mut e.w,0)
     e.tap('p',terminal.MOD_CTRL)
     assert !e.w.spell.open && e.w.menu == COMMANDS_MENU

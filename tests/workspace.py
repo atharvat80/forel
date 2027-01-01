@@ -750,7 +750,7 @@ def force_stop(binary, env):
         t.see("Still reviewing")
         t.send("preserve draft")
         t.see("preserve draft")
-        t.send("\x03")
+        t.send(ESC)
         t.see("Stopping")
         t.see("Force stop", timeout=7)
         t.send("\x03")

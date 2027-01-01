@@ -131,9 +131,14 @@ def exercise(binary):
             t.see("NORMAL")
             assert not calls("turn/interrupt")
             t.send("\x03")
+            t.see("Ctrl-Z Restore", absent="draft")
+            assert not calls("turn/interrupt")
+            t.send("\x1a")
+            t.see("draft")
+            t.send("\x1b")
             t.see("Interrupted.")
             assert len(calls("turn/interrupt")) == 1
-            # A second Ctrl-C right after an interrupt leaves the draft alone.
+            # Ctrl-C right after an interrupt leaves the draft alone.
             t.send("\x03")
             t.idle()
             assert "draft" in t.screen()

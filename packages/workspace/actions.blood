@@ -50,7 +50,7 @@ priv fn shortcuts(mut w: Workspace) {
     let rows = [key_row_for(w,["composer.toggle_shortcuts"],"?","These shortcuts, from an empty composer"),key_row_for(w,["editor.move_up","composer.history_search_previous"],"↑ / Ctrl-R","Earlier messages"),"Esc Esc|Edit an earlier message",
         key_row_for(w,["global.find_transcript"],"F3","Find in this conversation"),key_row_for(w,["chat.toggle_voice"],"F8","Start or stop a voice conversation"),key_row_for(w,["chat.toggle_voice_mute"],"F9","Mute or unmute. Hold it to talk"),
         "!|Run a shell command outside the sandbox",key_row_for(w,["chat.decrease_reasoning_effort","chat.increase_reasoning_effort"],"Alt-, / Alt-.","Lower or raise reasoning"),key_hint(w,"Cmd-P / Ctrl-P|Commands","Ctrl-P|Commands"),key_hint(w,"Cmd-, / /settings|Settings","/settings|Settings"),"Shift-Tab|Code or Plan for the next message",
-        key_row_for(w,["global.toggle_side_conversation"],"Ctrl-/","Switch main and side chat"),"Ctrl-T|Cycle activity","${if stop_key(w) == "Ctrl-C" { "" } else { "${stop_key(w)} / " }}Ctrl-C|Stop work or review",
+        key_row_for(w,["global.toggle_side_conversation"],"Ctrl-/","Switch main and side chat"),"Ctrl-T|Cycle activity",key_row_for(w,["chat.interrupt_turn"],"Esc","Stop work or review"),
         "e / a / v|Edit, implement or browse plans",key_hint(w,"Cmd-S / Ctrl-S|Save locally","Ctrl-S|Save locally"),key_hint(w,"Cmd-P / Ctrl-P|Preview in plan editor","Ctrl-P in editor|Preview draft"),
         "Alt-↑ / Alt-↓|Move plan line",key_row_for(w,["composer.undo","composer.redo"],undo[0],if changed(w,"composer.undo") || changed(w,"composer.redo") { "Undo or redo" } else { undo[1] }),
         "c / f|Comment on a line or view all comments","Ctrl-Enter|Send this page’s comments, also Ctrl-X c","y|Copy document selection","[ / ]   n / p|Jump file or hunk",
@@ -59,7 +59,7 @@ priv fn shortcuts(mut w: Workspace) {
         "m, then r in approval|Show or hide the raw request",
         "Ctrl-B in question|Previous answer","Ctrl-F after turn|Start a follow-up with the answer",
         "Ctrl-O|Follow latest reply",key_row_for(w,["editor.insert_newline"],"Shift-Enter","New line"),key_hint(w,"Cmd-G / Ctrl-G|Spelling and grammar","Ctrl-G|Spelling and grammar"),
-        "Ctrl-R in a list|Refresh","Ctrl-C|Interrupt or clear","Ctrl-Q|Quit",
+        "Ctrl-R in a list|Refresh","Ctrl-C|Clear draft or stop work if empty","Ctrl-Q|Quit",
         "Drag / Shift-arrows|Select text","Double / triple click|Select word or line",
         "Cmd-A / C / X / V|Select all, copy, cut or paste","Esc|Clear selection or go back"]
     let pairs: Vec<str> = []

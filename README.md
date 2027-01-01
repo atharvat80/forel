@@ -65,7 +65,8 @@ The replay uses the same renderer, input handling and editor as live mode. Click
 | `@`, `$` | Mention a file or plugin, or attach a skill or app. |
 | `Ctrl-X b`, `Ctrl-X i` | Go to Sessions or the Inspector. |
 | `Ctrl-X p`, `Ctrl-X d` | Open the latest plan or diff. |
-| `Esc` or `Ctrl-C` | Interrupt a turn. |
+| `Esc` | Interrupt a turn and keep the draft. |
+| `Ctrl-C` | Clear the focused draft, even while Codex works. With an empty composer, interrupt the turn. |
 | `?` in an empty composer | List every shortcut. |
 | `Ctrl-Q` | Quit. |
 

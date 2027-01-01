@@ -28,8 +28,9 @@ priv fn stop_text(w: Workspace,width: u64) -> str {
     if w.a.stopping { return "Stopping" }
     if width < 44 { return "Stop" }
     let inserting = w.prefs.on(.Vim) && !w.vim_normal
-    if inserting || w.pane_focus || w.a.focus != .Chat || w.select.selection || w.prompt.marked() || w.inline_menu != .None || !w.a.requests.is_empty() { "Ctrl-C Stop" }
-    else { "${stop_key(w)} Stop" }
+    let fallback = inserting || w.pane_focus || w.a.focus != .Chat || w.select.selection || w.prompt.marked() || w.inline_menu != .None || !w.a.requests.is_empty()
+    let key = if fallback { "Ctrl-C" } else { stop_key(w) }
+    if key == "Ctrl-C" && clear_while_running(w) { "Stop" } else { "$key Stop" }
 }
 
 priv fn spinner(w: Workspace) -> str {

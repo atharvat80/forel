@@ -316,7 +316,7 @@ priv fn key_row_for(w: Workspace,ids: Vec<str>,usual: str,does: str) -> str {
 priv fn send_sign(w: Workspace) -> str { if plain_enter(w) { "↵" } else { key_sign(w,"composer.submit") } }
 priv fn with_key(key: str,text: str) -> str { if key.is_empty() { text.clone() } else { "$key $text" } }
 priv fn undo_key(w: Workspace) -> str { if changed(w,"composer.undo") { key_for(w,"composer.undo") } else { key_hint(w,"Cmd-Z","Ctrl-Z") } }
-// What stops Codex from anywhere. Ctrl-C always does.
+// Ctrl-C can still stop work from an empty composer if the binding is off.
 priv fn stop_key(w: Workspace) -> str { let key = key_for(w,"chat.interrupt_turn"); if key.is_empty() { "Ctrl-C" } else { key } }
 priv fn newline_tip(w: Workspace) -> str {
     let key = key_sign(w,"editor.insert_newline")

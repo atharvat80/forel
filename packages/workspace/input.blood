@@ -677,11 +677,16 @@ priv fn stop_turn(mut w: Workspace) {
     w.a.prefix = false
     stop(mut w)
 }
-// Ctrl-Q quits and Ctrl-C stops Codex, whatever else is open.
+// A focused draft gets Ctrl-C before the running turn. Requests and a
+// pending stop keep their own Ctrl-C action.
+priv fn clear_while_running(w: Workspace) -> bool {
+    w.a.busy && !w.a.stopping && w.a.requests.is_empty() && !w.passive && !w.team.open && composing(w) && !draft_free(w)
+}
 priv fn quit_key(mut w: Workspace,k: tui.KeyEvent) -> bool {
     if (k.mods & terminal.MOD_CTRL) == 0 || k.code != 'q' && k.code != 'c' { return false }
     if k.kind != terminal.KEY_PRESS { return true }
     if k.code == 'q' { ask_quit(mut w); return true }
+    if clear_while_running(w) { set_aside(mut w); return true }
     if w.a.busy || session.recapping(w.a) { stop_turn(mut w); return true }
     settling(w)
 }
@@ -769,8 +774,7 @@ priv fn note_key(mut w: Workspace,k: tui.KeyEvent) {
 }
 // With nothing to stop, Ctrl-C leaves one thing at a time.
 priv fn leave_key(mut w: Workspace,leaving: bool) {
-    if w.a.busy { only_stop(mut w) }
-    else if w.a.focus == .Editing { cancel_edit(mut w) }
+    if w.a.focus == .Editing { cancel_edit(mut w) }
     else if w.a.focus != .Chat && w.doc_select.selected { w.doc_select.selected = false }
     else if w.a.focus != .Chat { close_doc(mut w) }
     else if !draft_free(w) { set_aside(mut w) }

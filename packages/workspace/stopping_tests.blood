@@ -1,9 +1,38 @@
 namespace desk
 
+test "Ctrl-C clears a focused draft before interrupting a running turn" {
+    for text in ["half a thought",""] {
+        let b = bench()
+        b.write(text)
+        b.w.a.attachments.push(shot("a"))
+        b.tap('c',CTRL)
+        assert holds(b,"",[]) && b.w.a.busy && !b.w.a.stopping && b.w.a.outbox.is_empty()
+        assert has(b.draw(),"Ctrl-Z Restore")
+        key(mut b.w,tui.KeyEvent { code:'c',mods:CTRL,kind:terminal.KEY_REPEAT })
+        assert !b.w.a.stopping && b.w.a.outbox.is_empty()
+        b.tap('z',CTRL)
+        assert holds(b,text,["a"])
+        b.tap('c',CTRL)
+        b.tap('c',CTRL)
+        assert b.w.a.stopping && b.w.a.outbox.len() == 1 && b.w.a.outbox[0].contains("turn/interrupt")
+    }
+}
+
+test "Ctrl-C stops from a pane without clearing the background draft" {
+    let b = bench(160,40)
+    b.w.prefs.set(.Panes,"Both")
+    b.write("keep this")
+    b.tap('x',CTRL)
+    b.tap('b')
+    assert b.w.pane_focus && has(b.draw(),"Ctrl-C Stop")
+    b.tap('c',CTRL)
+    assert b.w.a.stopping && b.w.prompt.text() == "keep this"
+}
+
 test "for two seconds after an interrupt Ctrl-C keeps the draft, whatever stopped the turn" {
     for way in ["Ctrl-C","Esc","mouse","command","remapped","decline"] {
         let b = bench()
-        if way == "command" { b.write("/interrupt") } else { b.write("half a thought") }
+        if way == "command" { b.write("/interrupt") } else if way != "Ctrl-C" { b.write("half a thought") }
         b.wait(3000)
         match way {
             "Ctrl-C" => b.tap('c',CTRL)
@@ -24,7 +53,7 @@ test "for two seconds after an interrupt Ctrl-C keeps the draft, whatever stoppe
         assert b.w.a.stopping || way == "decline"
         // Codex is done before the second press of a double Ctrl-C.
         session.finish_turn(mut b.w.a)
-        if way == "command" { b.write("half a thought",0) }
+        if way == "command" || way == "Ctrl-C" { b.write("half a thought",0) }
         b.wait(300)
         b.tap('c',CTRL)
         assert b.w.prompt.text() == "half a thought" && !b.w.a.quit
