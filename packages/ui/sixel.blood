@@ -1,0 +1,179 @@
+namespace paint
+
+// Colors are counted with five bits a channel. That many at most.
+priv const BINS: u64 = 32_768
+priv const COLORS: u64 = 256
+
+// Some of the colors of a picture, as a range of the sorted list.
+@derive(Copy)
+priv struct Shade { from: u64 = 0, to: u64 = 0, count: u64 = 0, channel: u64 = 0, span: u64 = 0 }
+priv struct Counts { n: Vec<u64>, r: Vec<u64>, g: Vec<u64>, b: Vec<u64> }
+
+priv fn bin(r: u64,g: u64,b: u64) -> u64 { (r >> 3) << 10 | (g >> 3) << 5 | b >> 3 }
+priv fn part(bin: u64,channel: u64) -> u64 { (bin >> (10-5*channel)) & 31 }
+priv fn count(pixels: [u8]) -> Counts {
+    let c = Counts { n:Vec.filled(BINS,0u64),r:Vec.filled(BINS,0u64),g:Vec.filled(BINS,0u64),b:Vec.filled(BINS,0u64) }
+    let i = 0u64
+    while i+4 <= pixels.len() {
+        let (r,g,b) = (pixels[i].to_u64(),pixels[i+1].to_u64(),pixels[i+2].to_u64())
+        let at = bin(r,g,b)
+        c.n[at] += 1
+        c.r[at] += r
+        c.g[at] += g
+        c.b[at] += b
+        i += 4
+    }
+    c
+}
+// How far apart the colors of a range are, and in which channel most.
+priv fn shade(bins: Vec<u64>,c: Counts,from: u64,to: u64) -> Shade {
+    let out = Shade { from,to }
+    for i in from..to { out.count += c.n[bins[i]] }
+    for channel in 0..3u64 {
+        let low = 31u64
+        let high = 0u64
+        for i in from..to {
+            let v = part(bins[i],channel)
+            low = min(low,v)
+            high = max(high,v)
+        }
+        if high > low && high-low > out.span { out.span = high-low; out.channel = channel }
+    }
+    out
+}
+// Sorts a range by one channel. There are 32 values, so counting is enough.
+priv fn order(mut bins: Vec<u64>,s: Shade) {
+    let sorted: Vec<u64> = Vec.with_capacity(s.to-s.from)
+    for v in 0..32u64 { for i in s.from..s.to { if part(bins[i],s.channel) == v { sorted.push(bins[i]) } } }
+    for i in 0..sorted.len() { bins[s.from+i] = sorted[i] }
+}
+// The colors to draw with, as 0xRRGGBB. Every one is an average of colors that
+// are there, so a picture of few colors keeps them.
+priv fn colors_of(c: Counts) -> Vec<u32> {
+    let bins: Vec<u64> = []
+    for i in 0..BINS { if c.n[i] > 0 { bins.push(i) } }
+    if bins.is_empty() { return [] }
+    let shades: Vec<Shade> = [shade(bins,c,0,bins.len())]
+    while shades.len() < COLORS {
+        // The one with the most to gain: many pixels that differ much.
+        let best = shades.len()
+        for i in 0..shades.len() {
+            if shades[i].span == 0 { continue }
+            if best == shades.len() || shades[i].count*shades[i].span > shades[best].count*shades[best].span { best = i }
+        }
+        if best == shades.len() { break }
+        let s = shades[best]
+        order(mut bins,s)
+        // Half of the pixels on each side, and at least one color.
+        let cut = s.from
+        let seen = 0u64
+        while cut < s.to-1 && (cut == s.from || seen*2 < s.count) { seen += c.n[bins[cut]]; cut += 1 }
+        shades[best] = shade(bins,c,s.from,cut)
+        shades.push(shade(bins,c,cut,s.to))
+    }
+    let out: Vec<u32> = []
+    for s in shades {
+        let (r,g,b) = (0u64,0u64,0u64)
+        for i in s.from..s.to { r += c.r[bins[i]]; g += c.g[bins[i]]; b += c.b[bins[i]] }
+        out.push(((r/s.count) << 16 | (g/s.count) << 8 | b/s.count).to_u32())
+    }
+    out
+}
+priv fn apart(a: i64,b: i64) -> i64 { (a-b)*(a-b) }
+priv fn nearest(colors: Vec<u32>,r: i64,g: i64,b: i64) -> u64 {
+    let best = 0u64
+    let least = std.i64.MAX
+    for i in 0..colors.len() {
+        let c = colors[i].to_i64()
+        let far = 2*apart(c >> 16,r)+4*apart((c >> 8) & 255,g)+apart(c & 255,b)
+        if far < least { least = far; best = i }
+    }
+    best
+}
+priv fn held_in(v: i64) -> i64 { if v < 0 { 0 } else if v > 255 { 255 } else { v } }
+
+// One color for each pixel. What a color misses goes to the pixels after it
+// (Floyd and Steinberg), so a gradient does not show bands.
+priv fn dither(pixels: [u8],w: u64,h: u64,colors: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w*h)
+    let known: Vec<u64> = Vec.filled(BINS,COLORS)
+    // Three channels, with a pixel to spare at each end.
+    let now: Vec<i64> = Vec.filled(3*(w+2),0i64)
+    let next: Vec<i64> = Vec.filled(3*(w+2),0i64)
+    for y in 0..h {
+        for x in 0..w {
+            let want: [i64;3] = [0;3]
+            for k in 0..3u64 { want[k] = held_in(pixels[4*(y*w+x)+k].to_i64()+now[3*(x+1)+k]/16) }
+            let at = bin(want[0].to_u64(),want[1].to_u64(),want[2].to_u64())
+            if known[at] == COLORS { known[at] = nearest(colors,want[0],want[1],want[2]) }
+            let c = colors[known[at]].to_i64()
+            out.push(known[at].to_u8())
+            for k in 0..3u64 {
+                let miss = want[k]-((c >> (16-8*k).to_i64()) & 255)
+                // Small misses are rounding. Left alone, flat areas stay flat.
+                if miss > -5 && miss < 5 { continue }
+                now[3*(x+2)+k] += 7*miss
+                next[3*x+k] += 3*miss
+                next[3*(x+1)+k] += 5*miss
+                next[3*(x+2)+k] += miss
+            }
+        }
+        std.mem.swap(mut now,mut next)
+        for i in 0..next.len() { next[i] = 0 }
+    }
+    out
+}
+priv fn run_of(mut out: std.bytes.Bytes,n: u64,bits: u8) {
+    if n > 3 { out.push_str("!"); out.push_u64(n); out.push_byte(63+bits) }
+    else { for _ in 0..n { out.push_byte(63+bits) } }
+}
+
+// A picture for terminals with Sixel graphics, from opaque RGBA pixels. Empty
+// when there are not as many as its size says.
+pub fn sixel(pixels: [u8],w: u64,h: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if w == 0 || h == 0 || pixels.len() != 4*w*h { return out }
+    let colors = colors_of(count(pixels))
+    let dots = dither(pixels,w,h,colors)
+    // Pixels that are not set stay as they are, which matters below the last row.
+    out.push_str("\u{1b}P0;1;0q\"1;1;$w;$h")
+    for i in 0..colors.len() {
+        let c = colors[i].to_u64()
+        let (r,g,b) = ((c >> 16)*100+127,((c >> 8) & 255)*100+127,(c & 255)*100+127)
+        out.push_str("#$i;2;${r/255};${g/255};${b/255}")
+    }
+    // Six rows at a time, once for each color that is in them.
+    let bits: Vec<u8> = Vec.filled(colors.len()*w,0u8)
+    let y = 0u64
+    while y < h {
+        let used: Vec<bool> = Vec.filled(colors.len(),false)
+        for k in 0..min(6,h-y) {
+            for x in 0..w {
+                let c = dots[(y+k)*w+x].to_u64()
+                used[c] = true
+                bits[c*w+x] = bits[c*w+x] | (1u8 << k.to_u8())
+            }
+        }
+        let first = true
+        for c in 0..colors.len() {
+            if !used[c] { continue }
+            if !first { out.push_str("$$") }
+            first = false
+            out.push_str("#$c")
+            let from = 0u64
+            while from < w {
+                let v = bits[c*w+from]
+                let to = from+1
+                while to < w && bits[c*w+to] == v { to += 1 }
+                // Nothing follows, so nothing has to be skipped.
+                if v != 0 || to < w { run_of(mut out,to-from,v) }
+                from = to
+            }
+            for x in 0..w { bits[c*w+x] = 0 }
+        }
+        y += 6
+        if y < h { out.push_str("-") }
+    }
+    out.push_str("\u{1b}\\")
+    out
+}

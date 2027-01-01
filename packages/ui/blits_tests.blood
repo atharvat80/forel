@@ -1,0 +1,103 @@
+namespace paint
+
+priv fn canvas(method: Method = .ITerm2) -> Gallery {
+    let g = Gallery { method }
+    for id in [7u32,8,0x800001] { g.add(Picture { id,w:80,h:64,png:"AAAA" }) }
+    g
+}
+priv fn page(cols: u64 = 10,rows: u64 = 4) -> Scene {
+    let s = Scene { cols:40,rows:12 }
+    s.fill(0,0,40,12,.Base)
+    for line in 0..rows { s.tile(4,2+line,Tile { id:7,line,cols,rows },.Base) }
+    s
+}
+
+test "a picture in view is painted once, as one rectangle" {
+    let s = page()
+    let ground = s.theme.rgb(.Base)
+    assert blits(canvas(),s) == [Blit { id:7,cols:10,rows:4,w:10,h:4,x:4,y:2,ground }]
+    assert blits(canvas(.Sixel),s).len() == 1
+    for method in [Method.Kitty,.Blocks] { assert blits(canvas(method),s).is_empty() }
+}
+
+test "only what shows of a picture is painted" {
+    // Scrolled half out of view at the top, and cut off on the left.
+    let s = Scene { cols:40,rows:12 }
+    for line in 2..4 { s.tile(0,line-2,Tile { id:7,line,cols:10,rows:4,from:3 },.Base) }
+    let all = blits(canvas(),s)
+    assert all.len() == 1 && all[0].line == 2 && all[0].h == 2 && all[0].from == 3 && all[0].w == 7 && all[0].x == 0
+    // A dialog over its middle leaves a row above it and one on each side.
+    let under = page()
+    under.fill(7,3,4,2,.Panel)
+    let parts = blits(canvas(),under)
+    let cells = 0u64
+    for b in parts {
+        cells += b.w*b.h
+        assert b.x-4 == b.from && b.y-2 == b.line
+        for x in b.x..b.x+b.w { for y in b.y..b.y+b.h { assert !(x >= 7 && x < 11 && y >= 3 && y < 5) } }
+    }
+    assert cells == 40-8
+    // Text covers as many cells as it has, and a tint none.
+    let over = page()
+    over.put(4,2,10,"abc",.Text)
+    over.wash(0,0,40,12,.Plan,0,100)
+    cells = 0
+    for b in blits(canvas(),over) { cells += b.w*b.h }
+    assert cells == 37
+    under.fill(0,0,40,12,.Panel)
+    assert blits(canvas(),under).is_empty()
+}
+
+test "the last row of the window is left to colored cells" {
+    let s = Scene { cols:40,rows:5 }
+    s.tile(0,0,Tile { id:0x800001,line:0,cols:4,rows:1 },.Base)
+    for line in 0..4 { s.tile(4,1+line,Tile { id:7,line,cols:10,rows:4 },.Base) }
+    let all = blits(canvas(),s)
+    assert all.len() == 2 && all[0].id == 0x800001 && all[1].id == 7 && all[1].h == 3
+}
+
+test "pictures side by side stay apart, and what moved keeps its pixels" {
+    let s = Scene { cols:40,rows:12 }
+    for line in 0..3 { for (id,x) in [(7u32,0u64),(8,10)] { s.tile(x,4+line,Tile { id,line,cols:10,rows:3 },.Base) } }
+    let all = blits(canvas(),s)
+    assert all.len() == 2 && all[0].h == 3 && all[1].h == 3
+    let moved = all[0].clone()
+    moved.y = 1
+    assert moved != all[0] && moved.same_pixels(all[0]) && !all[0].same_pixels(all[1])
+}
+
+priv fn envelope(body: str) -> str { "\u{1b}Ptmux;\u{1b}\u{1b}_G$body\u{1b}\u{1b}\\\u{1b}\\" }
+test "tmux passes each command on in an envelope, and each pane has its own IDs" {
+    let g = canvas(.Kitty)
+    g.mux = .Tmux
+    g.space = 4
+    let id = 4*16_777_216+7u64
+    let out = upload(mut g,page())
+    let all = "${envelope("a=t,f=100,i=$id,q=2,m=0;AAAA")}${envelope("a=p,U=1,i=$id,p=1,c=10,r=4,q=2")}"
+    assert (out.to_str_range(0,out.len()) ?? "") == all
+    // Sent again after it may have been lost, and still taken away once.
+    g.resend()
+    out = upload(mut g,page())
+    assert (out.to_str_range(0,out.len()) ?? "") == all
+    g.resend()
+    let end = g.farewell()
+    assert (end.to_str_range(0,end.len()) ?? "") == envelope("a=d,d=I,i=$id,q=2") && g.farewell().len() == 0
+    let painted = canvas()
+    assert painted.farewell().len() == 0
+}
+
+test "what the terminal keeps goes when pictures are drawn in another way" {
+    for mux in [terminal.Mux.None,.Tmux] {
+        let g = canvas(.Kitty)
+        g.mux = mux
+        let _ = upload(mut g,page())
+        // A picture that was dropped after it may have been lost.
+        g.resend()
+        if mux == .None { let _ = upload(mut g,page()) }
+        g.retire()
+        g.method = .Blocks
+        let out = upload(mut g,page())
+        let text = out.to_str_range(0,out.len()) ?? ""
+        assert text.contains("a=d,d=I,i=7,q=2") && text.split("a=d").len() == 2 && upload(mut g,page()).len() == 0
+    }
+}

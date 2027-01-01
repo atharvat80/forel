@@ -10,22 +10,27 @@ priv const LARGEST_BIG: u64 = 8_000_000
 priv const DRAWING: str = "chart\n"
 
 priv fn diagram_worker(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
-    if args.len() != 5 { return 2 }
+    if args.len() != 5 && !(args.len() == 6 && args[5] == "preview") { return 2 }
     let w = std.num.parse_u64(args[1]) ?? 0
     let h = std.num.parse_u64(args[2]) ?? 0
     let colors = diagrams.palette(args[3]) ?? { return 2 }
     if w == 0 || h == 0 || w > LONGEST_BIG || h > LONGEST_BIG { return 2 }
     let raw = std.sys.Stdio.read_all_bytes(diagrams.MAX_SOURCE+1) ?? { return 1 }
     let source = std.bytes.to_str(raw.view_of()) ?? { return 1 }
-    std.os.print(std.json.encode(drawn_diagram(source,colors,w,h,args[4]))) ?? { return 1 }
+    std.os.print(std.json.encode(drawn_diagram(source,colors,w,h,args[4],args.len() == 6))) ?? { return 1 }
     0
 }
-priv fn drawn_diagram(source: str,colors: diagrams.Palette,w: u64,h: u64,folder: str) -> Decoded needs { std.sys.Fs, std.sys.Process } {
+priv fn drawn_diagram(source: str,colors: diagrams.Palette,w: u64,h: u64,folder: str,preview: bool) -> Decoded needs { std.sys.Fs, std.sys.Process } {
     let svg = diagrams.svg(source,colors,w,h)
     if svg.is_empty() { return Decoded { issue:NO_DRAWING } }
     let png = platform.draw_svg(svg,folder)
     let head = image.probe(png.view_of(),image.Caps.default()) ?? { return Decoded { issue:NO_DRAWING } }
-    Decoded { w:head.w.to_u64(),h:head.h.to_u64(),png:std.enc.base64_str(png.view_of(),.Standard) }
+    let result = Decoded { w:head.w.to_u64(),h:head.h.to_u64(),png:std.enc.base64_str(png.view_of(),.Standard) }
+    if preview {
+        let full = image.decode(png.view_of(),image.Caps.default()) ?? { return result }
+        let _ = add_preview(mut result,full)
+    }
+    result
 }
 
 // Pixels for the picture in the text: as large as it can show there.
@@ -80,7 +85,10 @@ priv fn load_art(mut a: Album,mut painter: Job,mut art: transcript.Art,source: s
     let input = std.bytes.Bytes.new()
     input.push_str(source)
     if held(a).0+LARGEST > a.room { a.tidy = true }
-    start_worker(mut a,mut painter,["--diagram-worker","${size.0}","${size.1}",colors.word(),a.folder.clone()],.Some(move input),now)
+    let args: Vec<str> = ["--diagram-worker","${size.0}","${size.1}",colors.word(),a.folder.clone()]
+    // Colored cells stand in while a painted picture moves.
+    if a.gallery.paints() { args.push("preview") }
+    start_worker(mut a,mut painter,args,.Some(move input),now)
     false
 }
 
@@ -88,7 +96,7 @@ priv fn load_art(mut a: Album,mut painter: Job,mut art: transcript.Art,source: s
 // anything changed, the second when its rows must reflow.
 priv fn load_diagrams(mut a: Album,mut painter: Job,mut book: transcript.Diagrams,shown: bool,theme: paint.Theme,now: u64) -> (bool,bool)
     needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
-    let drawn = shown && a.gallery.pixels && a.draws()
+    let drawn = shown && a.gallery.sharp() && a.draws()
     let reflow = book.drawn != drawn
     book.drawn = drawn
     if !drawn { return (reflow,reflow) }

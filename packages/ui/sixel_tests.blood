@@ -1,0 +1,80 @@
+namespace paint
+
+// Reads a Sixel picture back, as 0xRRGGBB, with a mark where nothing is set.
+priv const UNSET: u32 = 0xffffffff
+priv fn sixel_number(s: [u8],mut at: u64) -> u64 {
+    let n = 0u64
+    while at < s.len() && s[at] >= 48 && s[at] <= 57 { n = 10*n+(s[at]-48).to_u64(); at += 1 }
+    n
+}
+priv fn read_sixel(s: [u8],w: u64,h: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(w*(h+6),UNSET)
+    let colors: Vec<u32> = Vec.filled(256,0u32)
+    let at = std.bytes.find_byte(s,0,s.len(),35)
+    let (x,y,c) = (0u64,0u64,0u64)
+    while at < s.len() && s[at] != 27 {
+        let b = s[at]
+        at += 1
+        if b == 35 {
+            c = sixel_number(s,mut at)
+            if s[at] == 59 {
+                let v: [u64;4] = [0;4]
+                for i in 0..4u64 { at += 1; v[i] = sixel_number(s,mut at) }
+                colors[c] = (v[1]*255/100 << 16 | v[2]*255/100 << 8 | v[3]*255/100).to_u32()
+            }
+        }
+        else if b == 36 { x = 0 }
+        else if b == 45 { x = 0; y += 6 }
+        else {
+            let n = 1u64
+            if b == 33 { n = sixel_number(s,mut at); b = s[at]; at += 1 }
+            for _ in 0..n {
+                for k in 0..6u64 { if (b-63) >> k.to_u8() & 1 == 1 { assert out[(y+k)*w+x] == UNSET; out[(y+k)*w+x] = colors[c] } }
+                x += 1
+            }
+        }
+    }
+    out
+}
+priv fn off(a: u32,b: u32) -> u64 {
+    let most = 0u64
+    for shift in [0u32,8,16] {
+        let p = ((a >> shift) & 255).to_u64()
+        let q = ((b >> shift) & 255).to_u64()
+        most = max(most,if p > q { p-q } else { q-p })
+    }
+    most
+}
+
+test "a picture of few colors comes back from Sixel as it was" {
+    for (w,h) in [(1u64,1u64),(7,6),(20,13),(33,40)] {
+        let inks = [0x1e1e2eu32,0xffffff,0xd02040,0x2080e0]
+        let pixels: Vec<u8> = []
+        for i in 0..w*h { let c = inks[(i*7/5)%4]; pixels.push((c >> 16).to_u8()); pixels.push((c >> 8).to_u8()); pixels.push(c.to_u8()); pixels.push(255) }
+        let text = sixel(pixels.view_of(),w,h)
+        let back = read_sixel(text.view_of(),w,h)
+        for i in 0..w*h { assert off(back[i],inks[(i*7/5)%4]) <= 3 }
+        // Not a pixel below the last row, where text may be.
+        for i in w*h..back.len() { assert back[i] == UNSET }
+        let s = text.to_str_range(0,text.len()) ?? ""
+        assert s.starts_with("\u{1b}P0;1;0q\"1;1;$w;$h#0;2;") && s.ends_with("\u{1b}\\")
+    }
+}
+
+test "Sixel keeps a gradient close with the colors it has" {
+    let pixels: Vec<u8> = []
+    for y in 0..96u64 { for x in 0..128u64 { pixels.push((2*x).to_u8()); pixels.push((2*y).to_u8()); pixels.push((x+y).to_u8()); pixels.push(255) } }
+    let text = sixel(pixels.view_of(),128,96)
+    let back = read_sixel(text.view_of(),128,96)
+    let sum = 0u64
+    for i in 0..128*96u64 {
+        let want = pixels[4*i].to_u32() << 16 | pixels[4*i+1].to_u32() << 8 | pixels[4*i+2].to_u32()
+        assert back[i] != UNSET
+        sum += off(back[i],want)
+    }
+    assert sum/(128*96) <= 12
+}
+
+test "Sixel refuses pixels that do not fill the picture" {
+    assert sixel([0u8,0,0,255],2,1).len() == 0 && sixel([],0,0).len() == 0
+}

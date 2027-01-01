@@ -14,8 +14,8 @@ priv fn snapshot_caps(profile: str) -> Option<terminal.Caps> {
 
 // A reply with a picture that has already been read.
 priv fn snapshot_pictures(mut w: desk.Workspace,caps: terminal.Caps) -> paint.Gallery {
-    let gallery = paint.Gallery { pixels:draws_pixels(caps) }
-    if !gallery.pixels { return gallery }
+    let gallery = paint.Gallery { method:draw_method(caps,Answers {},Tmux {},"Auto").0 }
+    if !gallery.sharp() { return gallery }
     w.a.entries.push(session.Entry { role:.Assistant,time:"14:35",text:"The trace shows the repeated event.\n\n![Trace](/work/relay/trace.png)" })
     w.a.version += 1
     w.diagrams.images.shown = true

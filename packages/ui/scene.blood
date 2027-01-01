@@ -324,10 +324,10 @@ pub fn draw(s: Scene, mut g: terminal.Grid,curl: bool = false,depth: std.sys.Col
     for r in s.runs {
         if r.wash { if !mono { wash_cells(mut g,r,s.theme) }; continue }
         if r.tile.id != 0 {
-            if gallery.pixels {
+            if gallery.keeps() {
                 // The cell's color names the picture.
-                place_cells(mut g,r,terminal.style_full(terminal.hex_color(r.tile.id),color(s.theme,r.bg),terminal.ATTR_NONE))
-            } else if !mono && gallery.find(r.tile.id) is .Some(i) { half_cells(mut g,r,gallery.pictures[i],s.theme.rgb(r.bg)) }
+                place_cells(mut g,r,terminal.style_full(terminal.hex_color(r.tile.id),color(s.theme,r.bg),terminal.ATTR_NONE),gallery.space)
+            } else if !mono && gallery.find(r.tile.id) is .Some(i) { half_cells(mut g,r,gallery.pictures[i],s.theme.rgb(r.bg),gallery.paints()) }
             continue
         }
         let style = terminal.style_full(foreground(r,s.theme,mono),color(s.theme, r.bg),attributes(r,curl,mono,s.theme.flat))

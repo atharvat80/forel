@@ -135,6 +135,8 @@ pub struct Workspace {
     // First row of a docked approval, or the height of the screen.
     dock_top: u64 = 0
     term: Term = Term {}
+    // How the terminal is sent pictures, or why it is not.
+    drawing: str = ""
     agent_target: str = ""
     team: Team = Team {}
     chat_height: u64 = 0

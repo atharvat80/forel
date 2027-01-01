@@ -61,6 +61,11 @@ priv fn request_bundled(mut a: Album,mut painter: Job,name: str,now: u64) needs 
     start_worker(mut a,mut painter,["--bundled-pet-worker",name.clone()],.None,now)
 }
 
+priv fn bundled_png(a: Album,name: str,at: u64) -> str {
+    for pet in a.bundled { if pet.name == name && at < pet.frames.len() { return pet.frames[at].clone() } }
+    ""
+}
+
 // Kitty stretches a placement to its cell rectangle. Pad the actual PNG so
 // the whole frame, including the movement space around it, scales uniformly.
 priv fn bundled_pixels(a: Album,name: str,at: u64,w: u64,h: u64) -> Vec<u8> {

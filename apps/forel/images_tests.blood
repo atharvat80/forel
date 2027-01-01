@@ -37,7 +37,7 @@ test "closing conversations gives their pictures back" {
     let sides = desk.Sides {}
     let own = show(mut a,mut w,"/tmp/own.png",SMALL)
     let _ = show(mut a,mut w,data(40),SMALL)
-    a.gallery.pixels = true
+    a.gallery.method = .Kitty
     for p in mut a.gallery.pictures { p.sent = true }
     let _ = reclaim(mut w,mut sides,mut a,false)
     let base = held(a)
@@ -193,7 +193,7 @@ test "a GIF past a limit comes back as its first frame with the reason" {
 
 test "the frames of a GIF follow it into the gallery and leave with it" {
     let a = Album {}
-    a.gallery.pixels = true
+    a.gallery.method = .Kitty
     let w = tab(1)
     let sides = desk.Sides {}
     let i = transcript.shot(mut w.diagrams.images,"/tmp/moving.gif","entry/1","") ?? 999
@@ -216,7 +216,7 @@ test "the frames of a GIF follow it into the gallery and leave with it" {
 
 test "a GIF that is too much for the terminal shows its first frame" {
     let a = Album {}
-    a.gallery.pixels = true
+    a.gallery.method = .Kitty
     // More frames than allowed, whatever the worker said.
     let long = arrive(mut a,"long",reel(CLIP_FRAMES+1))
     assert long.id != 0 && long.issue.is_empty() && long.note == TOO_LONG && a.gallery.clips.is_empty() && a.gallery.pictures.len() == 1
@@ -238,14 +238,14 @@ test "a GIF that is too much for the terminal shows its first frame" {
     assert flat.id != 0 && flat.note.is_empty() && blocks.gallery.clips.is_empty() && blocks.gallery.pictures.len() == 1
     // No room for the frames leaves room for the picture.
     let tight = Album { room:SMALL+10 }
-    tight.gallery.pixels = true
+    tight.gallery.method = .Kitty
     let kept = arrive(mut tight,"tight",reel(3))
     assert kept.id != 0 && kept.issue.is_empty() && kept.note == NO_CLIP_ROOM && held(tight) == (SMALL,0u64)
 }
 
 test "the loop wakes for a GIF only while it is in view, in front and allowed to move" {
     let a = Album {}
-    a.gallery.pixels = true
+    a.gallery.method = .Kitty
     let w = tab(1)
     w.focused = true
     let got = arrive(mut a,"gif",reel(3))
@@ -268,7 +268,7 @@ test "the loop wakes for a GIF only while it is in view, in front and allowed to
         for r in s.runs { assert r.tile.id == got.id }
     }
     s = gif_scene(got.id)
-    a.gallery.pixels = false
+    a.gallery.method = .Blocks
     play_clips(mut a,mut s,w,1070*ms)
     assert a.due == 0 && s.runs[0].tile.id == got.id
 }

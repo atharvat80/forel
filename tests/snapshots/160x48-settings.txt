@@ -25,10 +25,10 @@
                   │   Diff layout                                 Auto          client.ts keeps its API.                                     │
                   │   Long diff lines                             Wrap                                                                       │
                   │   Inline images                                 On                                                                       │
+                  │   Image method                                Auto                                                                       │
                   │                                                                                                                          │
                   │   Terminal pet                               Codex                                                                       │
                   │   Pet messages                                  On                                                                       │
-                  │                                                                                                                          │
                   │                                                                                                                          │
                   │                                                                                                                          │
                   │                                                                                                                          │

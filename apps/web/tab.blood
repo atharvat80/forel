@@ -328,7 +328,7 @@ pub fn forel_frame(handle: u64,now: u64,mut cells: [u32]) -> u64 {
         for side in mut t.sides.chats { fresh = draw_charts(mut side,mut t.drawn) || fresh }
         if !fresh { break }
     }
-    paint.draw(t.scene,mut t.grid,true,.Truecolor,paint.Gallery { pixels:true })
+    paint.draw(t.scene,mut t.grid,true,.Truecolor,paint.Gallery { method:.Kitty })
     let n = t.grid.cols*t.grid.rows
     if cells.len() < 4*n { return 0u64 }
     for y in 0..t.grid.rows {

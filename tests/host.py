@@ -29,6 +29,7 @@ class Terminal:
             command, stdin=self.slave, stdout=self.slave, stderr=self.slave, env=env, close_fds=True
         )
         self.pending = b""
+        self.saved = (0, 0)
 
     @staticmethod
     def stay_offline(env):
@@ -45,6 +46,8 @@ class Terminal:
 
     def resize(self, columns, rows):
         self.grid = [[" "] * columns for _ in range(rows)]
+        # Cells under a picture that was painted at the cursor, by what painted it.
+        self.painted = {}
         self.x = self.y = 0
         self.top, self.bottom = 0, rows
         self.last = " "
@@ -96,15 +99,42 @@ class Terminal:
             os.close(self.slave)
 
     # Only the VT operations emitted by Blood's retained-grid encoder.
-    escape = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]P_].*?(?:\x1b\\|\x07)|[=>78])", re.S)
+    # An envelope for tmux has every escape in it doubled.
+    escape = re.compile(
+        r"\x1b(?:Ptmux;(?:[^\x1b]|\x1b\x1b)*\x1b\\|\[[0-?]*[ -/]*[@-~]|[\]P_].*?(?:\x1b\\|\x07)|[=>78])", re.S
+    )
+    iterm = re.compile(r"\x1b\]1337;File=inline=1;size=\d+;width=(\d+);height=(\d+);")
+    sixel = re.compile(r'\x1bP0;1;0q"1;1;(\d+);(\d+)#')
 
     def put(self, c):
         if 0 <= self.y < len(self.grid) and 0 <= self.x < len(self.grid[0]):
             self.grid[self.y][self.x] = c
+            self.painted.pop((self.x, self.y), None)
         self.x += 2 if unicodedata.east_asian_width(c) in "WF" else 1
         self.last = c
 
+    def paint(self, seq):
+        """A picture takes the cells from the cursor on, until something else is written there."""
+        cells = self.iterm.match(seq)
+        pixels = self.sixel.match(seq)
+        if cells:
+            w, h = int(cells[1]), int(cells[2])
+        elif pixels:
+            w, h = (-(-int(n) // size) for n, size in zip(pixels.groups(), self.cell))
+        else:
+            return
+        assert self.x + w <= len(self.grid[0]) and self.y + h < len(self.grid), "the picture would scroll the screen"
+        for y in range(h):
+            for x in range(w):
+                self.painted[self.x + x, self.y + y] = seq
+
     def control(self, seq):
+        if seq == "\x1b7":
+            self.saved = (self.x, self.y)
+        elif seq == "\x1b8":
+            self.x, self.y = self.saved
+        elif seq[1] in "]P":
+            self.paint(seq)
         if not seq.startswith("\x1b[") or seq.startswith(("\x1b[?", "\x1b[>")):
             return
         args = seq[2:-1].split(";")
@@ -142,9 +172,11 @@ class Terminal:
             row = self.grid[self.y]
             for j in range(self.x, len(row) if op == "K" else min(len(row), self.x + n)):
                 row[j] = " "
+                self.painted.pop((j, self.y), None)
         elif op == "J" and vals[0] == 2:
             for row in self.grid:
                 row[:] = [" "] * len(row)
+            self.painted.clear()
 
     def drain(self, timeout=0.03):
         if not select.select([self.master], [], [], timeout)[0]:

@@ -78,7 +78,7 @@ test "another finder replaces the files that a conversation already had" {
 }
 
 test "every setting is saved under the name it always had" {
-    let names = "theme density effects tips colors status title activity timestamps diff diffLines images pet petMessages notify when progress test spell spelling grammar language wordUpdates keys vim paste speed mouse select deselect right finder close openFiles editor voice microphone speaker voiceStart recaps auto_recap names layout scope resumeFolder provider summary panes sessionsWidth inspectorWidth recent finishedAgents".split(" ")
+    let names = "theme density effects tips colors status title activity timestamps diff diffLines images imageMethod pet petMessages notify when progress test spell spelling grammar language wordUpdates keys vim paste speed mouse select deselect right finder close openFiles editor voice microphone speaker voiceStart recaps auto_recap names layout scope resumeFolder provider summary panes sessionsWidth inspectorWidth recent finishedAgents".split(" ")
     let rows = prefs.defaults().rows
     assert rows.len() == names.len()
     for i in 0..rows.len() {

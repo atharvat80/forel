@@ -9,6 +9,8 @@ priv linear struct Window {
     mouse: bool
     scene: paint.Scene = paint.Scene { cols: 0, rows: 0 }
     dirty: bool = true
+    // The window got the focus since the last frame.
+    came: bool = false
     next_tick: u64 = 0
     checked: Checked = Checked {}
     progress: Progress = Progress {}
@@ -73,6 +75,8 @@ priv fn prepare_frame(mut win: Window,mut w: desk.Workspace,mut sides: desk.Side
     if attend(mut w,mut sides,mut b,now) { win.dirty = true }
     refresh_words(w,mut b,now)
     show_progress(mut win.host,mut win.progress,w,win.rt.caps,now)
+    // The focus can leave and return between two frames.
+    if std.mem.replace(mut win.came,false) { b.album.seen.focused = false }
     if pictures(mut w,mut sides,mut b.album,mut b.painter,win.rt.caps,win.size,now) { win.dirty = true }
 }
 
@@ -92,17 +96,49 @@ priv fn draw_frame(mut win: Window,mut w: desk.Workspace,mut sides: desk.Sides,m
     play_clips(mut b.album,mut win.scene,w,now)
     let drawing = paint.upload(mut b.album.gallery,win.scene)
     if drawing.len() > 0 && !win.host.write(drawing.view_of()) { return .Failed }
-    paint.render(mut win.rt,win.scene,now,b.album.gallery)
-    if !win.rt.flush(mut win.host) { return .Failed }
+    if !draw_text(mut win,mut b.album,now) { return .Failed }
     load_pets(w,mut b.album,mut b.painter,now)
     win.dirty = false
     .Drawn
+}
+// The text, and the pictures that go over it where the terminal takes them so.
+// Both appear together, as one synchronized frame.
+priv fn draw_text(mut win: Window,mut a: Album,now: u64) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    // The library also decides to write every cell again, for example when the
+    // size changes or the program resumes.
+    let fresh = win.rt.enc.pal_dirty || win.rt.enc.depth_dirty || win.rt.enc.area > 0 || !win.rt.enc.has_frame ||
+        win.rt.grid.front_a.len() > 0 && win.rt.grid.front_a.get(0) == std.u64.MAX
+    let step = a.direct.step(a.gallery,paint.blits(a.gallery,win.scene),fresh,now)
+    if a.direct.hold != 0 { a.due = sooner(a.due,a.direct.hold) }
+    if step.erase { terminal.invalidate(mut win.rt.grid) }
+    let (sync,scroll) = (win.rt.enc.sync,win.rt.enc.hard_scroll)
+    // Rows that the terminal moves would take painted pictures along.
+    if a.gallery.paints() { win.rt.enc.hard_scroll = false }
+    if step.paint { win.rt.enc.sync = false }
+    paint.render(mut win.rt,win.scene,now,a.gallery)
+    win.rt.enc.sync = sync
+    win.rt.enc.hard_scroll = scroll
+    if !step.paint { return win.rt.flush(mut win.host) }
+    let drawing = a.direct.draw(a.gallery)
+    if sync && !win.host.write("\u{1b}[?2026h") { return false }
+    if !win.rt.flush(mut win.host) || !win.host.write(drawing.view_of()) { return false }
+    !sync || win.host.write("\u{1b}[?2026l")
 }
 priv fn window_title(w: desk.Workspace,caps: terminal.Caps) -> str {
     let mode = w.prefs.value(.Title)
     if mode == "Off" { return "" }
     let name = if mode == "Session" && !w.a.tag.is_empty() { w.a.tag.clone() } else { w.project.clone() }
     terminal.sanitize("${title_mark(w,caps)}Forel  $name")
+}
+
+priv fn hear_answers(mut win: Window,mut a: Album) {
+    for ev in win.events {
+        // A name that Blood does not know comes as an unknown event.
+        if !(ev is terminal.Event.DeviceAttrs) && !(ev is terminal.Event.TermVersion { .. }) && !(ev is terminal.Event.Unknown { .. }) { continue }
+        read_answers(win.rt.rx.view_of(),mut a.answers)
+        win.dirty = true
+        return
+    }
 }
 
 // Sleeps until input or `base`. False when the terminal is gone.

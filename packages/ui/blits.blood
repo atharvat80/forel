@@ -1,0 +1,69 @@
+namespace paint
+
+// A part of a picture to paint over cells, for terminals that take pictures at
+// the cursor and do not keep them. Writing to those cells again erases it.
+@derive(std.Eq)
+pub struct Blit {
+    id: u32 = 0
+    // The whole picture, in cells.
+    cols: u64 = 0, rows: u64 = 0
+    // The part of it that shows.
+    from: u64 = 0, line: u64 = 0, w: u64 = 0, h: u64 = 0
+    // Where that goes.
+    x: u64 = 0, y: u64 = 0
+    // What is behind it. These terminals do not blend with cells.
+    ground: u32 = 0
+}
+// The same pixels, wherever they are.
+pub fn Blit.same_pixels(a: Blit,b: Blit) -> bool {
+    a.id == b.id && a.cols == b.cols && a.rows == b.rows && a.from == b.from && a.line == b.line && a.w == b.w && a.h == b.h && a.ground == b.ground
+}
+
+// The cells of this row that something drawn later leaves in view.
+priv fn open_cells(s: Scene,at: u64) -> Vec<bool> {
+    let r = s.runs[at]
+    let open: Vec<bool> = Vec.filled(r.w,true)
+    for i in at+1..s.runs.len() {
+        let o = s.runs[i]
+        if o.wash || o.y > r.y || o.y+o.h <= r.y || o.x >= r.x+r.w || o.x+o.w <= r.x { continue }
+        let end = o.x+(if o.text.is_empty() { o.w } else { min(o.w,width(o.text)) })
+        for x in max(o.x,r.x)..max(max(o.x,r.x),min(end,r.x+r.w)) { open[x-r.x] = false }
+    }
+    open
+}
+
+// What to paint for a scene, as few rectangles as its covers allow. The last
+// row of the window is left to its colored cells, because painting there can
+// scroll it.
+pub fn blits(g: Gallery,s: Scene) -> Vec<Blit> {
+    let out: Vec<Blit> = []
+    if !g.paints() { return out }
+    let bottom = sub(s.rows+2*s.inset,1)
+    for i in 0..s.runs.len() {
+        let r = s.runs[i]
+        let t = r.tile
+        if t.id == 0 || r.y >= bottom { continue }
+        let at = g.find(t.id) ?? { continue }
+        if g.pictures[at].png.is_empty() { continue }
+        let open = open_cells(s,i)
+        let ground = s.theme.rgb(r.bg)
+        let x = 0u64
+        while x < open.len() {
+            if !open[x] { x += 1; continue }
+            let begin = x
+            while x < open.len() && open[x] { x += 1 }
+            let b = Blit { id:t.id,cols:t.cols,rows:t.rows,from:t.from+begin,line:t.line,w:x-begin,h:1,x:r.x+begin,y:r.y,ground }
+            if !extend(mut out,b) { out.push(move b) }
+        }
+    }
+    out
+}
+// Joins a row to the rectangle that ends right above it.
+priv fn extend(mut out: Vec<Blit>,b: Blit) -> bool {
+    for i in 0..out.len() {
+        let o = out[i]
+        if o.id == b.id && o.cols == b.cols && o.rows == b.rows && o.from == b.from && o.w == b.w && o.x == b.x && o.ground == b.ground &&
+            o.y+o.h == b.y && o.line+o.h == b.line { out[i].h += 1; return true }
+    }
+    false
+}

@@ -155,9 +155,9 @@ priv fn finish_pet(mut a: Album,raw: str) {
 // Shares what this terminal can draw, and loads custom sprites on demand.
 priv fn pets(mut w: desk.Workspace,mut a: Album,mut painter: Job,color: bool,now: u64) -> bool needs { std.sys.Process, std.os.Libc } {
     let drawn = color && !desk.plain(w)
-    if a.pets.color != drawn || a.pets.pixels != (drawn && a.gallery.pixels) {
+    if a.pets.color != drawn || a.pets.pixels != (drawn && a.gallery.sharp()) {
         a.pets.color = drawn
-        a.pets.pixels = drawn && a.gallery.pixels
+        a.pets.pixels = drawn && a.gallery.sharp()
         a.pets.serial += 1
     }
     load_pets(w,mut a,mut painter,now)
@@ -193,7 +193,9 @@ priv fn sprite_list(pet: desk.CustomPet) -> str {
 }
 
 // Draws built-in frames the scene uses. The pixels match their cells exactly,
-// so the terminal never scales them.
+// so the terminal never scales them. What is painted gets its size there, and
+// has no preview. So its cells stay the same while it moves, and the next
+// frame only goes over the last one.
 priv fn draw_pets(mut a: Album,s: paint.Scene) {
     let names = critters.names()
     for r in s.runs {
@@ -205,9 +207,16 @@ priv fn draw_pets(mut a: Album,s: paint.Scene) {
         let h = r.tile.rows*a.gallery.cell_h
         if w == 0 || h == 0 || w*h > 4_194_304 { continue }
         let known = a.gallery.find(r.tile.id)
-        if known is .Some(i) { if a.gallery.pictures[i].w == w && a.gallery.pictures[i].h == h { continue } }
         let next = paint.Picture { id:r.tile.id,w,h }
-        if a.gallery.pixels {
+        if a.gallery.paints() { next.w = FRAME_W; next.h = FRAME_H }
+        if known is .Some(i) {
+            let old = a.gallery.pictures[i]
+            if old.w == next.w && old.h == next.h && old.png.is_empty() != a.gallery.sharp() { continue }
+        }
+        if a.gallery.paints() {
+            next.png = bundled_png(a,name,n%128)
+            if next.png.is_empty() { continue }
+        } else if a.gallery.keeps() {
             let frame = image.Image { w:w.to_u32(),h:h.to_u32(),pixels:bundled_pixels(a,name,n%128,w,h) }
             let png = image.png_encode(frame) ?? { continue }
             next.png = std.enc.base64_str(png,.Standard)

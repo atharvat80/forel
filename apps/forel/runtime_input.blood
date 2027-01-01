@@ -134,6 +134,7 @@ priv fn take_events(mut win: Window,mut w: desk.Workspace,mut sides: desk.Sides,
         if desk.holds_enter(mut w,mut sides,events,next,win.host.now()) { win.held.push(events[next]); break }
         let ev = events[next]
         next += 1
+        if ev is terminal.Event.Focus { gained } { if gained { win.came = true } }
         if terminal_report(mut win,mut w,mut sides,ev) { continue }
         desk.dispatch(mut w,mut sides,win.scene,ev,win.rt.rx,win.host.now())
         // A cut or paste must finish before the next key in the same input batch.

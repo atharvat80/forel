@@ -20,7 +20,7 @@ priv fn key_of(w: desk.Workspace,size: (u64,u64)) -> str {
 test "a diagram takes its picture when it is ready and gives the old one back" {
     provide { std.sys.Host, std.os.Libc } {
         let a = Album { tool:.Some(true) }
-        a.gallery.pixels = true
+        a.gallery.method = .Kitty
         let painter = Job {}
         let w = chart_tab(1)
         let sides = desk.Sides {}
@@ -60,7 +60,7 @@ test "a diagram takes its picture when it is ready and gives the old one back" {
 test "a picture that arrives after its viewer closed does not stay" {
     provide { std.sys.Host, std.os.Libc } {
         let a = Album { tool:.Some(true) }
-        a.gallery.pixels = true
+        a.gallery.method = .Kitty
         let painter = Job {}
         let w = chart_tab(1)
         let sides = desk.Sides {}
@@ -92,7 +92,7 @@ test "a picture that arrives after its viewer closed does not stay" {
 test "a picture that is ready is taken while another one is being made" {
     provide { std.sys.Host, std.os.Libc } {
         let a = Album { tool:.Some(true) }
-        a.gallery.pixels = true
+        a.gallery.method = .Kitty
         let painter = Job {}
         let w = chart_tab(1)
         worked(mut a,key_of(w,art_pixels(w.diagrams.views[0].size,16)))
@@ -105,7 +105,7 @@ test "a picture that is ready is taken while another one is being made" {
 test "the same diagram in two conversations is drawn once" {
     provide { std.sys.Host, std.os.Libc } {
         let a = Album { tool:.Some(true) }
-        a.gallery.pixels = true
+        a.gallery.method = .Kitty
         let painter = Job {}
         let w = chart_tab(1)
         let other = chart_tab(1)
@@ -120,7 +120,7 @@ test "the same diagram in two conversations is drawn once" {
 test "a diagram that fails is asked for once, and one without room again" {
     provide { std.sys.Host, std.os.Libc } {
         let a = Album { tool:.Some(true) }
-        a.gallery.pixels = true
+        a.gallery.method = .Kitty
         let painter = Job {}
         let w = chart_tab(1)
         let key = key_of(w,art_pixels(w.diagrams.views[0].size,16))
@@ -139,7 +139,7 @@ test "without pixels or a tool nothing is drawn" {
     provide { std.sys.Host, std.os.Libc } {
         for (pixels,tool,shown) in [(false,true,true),(true,false,true),(true,true,false)] {
             let a = Album { tool:.Some(tool) }
-            a.gallery.pixels = pixels
+            a.gallery.method = if pixels { .Kitty } else { .Blocks }
             let painter = Job {}
             let w = chart_tab(1)
             assert load_diagrams(mut a,mut painter,mut w.diagrams,shown,desk.chart_theme(w),1) == (true,true)

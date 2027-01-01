@@ -1,0 +1,210 @@
+namespace forel
+
+priv fn caps_of(name: str,program: str) -> terminal.Caps { terminal.caps_for_env(name,"truecolor",.None,if program.is_empty() { .None } else { .Some(program.clone()) },false) }
+
+test "each terminal gets pictures in the way it can draw them" {
+    let none = Tmux {}
+    for (name,program,method) in [("xterm-ghostty","ghostty",paint.Method.Kitty),("xterm-kitty","kitty",.Kitty),("xterm-256color","iTerm.app",.ITerm2),
+        ("xterm-256color","WezTerm",.ITerm2),("xterm-256color","Apple_Terminal",.Blocks),("xterm-256color","WarpTerminal",.Blocks),
+        ("xterm-256color","vscode",.Blocks),("alacritty","",.Blocks),("konsole","konsole",.Blocks)] {
+        assert draw_method(caps_of(name,program),Answers {},none,"Auto").0 == method
+    }
+    // What a terminal answers later can change that.
+    let sixel = Answers { sixel:true }
+    assert draw_method(caps_of("xterm-256color","vscode"),sixel,none,"Auto").0 == .ITerm2
+    assert draw_method(caps_of("xterm-256color",""),sixel,none,"Auto").0 == .Sixel
+    // Konsole erases too much around pictures.
+    assert draw_method(caps_of("xterm-256color","konsole"),sixel,none,"Auto").0 == .Blocks
+    for (name,method) in [("rio 0.5.26",paint.Method.Blocks),("rio 0.5.27",.Kitty),("rio 0.6.0",.Kitty),("trio 1.2.3",.Blocks),("",.Blocks)] {
+        assert draw_method(caps_of("xterm-256color",""),Answers { name:name.clone() },none,"Auto").0 == method
+    }
+}
+
+test "the name and the features of a terminal are found in what it answers" {
+    for (raw,name,sixel) in [("\u{1b}[?62;4;22c","",true),("\u{1b}[?64;22c","",false),("\u{1b}[?4c","",false),("ab\u{1b}P>|Rio 0.3.9\u{1b}\\\u{1b}[?2026;2$$y\u{1b}[?62;22;4cq","rio 0.3.9",true),
+        ("\u{1b}[?62;4","",false),("\u{1b}P>|cut","",false),("\u{1b}","",false),("\u{1b}[?1;4u","",false),("","",false)] {
+        let a = Answers {}
+        let b = std.bytes.Bytes.new()
+        b.push_str(raw)
+        read_answers(b.view_of(),mut a)
+        assert a.name == name && a.sixel == sixel
+    }
+}
+
+test "the setting overrides the guess but not what cannot work" {
+    let plain = caps_of("xterm-256color","Apple_Terminal")
+    for (wish,method) in [("Kitty",paint.Method.Kitty),("iTerm2",.ITerm2),("Sixel",.Sixel),("Blocks",.Blocks)] { assert draw_method(plain,Answers {},Tmux {},wish).0 == method }
+    assert draw_method(caps_of("xterm-kitty","kitty"),Answers {},Tmux {},"Blocks").0 == .Blocks
+    for mux in [terminal.Mux.Zellij,.Screen] {
+        let caps = caps_of("xterm-kitty","kitty")
+        caps.mux = mux
+        assert draw_method(caps,Answers {},Tmux {},"Kitty").0 == .Blocks
+    }
+    let mono = terminal.caps_for_env("xterm-kitty","truecolor",.None,.Some("kitty"),true)
+    assert draw_method(mono,Answers {},Tmux {},"Kitty").0 == .Blocks
+}
+
+test "pictures go through tmux only when all of it lets them" {
+    let caps = caps_of("tmux-256color","tmux")
+    caps.mux = .Tmux
+    for (said,wish,method) in [("3.5a|on|256,RGB,title|xterm-ghostty ghostty 1.2.0","Auto",paint.Method.Kitty),("3.4|all|RGB|xterm-kitty","Auto",.Kitty),
+        ("3.4|1|RGB|xterm-256color kitty(0.35.2)","Auto",.Kitty),("3.4|off|RGB|xterm-ghostty","Auto",.Blocks),("3.4|on|256|xterm-ghostty","Auto",.Blocks),
+        ("3.4|on|RGB|xterm-256color iTerm2 3.5.0","Auto",.Blocks),("3.4|on|RGB|xterm-256color","Kitty",.Kitty),("3.4|on|RGB|xterm-kitty","Sixel",.Blocks),
+        ("3.4|on|RGB|xterm-256color Rio 0.5.27","Auto",.Kitty),("3.4|on|RGB|xterm-256color Rio 0.5.26","Auto",.Blocks),
+        // Before 3.3 there was nothing to turn on.
+        ("3.2a||RGB|xterm-kitty","Auto",.Kitty),("3.4||RGB|xterm-kitty","Auto",.Blocks),("next-3.6||RGB|xterm-kitty","Auto",.Blocks)] {
+        let (got,note) = draw_method(caps,Answers {},read_tmux(said),wish)
+        assert got == method && !note.is_empty()
+    }
+    // No answer is not a no.
+    assert !read_tmux("").asked && draw_method(caps,Answers {},Tmux { silent:1 },"Auto") == (.Blocks,"tmux did not answer.")
+    assert pane_space("%0") == 1 && pane_space("%3") == 4 && pane_space("%254") == 255 && pane_space("%255") == 1 && pane_space("") == 1
+}
+
+test "a terminal that is known only by its answer gets what it can draw" {
+    for (name,method) in [("vscode 1.99",paint.Method.ITerm2),("xterm.js(5.5.0)",.ITerm2),("iterm2 3.5.0",.ITerm2),("wezterm 20240203",.ITerm2),("konsole 24.08.1",.Blocks),
+        ("warp(v0.2025)",.Blocks),("foot(1.16.2)",.Sixel),("ghostty 1.2.0",.Kitty),("tmux 3.4",.Blocks),("",.Sixel)] {
+        assert draw_method(caps_of("xterm-256color",""),Answers { name:name.clone(),sixel:true },Tmux {},"Auto").0 == method
+    }
+    // The environment can be left over from a terminal around this one.
+    assert draw_method(caps_of("xterm-256color","iTerm.app"),Answers { name:"konsole 24.08.1" },Tmux {},"Auto").0 == .Blocks
+}
+
+test "the size of a cell is a guess until the terminal says" {
+    let size = terminal.Winsize { ws_row:40,ws_col:100,ws_xpixel:0,ws_ypixel:0 }
+    assert cell_size(size,false) == (8,16,false) && cell_size(size,true) == (10,20,true)
+    size.ws_xpixel = 900
+    size.ws_ypixel = 840
+    assert cell_size(size,false) == (9,21,true)
+}
+
+// A picture with red on the left and blue on the right.
+priv fn halves(w: u32,h: u32) -> image.Image {
+    let p: Vec<u8> = []
+    for _ in 0..h { for x in 0..w { if x < w/2 { p.push(255); p.push(0); p.push(0) } else { p.push(0); p.push(0); p.push(255) }; p.push(255) } }
+    image.Image { w,h,pixels:p }
+}
+priv fn gallery_of(method: paint.Method,w: u32,h: u32) -> paint.Gallery {
+    let g = paint.Gallery { method,cell_w:10,cell_h:20 }
+    for id in [7u32,8] {
+        let png = image.png_encode(halves(w,h)) ?? { return g }
+        g.add(paint.Picture { id,w:w.to_u64(),h:h.to_u64(),png:std.enc.base64_str(png,.Standard) })
+    }
+    g
+}
+priv fn color_at(p: image.Image,x: u64,y: u64) -> (u8,u8,u8) { let at = 4*(y*p.w.to_u64()+x); (p.pixels[at],p.pixels[at+1],p.pixels[at+2]) }
+
+test "a cut shows its own part of the picture, centered on its ground" {
+    let b = paint.Blit { id:7,cols:4,rows:4,w:4,h:4,ground:0x102030 }
+    // 40 by 80 pixels of cells around a picture of 40 by 40.
+    let all = cut_out(halves(80,80),b,10,20)
+    assert (all.w,all.h) == (40,80)
+    assert color_at(all,5,2) == (16,32,48) && color_at(all,5,77) == (16,32,48)
+    assert color_at(all,5,40) == (255,0,0) && color_at(all,35,40) == (0,0,255)
+    b.from = 2
+    b.w = 2
+    b.line = 1
+    b.h = 1
+    let part = cut_out(halves(80,80),b,10,20)
+    assert (part.w,part.h) == (20,20) && color_at(part,5,10) == (0,0,255) && color_at(part,15,0) == (0,0,255)
+    b.line = 0
+    assert color_at(cut_out(halves(80,80),b,10,20),5,10) == (16,32,48)
+}
+
+priv fn place(y: u64,cols: u64 = 4,id: u32 = 7) -> paint.Blit { paint.Blit { id,cols,rows:2,w:cols,h:2,x:3,y,ground:0x102030 } }
+priv fn said(out: std.bytes.Bytes) -> str { out.to_str_range(0,out.len()) ?? "" }
+
+test "a painted picture is sent once, and erased when it moves" {
+    for (method,head) in [(paint.Method.ITerm2,"\u{1b}]1337;File=inline=1;size="),(.Sixel,"\u{1b}P0;1;0q\"1;1;40;40#0;2;")] {
+        let g = gallery_of(method,40,40)
+        let d = Direct {}
+        assert d.step(g,[place(2)],true,1) == Step { paint:true }
+        let first = said(d.draw(g))
+        assert first.starts_with("\u{1b}7\u{1b}[3;4H$head") && first.ends_with("\u{1b}8")
+        // Nothing changed, and then something is beside it.
+        assert d.step(g,[place(2)],false,2) == Step {}
+        assert d.step(g,[place(2),place(6,4,8)],false,3) == Step { paint:true }
+        let second = said(d.draw(g))
+        assert second.contains("\u{1b}[7;4H") && !second.contains("\u{1b}[3;4H")
+        // It moves. Small ones go along at once, from what is already made.
+        assert d.step(g,[place(3),place(6,4,8)],false,4) == Step { erase:true,paint:true }
+        let made = d.ready.len()
+        let third = said(d.draw(g))
+        assert third.contains("\u{1b}[4;4H") && third.contains("\u{1b}[7;4H") && d.ready.len() == made
+        assert d.step(g,[],false,5) == Step { erase:true }
+        assert d.step(g,[],false,6) == Step {}
+        // Cells of another size need other pixels.
+        assert d.step(g,[place(2)],false,6).paint
+        let _ = d.draw(g)
+        g.cell_h = 22
+        assert d.step(g,[place(2)],false,6) == Step { erase:true,paint:true }
+        // The terminal lost what it had.
+        let _ = d.step(g,[place(2)],false,7)
+        let _ = d.draw(g)
+        assert d.step(g,[place(2)],true,8) == Step { paint:true }
+    }
+}
+
+test "a large picture waits for scrolling to end" {
+    let g = gallery_of(.ITerm2,400,400)
+    let d = Direct {}
+    let big = place(2,100)
+    big.rows = 20
+    big.h = 20
+    assert d.step(g,[big.clone()],true,1).paint
+    let _ = d.draw(g)
+    let now = 1_000_000_000u64
+    for i in 0..5u64 {
+        // Another part of it each time, so nothing is ready.
+        big.line += 1
+        big.h -= 1
+        now += 20_000_000
+        assert d.step(g,[big.clone()],false,now) == Step { erase:i == 0 } && d.hold == now+REST
+    }
+    assert d.step(g,[big.clone()],false,now+REST-1) == Step {}
+    assert d.step(g,[big.clone()],false,now+REST) == Step { paint:true } && d.hold == 0
+    assert said(d.draw(g)).contains("width=100;height=15;")
+}
+
+test "a picture that cannot be read is tried once, and old ones make room" {
+    let g = gallery_of(.ITerm2,40,40)
+    g.pictures[0].png = "AAAA"
+    let d = Direct {}
+    let _ = d.step(g,[place(2)],true,1)
+    assert said(d.draw(g)) == "\u{1b}7\u{1b}[3;4H\u{1b}8"
+    assert d.step(g,[place(2)],false,2) == Step {}
+    let _ = d.step(g,[place(2),place(6,4,8)],false,3)
+    let _ = d.draw(g)
+    assert d.ready.len() == 2 && d.sources.len() == 1
+    g.remove(8)
+    d.sweep(g)
+    assert d.ready.len() == 1 && d.sources.is_empty()
+}
+
+test "a pet paints over its last frame, and no picture waits for it" {
+    let g = gallery_of(.ITerm2,40,40)
+    for id in [desk.PET_IDS,desk.PET_IDS+1] { g.add(paint.Picture { id,w:40,h:40,png:g.pictures[0].png.clone() }) }
+    let d = Direct {}
+    let pet: fn(u32) -> u32 = { id => desk.PET_IDS+id }
+    assert d.step(g,[place(2),place(6,4,pet(0))],true,1) == Step { paint:true }
+    let _ = d.draw(g)
+    // Another frame, then another place. Only the pet is sent.
+    for (next,at) in [(place(6,4,pet(1)),"[7;4H"),(place(7,4,pet(1)),"[8;4H")] {
+        assert d.step(g,[place(2),next.clone()],false,2) == Step { paint:true }
+        let out = said(d.draw(g))
+        assert out.contains(at) && out.split("1337").len() == 2 && d.step(g,[place(2),next.clone()],false,2) == Step {}
+    }
+    // It is gone, and here the whole screen has to be written.
+    assert d.step(g,[place(2)],false,3) == Step { erase:true,paint:true }
+    let _ = d.draw(g)
+    // While a large picture waits, the pet does not, and does not prolong it.
+    let big = paint.Blit { id:7,cols:40,rows:20,w:40,h:20,x:3,y:2,ground:0 }
+    g.cell_w = 20
+    g.cell_h = 40
+    assert d.step(g,[big.clone(),place(30,4,pet(0))],false,4) == Step { erase:true,paint:true } && d.hold == 4+REST
+    assert said(d.draw(g)).split("1337").len() == 2
+    assert d.step(g,[big.clone(),place(30,4,pet(1))],false,REST) == Step { paint:true } && d.hold == 4+REST
+    assert said(d.draw(g)).split("1337").len() == 2
+    assert d.step(g,[big.clone(),place(30,4,pet(1))],false,4+REST) == Step { paint:true }
+    assert said(d.draw(g)).split("1337").len() == 2 && d.placed.len() == 2
+}

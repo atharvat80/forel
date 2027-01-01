@@ -22,10 +22,10 @@
   │   Diff layout                             Auto          client.ts keeps its API.                                 │
   │   Long diff lines                         Wrap                                                                   │
   │   Inline images                             On                                                                   │
+  │   Image method                            Auto                                                                   │
   │                                                                                                                  │
-  │   Terminal pet                           Codex                                                                   │
-  │   Pet messages                              On        › Ask Codex                                                │
-  │                                                                                                                  │
+  │   Terminal pet                           Codex        › Ask Codex                                                │
+  │   Pet messages                              On                                                                   │
   │                                                       Code  gpt-5.4 high  10% context                            │
   │                                                                                                                  │
   │ ← → or ↵ Change    Tab Group    Esc Close                                                                        │

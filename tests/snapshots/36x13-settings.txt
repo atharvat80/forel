@@ -9,5 +9,5 @@
   │   Effects              On    │
   │   Tips                 On    │
   │ ←→ ↵ Change  Tab Group  Esc  │
-  ╰───────────────── ↓ 10 more ──╯
+  ╰───────────────── ↓ 11 more ──╯
   Code   ▷ Replay   gpt-5.4    10%

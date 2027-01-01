@@ -366,6 +366,7 @@ priv fn brief_setting(w: Workspace,key: prefs.Key) -> str {
         .Diff => "Choose one or two columns."
         .DiffLines => "Wrap or scroll sideways."
         .Images => "Preview attached pictures."
+        .ImageMethod => if w.drawing.is_empty() { "Auto uses what works." } else { w.drawing.clone() }
         .Pet => "Pick a pet for chat."
         .PetMessages => "Let the pet comment."
         .Notify => "Choose how to notify you."
@@ -409,7 +410,9 @@ priv fn brief_setting(w: Workspace,key: prefs.Key) -> str {
 }
 priv fn setting_lines(w: Workspace,key: prefs.Key,width: u64,height: u64) -> Vec<paint.Row> {
     let lines: Vec<paint.Row> = []
-    paint.block(mut lines,about_setting(w,key),width,.Muted,.Panel)
+    // What this terminal gets matters more than what the setting is for.
+    let about = if key == .ImageMethod && !w.drawing.is_empty() { "${about_setting(w,key)} ${w.drawing}" } else { about_setting(w,key) }
+    paint.block(mut lines,about,width,.Muted,.Panel)
     if lines.len() > height {
         lines.clear()
         paint.block(mut lines,brief_setting(w,key),width,.Muted,.Panel)

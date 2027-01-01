@@ -141,6 +141,7 @@ priv fn screen(mut w: desk.Workspace, mut sides: desk.Sides, mut child: Option<s
     let result = 0u8
     // Pictures belong to the alternate screen that was just opened.
     b.album.gallery.forget()
+    b.album.direct.forget()
     while !w.a.quit && win.host.is_tty() {
         if !w.a.demo { clock(mut w.a) }
         if exchange(mut w, mut sides, mut child, mut wire) { win.dirty = true }
@@ -156,9 +157,11 @@ priv fn screen(mut w: desk.Workspace, mut sides: desk.Sides, mut child: Option<s
         if frame != .Drawn { break }
         let base = next_look(w,sides,b,wire,win.host.now())
         if !wait_input(mut win,wake,base) { result = 1; break }
+        hear_answers(mut win,mut b.album)
         take_events(mut win,mut w,mut sides,path)
     }
-    if b.album.gallery.pixels { let _ = win.host.write("\u{1b}_Ga=d,d=A,q=2\u{1b}\\") }
+    let farewell = b.album.gallery.farewell()
+    if farewell.len() > 0 { let _ = win.host.write(farewell.view_of()) }
     let mouse = win.mouse
     close_window(move win)
     stop_background(mut b)

@@ -1,0 +1,215 @@
+namespace forel
+
+// Painting pictures for terminals that take them at the cursor. What is on
+// screen is remembered, so a frame that leaves the pictures alone sends none.
+priv struct Direct {
+    // Painted and still there.
+    placed: Vec<paint.Blit> = []
+    // What the scene asks for, and when that last changed.
+    want: Vec<paint.Blit> = []
+    changed: u64 = 0
+    // Large pictures wait until this moment, for scrolling to end.
+    hold: u64 = 0
+    // How that was painted.
+    method: paint.Method = .Blocks
+    cell_w: u64 = 0
+    cell_h: u64 = 0
+    // Unpacked pictures and finished sequences, the last used at the end.
+    sources: Vec<Unpacked> = []
+    ready: Vec<Ready> = []
+}
+priv struct Unpacked { id: u32, picture: image.Image }
+priv struct Ready { of: paint.Blit, cell_w: u64, cell_h: u64, method: paint.Method, text: str }
+// At most this much of each, in bytes, past the last one used.
+priv const UNPACKED: u64 = 33_554_432
+priv const READY: u64 = 16_777_216
+// A frame may send this many bytes and pixels at once while things move.
+// Anything more shows as colored cells until they rest.
+priv const QUICK_BYTES: u64 = 131_072
+priv const QUICK_PIXELS: u64 = 131_072
+priv const REST: u64 = 80_000_000
+priv const LARGE_PNG: u64 = 262_144
+
+// Pets are small and always moving, so they never wait and nothing waits for
+// them to rest.
+priv fn is_pet(b: paint.Blit) -> bool { b.id >= desk.PET_IDS }
+priv fn without_pets(all: Vec<paint.Blit>) -> Vec<paint.Blit> {
+    let out: Vec<paint.Blit> = []
+    for b in all { if !is_pet(b) { out.push(b.clone()) } }
+    out
+}
+priv fn has_blit(all: Vec<paint.Blit>,b: paint.Blit) -> bool { for one in all { if one == b { return true } } else { false } }
+
+// What the next frame does about pictures. `erase` means that one of them has
+// to go, which takes writing every cell again. `paint` means to send the
+// missing ones after the text.
+@derive(Copy,std.Eq)
+priv struct Step { erase: bool = false, paint: bool = false }
+// `fresh` says that the terminal is about to lose everything on it anyway.
+fn Direct.step(mut d: Direct,g: paint.Gallery,move next: Vec<paint.Blit>,fresh: bool,now: u64) -> Step {
+    if fresh { d.placed.clear() }
+    let same = d.method == g.method && d.cell_w == g.cell_w && d.cell_h == g.cell_h
+    d.method = g.method
+    d.cell_w = g.cell_w
+    d.cell_h = g.cell_h
+    let still = without_pets(next)
+    let moved = still != without_pets(d.want)
+    // A pet that only moves or changes needs no erasing. Its next frame goes
+    // over the last one, and cells that it leaves get written anyway.
+    let steps = !moved && still.len() < next.len()
+    let erase = for b in d.placed { if !same || !has_blit(next,b) && !(steps && is_pet(b)) { break true } } else { false }
+    if erase { d.placed.clear() }
+    let placed = std.mem.take(mut d.placed)
+    for b in move placed { if has_blit(next,b) { d.placed.push(move b) } }
+    if moved {
+        let moving = d.hold != 0 || d.changed != 0 && now < d.changed+REST
+        d.want = move next
+        d.changed = now
+        d.hold = if (erase || moving) && !d.quick(g) { now+REST } else { 0 }
+    } else {
+        d.want = move next
+        if erase && !d.quick(g) { d.hold = now+REST }
+    }
+    if d.hold != 0 && now >= d.hold { d.hold = 0 }
+    let paint = for b in d.want { if d.due(b) { break true } } else { false }
+    Step { erase,paint }
+}
+// Missing on screen, and not waiting.
+priv fn Direct.due(d: Direct,b: paint.Blit) -> bool { (d.hold == 0 || is_pet(b)) && !has_blit(d.placed,b) }
+priv fn Direct.quick(d: Direct,g: paint.Gallery) -> bool {
+    let (bytes,pixels) = (0u64,0u64)
+    for b in d.want {
+        if is_pet(b) || has_blit(d.placed,b) { continue }
+        if d.find(g,b) is .Some(i) { bytes += d.ready[i].text.len() } else { pixels += b.w*g.cell_w*b.h*g.cell_h }
+    }
+    bytes <= QUICK_BYTES && pixels <= QUICK_PIXELS
+}
+priv fn Direct.find(d: Direct,g: paint.Gallery,b: paint.Blit) -> Option<u64> {
+    for i in 0..d.ready.len() {
+        let r = d.ready[i]
+        if r.of.same_pixels(b) && r.cell_w == g.cell_w && r.cell_h == g.cell_h && r.method == g.method { return .Some(i) }
+    }
+    .None
+}
+// The sequences for what is missing on screen. The cursor and its colors are
+// put back, since whoever writes the text relies on them.
+fn Direct.draw(mut d: Direct,g: paint.Gallery) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let painted: Vec<paint.Blit> = []
+    for b in d.want {
+        if !d.due(b) { continue }
+        let at = d.find(g,b) ?? { d.make(g,b); d.ready.len()-1 }
+        // The one used last is the last to go.
+        let r = d.ready.remove(at) ?? { continue }
+        out.push_str("\u{1b}7\u{1b}[${b.y+1};${b.x+1}H")
+        out.push_str(r.text)
+        out.push_str("\u{1b}8")
+        d.ready.push(move r)
+        painted.push(b.clone())
+    }
+    for b in move painted { d.placed.push(move b) }
+    d.trim()
+    out
+}
+priv fn Direct.trim(mut d: Direct) {
+    let n = 0u64
+    for r in d.ready { n += r.text.len() }
+    let ready = std.mem.take(mut d.ready)
+    for r in move ready { if n > READY { n -= r.text.len() } else { d.ready.push(move r) } }
+    n = 0
+    for s in d.sources { n += s.picture.pixels.len() }
+    let sources = std.mem.take(mut d.sources)
+    let left = sources.len()
+    for s in move sources {
+        left -= 1
+        // One may be larger than all the room there is.
+        if n > UNPACKED && left > 0 { n -= s.picture.pixels.len() } else { d.sources.push(move s) }
+    }
+}
+// The terminal starts over, for example with a new alternate screen.
+fn Direct.forget(mut d: Direct) { d.placed.clear(); d.want.clear(); d.hold = 0; d.changed = 0 }
+// Gives up what was made from pictures that are gone.
+fn Direct.sweep(mut d: Direct,g: paint.Gallery) {
+    let i = 0u64
+    while i < d.sources.len() { if g.find(d.sources[i].id) is .None { let _ = d.sources.remove(i) ?? { return } } else { i += 1 } }
+    i = 0
+    while i < d.ready.len() { if g.find(d.ready[i].of.id) is .None { let _ = d.ready.remove(i) ?? { return } } else { i += 1 } }
+}
+
+// A picture that cannot be made leaves an empty sequence, so it is not tried
+// again for each frame and its colored cells stay.
+priv fn Direct.make(mut d: Direct,g: paint.Gallery,b: paint.Blit) {
+    let text = if d.unpack(g,b.id) { sequence(d.sources[d.sources.len()-1].picture,b,g) } else { "" }
+    d.ready.push(Ready { of:b.clone(),cell_w:g.cell_w,cell_h:g.cell_h,method:g.method,text:move text })
+}
+// Moves the picture to the end of the list.
+priv fn Direct.unpack(mut d: Direct,g: paint.Gallery,id: u32) -> bool {
+    for i in 0..d.sources.len() {
+        if d.sources[i].id != id { continue }
+        let s = d.sources.remove(i) ?? { return false }
+        d.sources.push(move s)
+        return true
+    }
+    let at = g.find(id) ?? { return false }
+    let raw = std.enc.base64_decode_vec(g.pictures[at].png,.Standard) ?? { return false }
+    let picture = image.decode(raw.view_of(),image.Caps.default()) ?? { return false }
+    if picture.w == 0 || picture.h == 0 { return false }
+    d.sources.push(Unpacked { id,picture:move picture })
+    true
+}
+priv fn sequence(source: image.Image,b: paint.Blit,g: paint.Gallery) -> str {
+    let (cell_w,cell_h) = (g.cell_w,g.cell_h)
+    // iTerm2 counts in points, and a display can have two pixels for each.
+    let fine = if g.method == .ITerm2 && g.points && source.w.to_u64() > b.cols*cell_w && b.w*cell_w*b.h*cell_h <= 1_048_576 { 2u64 } else { 1 }
+    let part = cut_out(source,b,cell_w*fine,cell_h*fine)
+    if part.pixels.is_empty() { return "" }
+    if g.method == .Sixel {
+        let text = paint.sixel(part.pixels.view_of(),part.w.to_u64(),part.h.to_u64())
+        return text.to_str_range(0,text.len()) ?? ""
+    }
+    let file = image.png_encode(part) ?? { return "" }
+    // Photos are many times smaller this way. Diagrams stay far below this.
+    if file.len() > LARGE_PNG {
+        let photo = image.jpeg_encode(part,90) ?? { [] }
+        if !photo.is_empty() && photo.len() < file.len() { file = move photo }
+    }
+    "\u{1b}]1337;File=inline=1;size=${file.len()};width=${b.w};height=${b.h};preserveAspectRatio=0;doNotMoveCursor=1:${std.enc.base64_str(file,.Standard)}\u{7}"
+}
+// The pixels for some cells of a picture that stands in the middle of all its
+// cells, as large as fits, on its ground.
+priv fn cut_out(source: image.Image,b: paint.Blit,cell_w: u64,cell_h: u64) -> image.Image {
+    let (sw,sh) = (source.w.to_u64(),source.h.to_u64())
+    let (all_w,all_h) = (b.cols*cell_w,b.rows*cell_h)
+    let wide = all_w*sh <= all_h*sw
+    let w = if wide { all_w } else { paint.max(1,sw*all_h/sh) }
+    let h = if wide { paint.max(1,sh*all_w/sw) } else { all_h }
+    let (left,top) = ((all_w-w)/2,(all_h-h)/2)
+    let out = image.Image { w:(b.w*cell_w).to_u32(),h:(b.h*cell_h).to_u32(),pixels:[] }
+    let (cut_x,cut_y) = (b.from*cell_w,b.line*cell_h)
+    let (red,green,blue) = (((b.ground >> 16) & 255).to_u8(),((b.ground >> 8) & 255).to_u8(),(b.ground & 255).to_u8())
+    let n = out.w.to_u64()*out.h.to_u64()
+    out.pixels = Vec.with_capacity(4*n)
+    for _ in 0..n { out.pixels.push(red); out.pixels.push(green); out.pixels.push(blue); out.pixels.push(255) }
+    // Where the picture and the cut meet, counted from the picture's corner.
+    let x0 = paint.sub(cut_x,left)
+    let y0 = paint.sub(cut_y,top)
+    let x1 = paint.min(w,paint.sub(cut_x+out.w.to_u64(),left))
+    let y1 = paint.min(h,paint.sub(cut_y+out.h.to_u64(),top))
+    if x1 <= x0 || y1 <= y0 { return out }
+    let from_x = paint.min(x0*sw/w,sw-1)
+    let from_y = paint.min(y0*sh/h,sh-1)
+    let to_x = paint.max(from_x+1,paint.min(sw,(x1*sw+w-1)/w))
+    let to_y = paint.max(from_y+1,paint.min(sh,(y1*sh+h-1)/h))
+    let area = image.Rect { x:from_x.to_u32(),y:from_y.to_u32(),w:(to_x-from_x).to_u32(),h:(to_y-from_y).to_u32() }
+    let part = image.resample_region(source,area,(x1-x0).to_u32(),(y1-y0).to_u32(),.Lanczos) ?? { return image.Image { w:0,h:0,pixels:[] } }
+    let ground: [u64;3] = [red.to_u64(),green.to_u64(),blue.to_u64()]
+    for y in 0..y1-y0 {
+        let row = 4*((y+y0+top-cut_y)*out.w.to_u64()+x0+left-cut_x)
+        for x in 0..x1-x0 {
+            let at = 4*(y*(x1-x0)+x)
+            let a = part.pixels[at+3].to_u64()
+            for c in 0..3u64 { out.pixels[row+4*x+c] = ((part.pixels[at+c].to_u64()*a+ground[c]*(255-a)+127)/255).to_u8() }
+        }
+    }
+    out
+}

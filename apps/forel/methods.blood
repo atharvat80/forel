@@ -1,0 +1,130 @@
+namespace forel
+
+// What tmux says about itself and the terminal it is shown in. Only the
+// pictures that stand in text get through it.
+priv struct Tmux { asked: bool = false, passes: bool = false, rgb: bool = false, outer: str = ""
+    // When to ask again, and how often it did not answer.
+    again: u64 = 0, silent: u64 = 0 }
+priv const TMUX_LIMIT: u64 = 400_000_000
+priv const TMUX_ASK: str = "#{version}|#{allow-passthrough}|#{client_termfeatures}|#{client_termname} #{client_termtype}"
+
+priv fn ask_tmux() -> Tmux needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = ["display-message","-p"]
+    let pane = std.os.env("TMUX_PANE") ?? ""
+    if !pane.is_empty() { args.push("-t"); args.push(pane) }
+    args.push(TMUX_ASK.clone())
+    read_tmux(platform.capture("tmux",args,"",TMUX_LIMIT))
+}
+priv fn read_tmux(said: str) -> Tmux {
+    let parts = said.trim().split("|")
+    if parts.len() != 4 { return Tmux {} }
+    let pass = parts[1].trim()
+    // The option is there since 3.3. Before that, everything passed.
+    let passes = pass == "on" || pass == "all" || pass == "1" || pass.is_empty() && before_option(parts[0].trim())
+    Tmux { asked:true,passes,rgb:parts[2].contains("RGB"),outer:parts[3].trim().lower() }
+}
+// As in "3.2a" or "next-3.5".
+priv fn before_option(version: str) -> bool {
+    let parts = version.split(".")
+    if parts.len() != 2 { return false }
+    let major = std.num.parse_u64(parts[0]) ?? { return false }
+    major < 3 || major == 3 && (parts[1].starts_with("0") || parts[1].starts_with("1") || parts[1].starts_with("2"))
+}
+// Each pane has a number of its own, as in "%3".
+priv fn pane_space(pane: str) -> u32 { ((std.num.parse_u64(pane.replace("%","")) ?? 0)%255+1).to_u32() }
+
+// What the terminal said about itself: its name with its version, and whether
+// it lists Sixel among its features. Blood's events leave both out.
+priv struct Answers { name: str = "", sixel: bool = false }
+// Looks through what was just read. Only called when such an answer is in it.
+priv fn read_answers(raw: [u8],mut a: Answers) {
+    let at = 0u64
+    while true {
+        at = std.bytes.find_byte(raw,at,raw.len(),27)
+        if at+3 >= raw.len() { return }
+        let from = at+3
+        at += 1
+        if raw[at] == '[' && raw[at+1] == '?' {
+            let end = from
+            while end < raw.len() && (raw[end] >= '0' && raw[end] <= '9' || raw[end] == ';') { end += 1 }
+            if end == raw.len() || raw[end] != 'c' { continue }
+            // The first number is the kind of terminal. The features follow.
+            let parts = (std.bytes.to_str(raw[from..end]) ?? "").split(";")
+            for i in 1..paint.max(1,parts.len()) { if parts[i] == "4" { a.sixel = true } }
+        } else if raw[at] == 'P' && raw[at+1] == '>' && raw[from] == '|' {
+            let end = std.bytes.find_byte(raw,from,raw.len(),27)
+            if end < raw.len() && end-from <= 128 { a.name = (std.bytes.to_str(raw[from+1..end]) ?? "").lower() }
+        }
+    }
+}
+
+// Rio had placeholders before, but did not draw those that name no placement.
+priv fn rio_places(major: u64,minor: u64,patch: u64) -> bool { major > 0 || minor > 5 || minor == 5 && patch >= 27 }
+priv fn outer_places(outer: str) -> bool {
+    outer.contains("ghostty") || outer.contains("kitty") || new_rio(outer)
+}
+// As in "xterm-rio rio 0.5.27".
+priv fn new_rio(name: str) -> bool {
+    if !name.starts_with("rio ") && !name.contains(" rio ") { return false }
+    for word in name.split(" ") {
+        let parts = word.split(".")
+        if parts.len() >= 3 {
+            return rio_places(std.num.parse_u64(parts[0]) ?? 0,std.num.parse_u64(parts[1]) ?? 0,std.num.parse_u64(parts[2]) ?? 0)
+        }
+    }
+    false
+}
+
+// Who draws. What the terminal answers is surer than the environment, which
+// does not come along over SSH and can be that of another terminal.
+priv fn drawn_by(caps: terminal.Caps,answers: Answers) -> terminal.Kind {
+    let end = paint.min(std.bytes.find_byte(answers.name,0,answers.name.len(),' '),std.bytes.find_byte(answers.name,0,answers.name.len(),'('))
+    let named = terminal.term_kind_from_name(answers.name[0..end])
+    if named == .Unknown { caps.kind } else { named }
+}
+
+// How to draw pictures here, and what to say about it in Settings. Answering
+// Kitty's question is not enough, because some terminals that do cannot find a
+// picture by its text.
+priv fn draw_method(caps: terminal.Caps,answers: Answers,tmux: Tmux,wish: str) -> (paint.Method,str) {
+    if caps.color == .Mono || caps.color == .C16 { return (.Blocks,"This terminal has too few colors.") }
+    if wish == "Blocks" { return (.Blocks,"") }
+    let full = caps.color == .Truecolor
+    if caps.in_screen || caps.mux == .Screen || caps.mux == .Zellij { return (.Blocks,"Pictures cannot pass ${if caps.mux == .Zellij { "Zellij" } else { "GNU screen" }}.") }
+    if caps.mux == .Tmux {
+        if wish == "iTerm2" || wish == "Sixel" { return (.Blocks,"Only Kitty works inside tmux.") }
+        if !tmux.asked { return (.Blocks,if tmux.silent > 0 { "tmux did not answer." } else { "" }) }
+        if !tmux.passes { return (.Blocks,"tmux needs: set -g allow-passthrough on") }
+        // The color of a cell names its picture, so it must arrive unchanged.
+        if !full || !tmux.rgb { return (.Blocks,"tmux needs 24-bit color (RGB) for pictures.") }
+        if wish == "Kitty" || outer_places(tmux.outer) { return (.Kitty,"Using Kitty through tmux.") }
+        return (.Blocks,"The terminal around tmux is not known to work.")
+    }
+    let kind = drawn_by(caps,answers)
+    // On another machine, only the answer tells of one in between.
+    if kind == .Tmux || kind == .Screen || kind == .Zellij { return (.Blocks,"Pictures cannot pass a multiplexer over SSH.") }
+    match wish {
+        "Kitty" => return if full { (.Kitty,"Using Kitty.") } else { (.Blocks,"Kitty needs 24-bit color.") }
+        "iTerm2" => return (.ITerm2,"Using iTerm2.")
+        "Sixel" => return (.Sixel,"Using Sixel.")
+        _ => ()
+    }
+    if caps.graphics_disabled { return (.Blocks,"") }
+    if full && (kind == .Ghostty || kind == .Kitty || new_rio(answers.name)) { return (.Kitty,"Using Kitty.") }
+    // VS Code and others on xterm.js report Sixel when images are on there,
+    // and also take the other kind, which needs no pixel sizes.
+    let js = kind == .VSCode || kind == .XTermJs
+    if kind == .ITerm2 || kind == .WezTerm || js && answers.sixel { return (.ITerm2,"Using iTerm2.") }
+    // These erase too little or too much around pictures.
+    if kind == .Konsole || caps.term_name.lower().starts_with("warp") || answers.name.starts_with("warp") || js { return (.Blocks,"") }
+    if caps.sixel || answers.sixel { return (.Sixel,"Using Sixel.") }
+    (.Blocks,"")
+}
+
+// The size of a cell in pixels, and whether the terminal said so. Windows
+// Terminal scales Sixel as if its cells were those of a VT340.
+priv fn cell_size(size: terminal.Winsize,windows: bool) -> (u64,u64,bool) {
+    if windows { return (10,20,true) }
+    if size.ws_xpixel == 0 || size.ws_ypixel == 0 || size.ws_col == 0 || size.ws_row == 0 { return (8,16,false) }
+    (paint.max(1,size.ws_xpixel.to_u64()/size.ws_col.to_u64()),paint.max(1,size.ws_ypixel.to_u64()/size.ws_row.to_u64()),true)
+}

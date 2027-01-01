@@ -4,7 +4,7 @@ namespace prefs
 // this program knows is not a key, so a line with one is passed over.
 @derive(Copy,std.Eq)
 pub enum Key {
-    Theme, Density, Effects, Tips, Colors, Status, Title, Activity, Timestamps, Diff, DiffLines, Images, Pet,
+    Theme, Density, Effects, Tips, Colors, Status, Title, Activity, Timestamps, Diff, DiffLines, Images, ImageMethod, Pet,
     PetMessages, Notify, When, Progress, Test, Spell, Spelling, Grammar, Language, WordUpdates, Keys, Vim,
     Paste, Speed, Mouse, Select, Deselect, Right, Finder, Close, OpenFiles, Editor, Voice, Microphone, Speaker,
     VoiceStart, Recaps, AutoRecap, Names, Layout, Scope, ResumeFolder, Provider, Summary, Panes, SessionsWidth,
@@ -25,6 +25,7 @@ pub fn Key.name(k: Key) -> str {
         .Diff => "diff"
         .DiffLines => "diffLines"
         .Images => "images"
+        .ImageMethod => "imageMethod"
         .Pet => "pet"
         .PetMessages => "petMessages"
         .Notify => "notify"
@@ -81,6 +82,7 @@ pub fn key_of(name: str) -> Option<Key> {
         "diff" => .Some(.Diff)
         "diffLines" => .Some(.DiffLines)
         "images" => .Some(.Images)
+        "imageMethod" => .Some(.ImageMethod)
         "pet" => .Some(.Pet)
         "petMessages" => .Some(.PetMessages)
         "notify" => .Some(.Notify)
@@ -186,6 +188,7 @@ pub fn defaults() -> Preferences {
     p.rows.push(Setting { group: "Appearance", name: "Diff layout", key: .Diff, options: ["Auto", "Unified", "Split"] })
     p.rows.push(Setting { group: "Appearance", name: "Long diff lines", key: .DiffLines, options: ["Wrap", "Scroll"] })
     p.rows.push(Setting { group: "Appearance", name: "Inline images", key: .Images, options: ["On", "Off"] })
+    p.rows.push(Setting { group: "Appearance", name: "Image method", key: .ImageMethod, options: ["Auto", "Kitty", "iTerm2", "Sixel", "Blocks"] })
     p.rows.push(Setting { group: "Appearance", name: "Terminal pet", key: .Pet, options: pets(), apart: true })
     p.rows.push(Setting { group: "Appearance", name: "Pet messages", key: .PetMessages, options: ["On", "Off"] })
     p.rows.push(Setting { group: "Notifications", name: "Notifications", key: .Notify, options: ["Off", "Bell", "Desktop"] })
@@ -272,6 +275,7 @@ pub fn about(key: Key) -> str {
         .Diff => "Side by side or in one column when you open a diff."
         .DiffLines => "Wrap shows all of a line. Scroll cuts it and moves sideways."
         .Images => "Show attached images as pictures where the terminal can."
+        .ImageMethod => "How pictures reach your terminal. Change it only if they look wrong."
         .Pet => "Who keeps you company beside the composer."
         .PetMessages => "Short remarks from the pet when a turn ends."
         .Notify => "How to tell you that a turn ended or needs an answer."

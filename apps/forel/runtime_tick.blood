@@ -192,5 +192,6 @@ priv fn next_look(w: desk.Workspace,sides: desk.Sides,b: Background,wire: engine
     at = sooner(at,call_due(b.call,now))
     at = sooner(at,desk.requests_deadline(w,sides))
     at = sooner(at,desk.pet_deadline(w))
+    at = sooner(at,b.album.tmux.again)
     sooner(at,b.album.due)
 }

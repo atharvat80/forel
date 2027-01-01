@@ -26,13 +26,27 @@ pub struct Picture {
     // The picture this one repeats at another size. See `share`.
     of: u32 = 0
 }
+// How pictures reach the terminal. Kitty keeps each picture and finds it by the
+// text in the cells. The next two paint once over cells, see `blits`. Blocks
+// only color cells.
+@derive(Copy,std.Eq)
+pub enum Method { Blocks, Kitty, ITerm2, Sixel }
 pub struct Gallery {
     pictures: Vec<Picture> = []
-    // The terminal draws real pixels.
-    pixels: bool = false
+    method: Method = .Blocks
+    // What stands between here and the terminal that draws.
+    mux: terminal.Mux = .None
+    // The top byte of every ID the terminal is told. Panes of tmux share one
+    // terminal, so each has its own. Zero outside of it.
+    space: u32 = 0
+    // What the terminal around tmux was given and may still have. It does not
+    // lose pictures with this screen.
+    left: Vec<u32> = []
     // Pixels in one cell.
     cell_w: u64 = 8
     cell_h: u64 = 16
+    // Those may be points, with more than one pixel in each.
+    points: bool = true
     // Taken away here, but the terminal still has them.
     gone: Vec<u32> = []
     // The pictures that move, by the ID of the one that stands still.
@@ -41,6 +55,12 @@ pub struct Gallery {
     // pets start above.
     copies: u32 = 0x700000
 }
+
+// Real pixels, by whichever way.
+pub fn Gallery.sharp(g: Gallery) -> bool { g.method != .Blocks }
+// The terminal keeps the pictures, so showing another one costs a few cells.
+pub fn Gallery.keeps(g: Gallery) -> bool { g.method == .Kitty }
+pub fn Gallery.paints(g: Gallery) -> bool { g.method == .ITerm2 || g.method == .Sixel }
 
 // A picture with several frames. Each frame is a picture of its own, so the
 // terminal gets it once and the cells then only name another one. `id` is
@@ -136,9 +156,11 @@ pub fn Gallery.remove(mut g: Gallery,id: u32) {
     for copy in copies { g.drop(copy) }
     g.drop(id)
 }
+priv fn Gallery.leaves(g: Gallery,id: u32) -> bool { for one in g.left { if one == id { return true } } else { false } }
+priv fn Gallery.wire(g: Gallery,id: u32) -> u32 { g.space << 24 | id }
 priv fn Gallery.drop(mut g: Gallery,id: u32) {
     let at = g.find(id) ?? { return }
-    if g.pictures[at].sent { g.gone.push(id) }
+    if g.pictures[at].sent || g.leaves(id) { g.gone.push(id) }
     let _ = g.pictures.remove(at) ?? { return }
 }
 
@@ -174,7 +196,7 @@ priv fn seen(s: Scene,at: u64) -> bool {
 // largest keeps its number and the others are copies. Covered cells name no
 // picture at all. A copy of a GIF stands still.
 pub fn share(mut g: Gallery,mut s: Scene) {
-    if !g.pixels { return }
+    if !g.keeps() { return }
     let main: Vec<Tile> = []
     for i in 0..s.runs.len() {
         let t = s.runs[i].tile
@@ -216,7 +238,7 @@ priv fn Gallery.repeat(mut g: Gallery,t: Tile,mut used: Vec<Tile>) -> u32 {
 // the next one is, or zero when nothing on screen moves. A picture that is
 // scrolled away or covered is not looked at, and so asks for nothing.
 pub fn play(mut g: Gallery,mut s: Scene,now: u64,live: bool) -> u64 {
-    if g.clips.is_empty() || !g.pixels || !live || now == 0 { return 0 }
+    if g.clips.is_empty() || !g.keeps() || !live || now == 0 { return 0 }
     let due = 0u64
     for i in 0..s.runs.len() {
         if s.runs[i].tile.id == 0 { continue }
@@ -247,12 +269,14 @@ pub fn Scene.tile(mut s: Scene,x: u64,y: u64,t: Tile,bg: Ink,room: u64 = PLACES)
     s.runs.push(Run { x,y,w:min(min(t.cols-t.from,room),s.cols-x),h:1,bg,tile:t })
 }
 
-priv fn place_cells(mut g: terminal.Grid,r: Run,style: terminal.Style) {
+priv fn place_cells(mut g: terminal.Grid,r: Run,style: terminal.Style,space: u32) {
     if r.tile.line >= PLACES { return }
     for i in 0..min(r.w,sub(PLACES,r.tile.from)) {
         let text = "\u{10eeee}"
         text.push_char(std.text.Char(MARKS[r.tile.line]))
         text.push_char(std.text.Char(MARKS[r.tile.from+i]))
+        // The color holds the rest of the ID.
+        if space != 0 { text.push_char(std.text.Char(MARKS[space.to_u64()])) }
         terminal.put_grapheme(mut g,r.x+i,r.y,text,style)
     }
 }
@@ -270,8 +294,15 @@ priv fn sample(p: Picture,t: Tile,x: u64,y: u64,ground: u32) -> u32 {
 }
 
 // Two pixels a cell, keeping the picture's shape inside its box.
-priv fn half_cells(mut g: terminal.Grid,r: Run,p: Picture,ground: u32) {
-    if p.preview.is_empty() || r.tile.cols == 0 || r.tile.rows == 0 { return }
+priv fn half_cells(mut g: terminal.Grid,r: Run,p: Picture,ground: u32,solid: bool = false) {
+    if r.tile.cols == 0 || r.tile.rows == 0 { return }
+    if p.preview.is_empty() {
+        // Never an empty cell where a picture is painted, because a terminal
+        // may be told to erase those together with others in the row.
+        let flat = terminal.style_fg_bg(terminal.hex_color(ground),terminal.hex_color(ground))
+        if solid { for i in 0..r.w { terminal.put_str_clipped(mut g,r.x+i,r.y,1,"▀",flat) } }
+        return
+    }
     for i in 0..r.w {
         let style = terminal.style_fg_bg(terminal.hex_color(sample(p,r.tile,r.tile.from+i,2*r.tile.line,ground)),terminal.hex_color(sample(p,r.tile,r.tile.from+i,2*r.tile.line+1,ground)))
         terminal.put_str_clipped(mut g,r.x+i,r.y,1,"▀",style)
@@ -282,37 +313,66 @@ priv fn half_cells(mut g: terminal.Grid,r: Run,p: Picture,ground: u32) {
 // Quiet mode keeps replies out of the input stream.
 pub fn upload(mut g: Gallery,s: Scene) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    for id in g.gone { out.push_str("\u{1b}_Ga=d,d=I,i=$id,q=2\u{1b}\\") }
-    g.gone.clear()
-    if !g.pixels { return out }
+    let gone = std.mem.take(mut g.gone)
+    for id in gone {
+        command(mut out,"a=d,d=I,i=${g.wire(id)},q=2",g.mux)
+        g.left.retain(|one| one != id)
+    }
+    if !g.keeps() { return out }
     for r in s.runs {
         if r.tile.id == 0 { continue }
         let i = g.find(r.tile.id) ?? { continue }
         let from = if g.pictures[i].of == 0 { i } else { g.find(g.pictures[i].of) ?? { continue } }
         if g.pictures[from].png.is_empty() { continue }
         if !g.pictures[i].sent {
-            send_png(mut out,g.pictures[i].id,g.pictures[from].png)
+            send_png(mut out,g.wire(g.pictures[i].id),g.pictures[from].png,g.mux)
+            if g.mux != .None && !g.leaves(g.pictures[i].id) { g.left.push(g.pictures[i].id) }
             g.pictures[i].sent = true
             g.pictures[i].cols = 0
         }
         if g.pictures[i].cols != r.tile.cols || g.pictures[i].rows != r.tile.rows {
             g.pictures[i].cols = r.tile.cols
             g.pictures[i].rows = r.tile.rows
-            out.push_str("\u{1b}_Ga=p,U=1,i=${r.tile.id},p=1,c=${r.tile.cols},r=${r.tile.rows},q=2\u{1b}\\")
+            command(mut out,"a=p,U=1,i=${g.wire(r.tile.id)},p=1,c=${r.tile.cols},r=${r.tile.rows},q=2",g.mux)
         }
     }
     out
 }
-priv fn send_png(mut out: std.bytes.Bytes,id: u32,png: str) {
+priv fn send_png(mut out: std.bytes.Bytes,id: u32,png: str,mux: terminal.Mux) {
     let at = 0u64
     while at < png.len() {
         let end = min(png.len(),at+4096)
-        out.push_str(if at == 0 { "\u{1b}_Ga=t,f=100,i=$id,q=2," } else { "\u{1b}_Gq=2," })
-        out.push_str(if end < png.len() { "m=1;" } else { "m=0;" })
-        out.push_str(png[at..end])
-        out.push_str("\u{1b}\\")
+        let head = if at == 0 { "a=t,f=100,i=$id,q=2," } else { "q=2," }
+        command(mut out,"$head${if end < png.len() { "m=1;" } else { "m=0;" }}${png[at..end]}",mux)
         at = end
     }
 }
+// tmux takes each command in an envelope of its own.
+priv fn command(mut out: std.bytes.Bytes,body: str,mux: terminal.Mux) {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("\u{1b}_G")
+    raw.push_str(body)
+    raw.push_str("\u{1b}\\")
+    terminal.write_passthrough(mut out,raw.view_of(),mux)
+}
+// Takes every picture away from the terminal, for when the screen closes.
+pub fn Gallery.farewell(mut g: Gallery) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    // By ID, because the pictures of other panes have to stay.
+    if g.mux != .None {
+        for id in g.left { command(mut out,"a=d,d=I,i=${g.wire(id)},q=2",g.mux) }
+        g.left.clear()
+    } else if g.keeps() { command(mut out,"a=d,d=A,q=2",g.mux) }
+    out
+}
+// Pictures are drawn in another way from now on. The next upload takes away
+// the ones the terminal still has.
+pub fn Gallery.retire(mut g: Gallery) {
+    for p in g.pictures { if p.sent && !g.leaves(p.id) { g.gone.push(p.id) } }
+    for id in g.left { g.gone.push(id) }
+    g.resend()
+}
+// Pictures may have been lost on the way, so each goes again when it shows.
+pub fn Gallery.resend(mut g: Gallery) { for p in mut g.pictures { p.sent = false; p.cols = 0; p.rows = 0 } }
 // The terminal dropped its pictures, for example with the alternate screen.
-pub fn Gallery.forget(mut g: Gallery) { g.gone.clear(); for p in mut g.pictures { p.sent = false; p.cols = 0; p.rows = 0 } }
+pub fn Gallery.forget(mut g: Gallery) { g.gone.clear(); g.resend() }

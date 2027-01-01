@@ -106,7 +106,7 @@ test-behavior: build
 	python3 tests/behavior.py $(BIN)
 
 # Scripted app-servers in a pseudo-terminal, in this order.
-PTY := composer reading preview panes side workspace feedback media gifs spelling voice parity usage
+PTY := composer reading preview panes side workspace feedback media painting gifs spelling voice parity usage
 define line
 
 

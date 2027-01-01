@@ -20,8 +20,20 @@ priv struct Decoded {
 @derive(std.Json)
 priv struct Cel { png: str = "", ms: u64 = 0 }
 priv struct Loaded { key: str, id: u32 = 0, w: u64 = 0, h: u64 = 0, issue: str = "", note: str = "" }
+// A window that is being resized gets this long to come to rest.
+priv const SETTLED: u64 = 300_000_000
+@derive(Copy)
+priv struct Around { known: bool = false, windows: bool = false }
+@derive(Copy)
+priv struct Glance { cols: u16 = 0, rows: u16 = 0, focused: bool = false }
 pub struct Album {
     gallery: paint.Gallery = paint.Gallery {}
+    priv direct: Direct = Direct {}
+    priv tmux: Tmux = Tmux {}
+    priv answers: Answers = Answers {}
+    priv around: Around = Around {}
+    // The window and the focus when tmux was last asked.
+    priv seen: Glance = Glance {}
     pets: desk.PetBook = desk.PetBook { serial:1 }
     priv bundled: Vec<BundledPet> = []
     priv loaded: Vec<Loaded> = []
@@ -204,11 +216,7 @@ priv fn decode_picture(path: str,max_w: u32,max_h: u32,clip: bool = false) -> De
     let sized = image.resample(source,w,h,.Lanczos) ?? { return Decoded { issue:"Cannot resize this image" } }
     let png = image.png_encode(sized) ?? { return Decoded { issue:"Cannot show this image" } }
     result.png = std.enc.base64_str(png,.Standard)
-    let (pw,ph) = shrink(w,h,PREVIEW_W,PREVIEW_H)
-    let small = image.resample(sized,pw,ph,.Lanczos) ?? { return result }
-    result.pw = pw.to_u64()
-    result.ph = ph.to_u64()
-    result.preview = std.enc.base64_str(small.pixels,.Standard)
+    if !add_preview(mut result,sized) { return result }
     if clip && bytes.len() > 6 && (bytes.to_str_range(0,4) ?? "") == "GIF8" {
         let reel = clip_frames(bytes.view_of(),w,h,ClipLimits {})
         result.frames = reel.frames.clone()
@@ -216,6 +224,15 @@ priv fn decode_picture(path: str,max_w: u32,max_h: u32,clip: bool = false) -> De
         result.note = reel.note.clone()
     }
     result
+}
+
+priv fn add_preview(mut d: Decoded,source: image.Image) -> bool {
+    let (pw,ph) = shrink(source.w,source.h,PREVIEW_W,PREVIEW_H)
+    let small = image.resample(source,pw,ph,.Lanczos) ?? { return false }
+    d.pw = pw.to_u64()
+    d.ph = ph.to_u64()
+    d.preview = std.enc.base64_str(small.pixels,.Standard)
+    true
 }
 
 priv fn image_worker(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
@@ -274,7 +291,7 @@ priv fn finish_picture(mut a: Album,move d: Decoded) {
 // The frames of a GIF become pictures of their own that follow it in the
 // gallery. Says why when they cannot stay.
 priv fn add_clip(mut a: Album,id: u32,d: Decoded,used: u64) -> str {
-    if !a.gallery.pixels || d.frames.len() < 2 { return d.note.clone() }
+    if !a.gallery.keeps() || d.frames.len() < 2 { return d.note.clone() }
     let (cw,ch) = shrink(paint.min(d.w,65_535).to_u32(),paint.min(d.h,65_535).to_u32(),CLIP_W,CLIP_H)
     let pixels = d.frames.len()*cw.to_u64()*ch.to_u64()
     let bytes = 0u64
@@ -367,7 +384,7 @@ priv fn load_shot(mut a: Album,mut painter: Job,mut shot: transcript.Shot,mut bl
         "$path\n${info.len}\n${info.modified.ns}"
     }
     // Composer thumbnails stand still. So does everything where nothing may move.
-    let clip = a.moving && a.gallery.pixels && !small
+    let clip = a.moving && a.gallery.keeps() && !small
     let key = if blob { source.clone() } else { "$place\n$small\n$clip\n$stamp" }
     if use_loaded(a,mut shot,key) { return true }
     // Nothing to decode, so this need not wait for the worker.
@@ -513,26 +530,63 @@ priv fn reclaim(mut w: desk.Workspace,mut sides: desk.Sides,mut a: Album,arrived
     changed
 }
 
-priv fn draws_pixels(caps: terminal.Caps) -> bool { caps.color == .Truecolor && caps.mux == .None && (caps.kind == .Ghostty || caps.kind == .Kitty) }
+// What only the environment tells, read once.
+priv fn look_around(mut a: Album,caps: terminal.Caps) needs { std.sys.Env } {
+    a.around.known = true
+    if caps.remote || caps.kind != .Unknown { return }
+    a.around.windows = !(std.os.env("WT_SESSION") ?? "").is_empty()
+    // Older versions of Konsole do not answer with their name.
+    if a.answers.name.is_empty() && !(std.os.env("KONSOLE_VERSION") ?? "").is_empty() { a.answers.name = "konsole" }
+}
+// tmux drops what it is sent for a window that is not in front, and another
+// terminal may have taken over, which often shows as another size. So it is
+// asked, and sent everything, again. True when that changes the next frame.
+priv fn watch_tmux(mut a: Album,caps: terminal.Caps,size: terminal.Winsize,focused: bool,now: u64) -> bool needs { std.sys.Process, std.sys.Env } {
+    if caps.mux != .Tmux { return false }
+    let seen = Glance { cols:size.ws_col,rows:size.ws_row,focused }
+    let before = std.mem.replace(mut a.seen,seen)
+    let first = !a.tmux.asked && a.tmux.silent == 0
+    if !first && (seen.cols != before.cols || seen.rows != before.rows) { a.tmux.again = now+SETTLED }
+    let came = focused && !before.focused
+    if !first && !came && (a.tmux.again == 0 || now < a.tmux.again) { return false }
+    let said = ask_tmux()
+    a.gallery.space = pane_space(std.os.env("TMUX_PANE") ?? "")
+    if !said.asked {
+        // It is slow or busy. What it said before still counts.
+        a.tmux.silent += 1
+        a.tmux.again = if a.tmux.silent < 6 { now+(1_000_000_000 << a.tmux.silent) } else { 0 }
+        return true
+    }
+    a.tmux = move said
+    a.gallery.resend()
+    true
+}
 
 // Keeps every open conversation's pictures current before a frame is drawn.
 priv fn pictures(mut w: desk.Workspace,mut sides: desk.Sides,mut a: Album,mut painter: Job,caps: terminal.Caps,size: terminal.Winsize,now: u64) -> bool
     needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let color = caps.color == .Truecolor
-    a.gallery.pixels = draws_pixels(caps)
-    let cell_w = 8u64
-    let cell_h = 16u64
-    if size.ws_xpixel > 0 && size.ws_ypixel > 0 && size.ws_col > 0 && size.ws_row > 0 {
-        cell_w = paint.max(1,size.ws_xpixel.to_u64()/size.ws_col.to_u64())
-        cell_h = paint.max(1,size.ws_ypixel.to_u64()/size.ws_row.to_u64())
-    }
+    if !a.around.known { look_around(mut a,caps) }
+    let again = watch_tmux(mut a,caps,size,w.focused,now)
+    let (method,note) = draw_method(caps,a.answers,a.tmux,w.prefs.value(.ImageMethod))
+    let windows = drawn_by(caps,a.answers) == .WindowsTerminal || a.around.windows
+    let (cell_w,cell_h,sure) = cell_size(size,windows && method == .Sixel)
+    // Sixel counts in pixels, so a guess would leave gaps or cover text.
+    if method == .Sixel && !sure { method = .Blocks; note = "This terminal does not say how large its cells are." }
+    let switched = a.gallery.method != method
+    if switched { a.gallery.retire() }
+    a.gallery.method = method
+    a.gallery.mux = caps.mux
+    w.drawing = note.clone()
+    for chat in mut sides.chats { chat.drawing = note.clone() }
+    a.gallery.points = drawn_by(caps,a.answers) != .WezTerm
     a.gallery.cell_w = cell_w
     a.gallery.cell_h = cell_h
     a.moving = desk.animated(w)
     let shown = w.prefs.on(.Images) && caps.color != .Mono && caps.color != .C16 && !desk.plain(w)
     let arrived = poll_picture(mut a,mut painter,now)
     clear_drawing(mut a)
-    let dirty = arrived
+    let dirty = arrived || again || switched
     if chat_images(mut a,mut painter,mut w,shown,cell_w,cell_h,now,"main") { dirty = true }
     for chat in mut sides.chats { if chat_images(mut a,mut painter,mut chat,shown,cell_w,cell_h,now,"side") { dirty = true } }
     let changed = set_images(mut sides.panes.agent.diagrams.images,shown,cell_w,cell_h)
@@ -545,7 +599,7 @@ priv fn pictures(mut w: desk.Workspace,mut sides: desk.Sides,mut a: Album,mut pa
     }
     if changed { desk.reflow_agent(mut sides); dirty = true }
     // After every picture that arrived has found its place above.
-    if reclaim(mut w,mut sides,mut a,arrived) { dirty = true }
+    if reclaim(mut w,mut sides,mut a,arrived) { dirty = true; a.direct.sweep(a.gallery) }
     if pets(mut w,mut a,mut painter,color,now) { dirty = true }
     dirty
 }
