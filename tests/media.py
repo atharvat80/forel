@@ -183,17 +183,36 @@ def drawings(t):
     return found
 
 
+def rsvg(output, end, source):
+    """Stands in for librsvg's tool where there is no sips: any picture in the size that was asked for."""
+    assert output.startswith("--output=") and end == "--"
+    size = re.search(r'width="(\d+)" height="(\d+)"', Path(source).read_text())
+    Path(output.removeprefix("--output=")).write_bytes(png(*map(int, size.groups())))
+
+
+def fake_rsvg(home):
+    tool = home / "rsvg-convert"
+    tool.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(ROOT)!r})\nimport media\nmedia.rsvg(*sys.argv[1:])\n"
+    )
+    tool.chmod(0o700)
+
+
 def diagrams(binary, home):
     env, _ = setup(home)
     env["TMPDIR"] = str(home)
+    if sys.platform != "darwin":
+        if not shutil.which("rsvg-convert", path=env["PATH"]):
+            with Terminal([binary], env, columns=100, rows=46, cell=(10, 20)) as t:
+                t.idle(timeout=16)
+                t.send("chart flowchart LR;A[Read] --> B[Write]\r")
+                t.see("A[Read] --> B[Write]")
+                t.idle()
+                assert not cells(t)
+                t.send("\x03\x03")
+        fake_rsvg(home)
     with Terminal([binary], env, columns=100, rows=46, cell=(10, 20)) as t:
         t.idle(timeout=16)
-        if sys.platform != "darwin":
-            t.send("chart flowchart LR;A[Read] --> B[Write]\r")
-            t.see("A[Read] --> B[Write]")
-            assert not cells(t)
-            t.send("\x03\x03")
-            return
         tall = ";".join(f"N{i}[Step {i}] --> N{i + 1}[Step {i + 1}]" for i in range(30))
         # Text that arrives this fast counts as pasted, and so does an Enter right after it.
         t.send(f"chart flowchart TD;{tall}")
@@ -243,9 +262,9 @@ def diagrams(binary, home):
 
 def interrupted(binary, home):
     """Quitting while a diagram is drawn leaves none of its files."""
-    if sys.platform != "darwin":
-        return
     env, _ = setup(home)
+    if sys.platform != "darwin":
+        fake_rsvg(home)
     env["TMPDIR"] = str(home)
     chart = ";".join(f"N{i}[Step {i}] --> N{i + 1}[Step {i + 1}]" for i in range(150))
     caught = 0

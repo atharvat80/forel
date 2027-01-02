@@ -77,6 +77,46 @@ test "a drawing clears only the folder that was made for it" {
     }
 }
 
+test "outside macOS the tool for drawings comes from a full path in PATH" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert svg_tool(false) == "" && svg_tool(true) == ""
+        // What a project could hold, for a PATH that reaches into it.
+        for folder in ["bin","/usr/bin","/opt/bin"] { std.sys.Fs.make_dir_all(folder)? }
+        for path in ["rsvg-convert","bin/rsvg-convert"] { assert save(path,"") && is_file(path) }
+        for path in ["","bin",":bin:.::./bin:","/usr/bin:/gone"] {
+            std.sys.Env.Test.set("PATH",path)
+            assert svg_tool(false) == ""
+        }
+        for folder in ["/usr/bin","/opt/bin"] { assert save("$folder/rsvg-convert","") }
+        std.sys.Env.Test.set("PATH",":bin:/opt/bin:/usr/bin")
+        assert svg_tool(false) == "/opt/bin/rsvg-convert"
+        // A Mac has its own and never looks there.
+        assert svg_tool(true) == ""
+        assert save(SIPS,"") && svg_tool(true) == SIPS
+    }
+}
+
+test "only a tool that finishes well gives a drawing, and no file stays" {
+    provide { std.sys.Host } {
+        let folder = drawing_folder(std.sys.Clock.now())
+        let tool = "$folder/tool"
+        // Gives back what it read, and does as it says.
+        assert save(tool,"#!/bin/sh\n[ \"$$#$$2\" = 3-- ] && cat \"$$3\" > \"$${1#--output=}\" || exit 1\nread -r word < \"$$3\"\ncase $$word in broken) exit 1 ;; slow) exec sleep 30 ;; esac\n")
+        assert draw_with(tool,"fine\n",folder).len() == 0
+        let _ = capture("/bin/chmod",["700",tool.clone()])
+        // The first start of a new program can take macOS seconds.
+        let fine = draw_with(tool,"fine\n",folder)
+        assert (std.bytes.to_str(fine.view_of()) ?? "") == "fine\n"
+        assert draw_with(tool,"broken\n",folder).len() == 0
+        assert draw_with(tool,"slow\n",folder,500_000_000).len() == 0
+        assert draw_with("","fine\n",folder).len() == 0
+        // The folder can only go when nothing else is in it.
+        assert erase(tool)
+        clear_drawing(folder)
+        assert !folder.is_empty() && !std.sys.Fs.exists(folder)?
+    }
+}
+
 priv fn call_of(command: str,path: str,line: u64,col: u64) -> str {
     let words = command_words(command) ?? { return "open quote" }
     std.text.join(editor_call(words,path,line,col),"|")

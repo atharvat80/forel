@@ -651,8 +651,8 @@ def server(binary, env):
         t.send("chart flowchart LR;A[Read] --> B[Write]\r")
         t.see("Mermaid")
         t.send("\x18m")
-        # Only macOS draws diagrams. Elsewhere the viewer has just the source.
-        if sys.platform == "darwin":
+        # Without a tool that draws diagrams the viewer has just the source.
+        if sys.platform == "darwin" or shutil.which("rsvg-convert", path=env["PATH"]):
             t.see("s Source")
             t.see("+/- Zoom")
             t.send("s")

@@ -9,7 +9,7 @@ priv const LONGEST_BIG: u64 = 4096
 priv const LARGEST_BIG: u64 = 8_000_000
 priv const DRAWING: str = "chart\n"
 
-priv fn diagram_worker(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+priv fn diagram_worker(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } {
     if args.len() != 5 && !(args.len() == 6 && args[5] == "preview") { return 2 }
     let w = std.num.parse_u64(args[1]) ?? 0
     let h = std.num.parse_u64(args[2]) ?? 0
@@ -20,7 +20,7 @@ priv fn diagram_worker(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, 
     std.os.print(std.json.encode(drawn_diagram(source,colors,w,h,args[4],args.len() == 6))) ?? { return 1 }
     0
 }
-priv fn drawn_diagram(source: str,colors: diagrams.Palette,w: u64,h: u64,folder: str,preview: bool) -> Decoded needs { std.sys.Fs, std.sys.Process } {
+priv fn drawn_diagram(source: str,colors: diagrams.Palette,w: u64,h: u64,folder: str,preview: bool) -> Decoded needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let svg = diagrams.svg(source,colors,w,h)
     if svg.is_empty() { return Decoded { issue:NO_DRAWING } }
     let png = platform.draw_svg(svg,folder)
@@ -137,7 +137,7 @@ priv fn clear_drawing(mut a: Album) needs { std.sys.Fs } {
     platform.clear_drawing(a.folder)
     a.folder = ""
 }
-priv fn Album.draws(mut a: Album) -> bool needs { std.sys.Fs } {
+priv fn Album.draws(mut a: Album) -> bool needs { std.sys.Fs, std.sys.Env } {
     if a.tool is .Some(known) { return known }
     let known = platform.draws_svg()
     a.tool = .Some(known)

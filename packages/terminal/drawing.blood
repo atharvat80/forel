@@ -1,11 +1,18 @@
 namespace platform
 
-// macOS turns SVG into pixels with a tool of its own. Nothing else here draws
-// text, so other systems have no pictures of diagrams.
+// macOS turns SVG into pixels with a tool of its own. Elsewhere librsvg's does
+// it where it is installed. Nothing else here draws text, so without a tool
+// there are no pictures of diagrams.
 priv const SIPS: str = "/usr/bin/sips"
 priv const DRAWING_LIMIT: u64 = 10_000_000_000
 priv const LARGEST_DRAWING: u64 = 16_777_216
-pub fn draws_svg() -> bool needs { std.sys.Fs } { std.os.macos() && is_file(SIPS) }
+pub fn draws_svg() -> bool needs { std.sys.Fs, std.sys.Env } { !svg_tool(std.os.macos()).is_empty() }
+// The full path of the tool, or empty. The search passes over folders in PATH
+// without a full path, which would be looked for inside the project.
+priv fn svg_tool(mac: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    if mac { return if is_file(SIPS) { SIPS } else { "" } }
+    std.sys.which("rsvg-convert",.BinaryOnly) ?? ""
+}
 
 // A new folder for one drawing that nobody else can enter. Whoever asks for it
 // clears it, also when the process that draws was stopped. Empty when none
@@ -30,12 +37,21 @@ priv fn clear_files(folder: str) needs { std.sys.Fs } {
 
 // The PNG of an SVG document. Empty when it could not be made. The tool only
 // works on files, so both stand in a folder made by `drawing_folder`, which stays.
-pub fn draw_svg(svg: str,folder: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process } {
+pub fn draw_svg(svg: str,folder: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    draw_with(svg_tool(std.os.macos()),svg,folder)
+}
+priv fn draw_with(tool: str,svg: str,folder: str,limit: u64 = DRAWING_LIMIT) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process } {
     let none = std.bytes.Bytes.new()
     defer clear_files(folder)
     let from = "$folder/drawing.svg"
     let to = "$folder/drawing.png"
     if write_new(from,svg) != .Done { return none }
-    let _ = capture(SIPS,["-s","format","png",from.clone(),"--out",to.clone()],"",DRAWING_LIMIT)
+    let cmd = std.sys.command(tool)
+    // TMPDIR may start with a dash, which must not make an option of a path.
+    cmd.args = if tool == SIPS { ["-s","format","png",from.clone(),"--out",to.clone()] } else { ["--output=$to","--",from.clone()] }
+    cmd.timeout_ns = limit
+    // A tool that fails or is stopped can leave the first part of a picture.
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if done is .None { return none }
     std.sys.Fs.read_regular_bounded(to,LARGEST_DRAWING) ?? none
 }
